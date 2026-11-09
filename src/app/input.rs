@@ -1845,6 +1845,10 @@ impl App {
         let sidebar_before = self.hover_sidebar;
         let link_before = self.hover_link.clone();
         let focus_before = self.layout().focus;
+        let pane_menu_selection_before = self
+            .pane_menu
+            .as_ref()
+            .map(|menu| (menu.selected, menu.move_selected));
 
         self.apply_mouse(m);
 
@@ -1861,6 +1865,11 @@ impl App {
             || sidebar_before != self.hover_sidebar
             || link_before != self.hover_link
             || focus_before != self.layout().focus
+            || pane_menu_selection_before
+                != self
+                    .pane_menu
+                    .as_ref()
+                    .map(|menu| (menu.selected, menu.move_selected))
     }
 
     /// The hover-highlighted rectangle containing `at`, if any. Moving within
