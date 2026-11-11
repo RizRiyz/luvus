@@ -291,9 +291,19 @@ impl ColorReplyFilter {
                 return DecodedEvents::None;
             }
             if kind == ReportKind::CellSize {
+                if bytes
+                    .iter()
+                    .any(|byte| !byte.is_ascii_digit() && !matches!(*byte, b';' | b't'))
+                {
+                    self.clear();
+                    return self.push_current(event, now);
+                }
                 self.reply_body.extend_from_slice(bytes);
                 if bytes.contains(&b't') {
-                    self.finish_host_report(kind);
+                    // Only the initial bounded raw query can establish geometry.
+                    // Crossterm discards complete late CSI t reports; event
+                    // reconstruction is not a raw path.
+                    self.clear();
                     return DecodedEvents::None;
                 }
                 self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(until));
@@ -413,10 +423,8 @@ impl ColorReplyFilter {
     fn finish_host_report(&mut self, kind: ReportKind) {
         let mut sequence = std::mem::take(&mut self.reply_prefix);
         sequence.append(&mut self.reply_body);
-        match kind {
-            ReportKind::Graphics => super::note_graphics_reply(&sequence),
-            ReportKind::CellSize => super::note_cell_size_reply(&sequence),
-            ReportKind::Color => {}
+        if kind == ReportKind::Graphics {
+            super::note_graphics_reply(&sequence);
         }
         self.clear();
     }
@@ -1139,6 +1147,10 @@ mod tests {
         assert!(filter_bytes(partial).is_empty());
         let cell = b"\x1b[6;20;10t!";
         assert_eq!(filter_bytes(cell), super::super::decode_pending_input(b"!"));
+        assert_eq!(
+            filter_bytes(b"\x1b[6;20;x!"),
+            super::super::decode_pending_input(b"x!")
+        );
         let partial_cell = b"\x1b[6;20;10";
         assert!(filter_bytes(partial_cell).is_empty());
     }
