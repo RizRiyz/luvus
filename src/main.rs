@@ -1578,7 +1578,7 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     // local session that never resizes would split on the fallback aspect.
     let (cell_width_px, cell_height_px) = ipc::protocol::local_cell_pixels();
     app.set_client_cell_pixels(cell_width_px, cell_height_px);
-    let probe = if app.wants_host_color_probe() {
+    let mut probe = if app.wants_host_color_probe() {
         terminal::theme_probe::probe()
     } else {
         terminal::theme_probe::ProbeResult::default()
@@ -1586,6 +1586,27 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     if let Some(colors) = probe.colors.as_ref() {
         app.apply_terminal_colors(colors);
     }
+    let host_draw = app.host_draw.clone();
+    let (graphics, extra) = terminal::theme_probe::probe_kitty_graphics();
+    let graphics_supported = graphics == Some(true);
+    host_draw.store(graphics_supported, std::sync::atomic::Ordering::Release);
+    probe.pending.extend(extra);
+    if terminal::kitty_graphics::cell_size_query_required(
+        graphics_supported,
+        ipc::client::reported_ioctl_cells(),
+    ) {
+        let (cells, extra) = terminal::theme_probe::probe_host_cell_size();
+        probe.pending.extend(extra);
+        if let Some((width, height)) = cells {
+            app.set_client_cell_pixels(width, height);
+        }
+    }
+    #[cfg(not(windows))]
+    terminal::theme_probe::set_host_report_handler(move |report| {
+        if let terminal::theme_probe::HostReport::Graphics(supported) = report {
+            host_draw.store(supported, std::sync::atomic::Ordering::Release);
+        }
+    });
     #[cfg(not(windows))]
     let partial = probe.partial;
     let pending = probe.pending;

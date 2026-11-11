@@ -270,6 +270,7 @@ struct ClientInput {
     route: InputRoute,
     started: bool,
     colors: std::sync::Arc<std::sync::Mutex<HostColorCache>>,
+    graphics_supported: bool,
     #[cfg(windows)]
     windows_input_mode: Option<crate::terminal::host_input::WindowsInputModeGuard>,
 }
@@ -359,6 +360,30 @@ where
         // The sole input reader already owns stdin after initial attach.
         write_cached_terminal_colors(&input.route, &mut writer)?;
     }
+    if !input.started {
+        let (graphics, extra) = if probe_terminal {
+            crate::terminal::theme_probe::probe_kitty_graphics()
+        } else {
+            (None, Vec::new())
+        };
+        input.graphics_supported = graphics == Some(true);
+        remember_graphics_supported(input.graphics_supported);
+        pending.extend(extra);
+        if crate::terminal::kitty_graphics::cell_size_query_required(
+            input.graphics_supported,
+            reported_ioctl_cells(),
+        ) {
+            let (cells, extra) = crate::terminal::theme_probe::probe_host_cell_size();
+            pending.extend(extra);
+            remember_cell_fallback(cells);
+        }
+    }
+    protocol::write_message(
+        &mut writer,
+        &ClientMessage::HostGraphics {
+            supported: input.graphics_supported,
+        },
+    )?;
     crate::logging::event(
         crate::logging::EventKind::ClientHandshake,
         &[
@@ -882,6 +907,23 @@ fn input_loop(
 
     #[cfg(not(windows))]
     {
+        let reports = route.clone();
+        crate::terminal::theme_probe::set_host_report_handler(move |report| {
+            let message = match report {
+                crate::terminal::theme_probe::HostReport::Graphics(supported) => {
+                    remember_graphics_supported(supported);
+                    ClientMessage::HostGraphics { supported }
+                }
+                crate::terminal::theme_probe::HostReport::CellSize(width, height) => {
+                    remember_cell_fallback(Some((width, height)));
+                    ClientMessage::CellPixels {
+                        cell_width_px: width,
+                        cell_height_px: height,
+                    }
+                }
+            };
+            reports.send_if_generation(reports.generation(), message);
+        });
         crate::terminal::theme_probe::run_input_loop(
             pending,
             partial,
@@ -926,8 +968,52 @@ fn hello_message(cols: u16, rows: u16) -> ClientMessage {
     }
 }
 
+fn graphics_support_slot() -> &'static std::sync::Mutex<bool> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(false))
+}
+
+pub(crate) fn remember_graphics_supported(supported: bool) {
+    *graphics_support_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = supported;
+}
+
+pub(crate) fn graphics_supported() -> bool {
+    *graphics_support_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn cell_fallback_slot() -> &'static std::sync::Mutex<Option<(u16, u16)>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<(u16, u16)>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(super) fn remember_cell_fallback(size: Option<(u16, u16)>) {
+    *cell_fallback_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = size;
+}
+
+pub(crate) fn reported_ioctl_cells() -> Option<(u16, u16)> {
+    let (width, height) = protocol::local_cell_pixels();
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn resolved_cell_pixels() -> (u16, u16) {
+    if let Some(size) = reported_ioctl_cells() {
+        return size;
+    }
+    cell_fallback_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or((0, 0))
+}
+
 pub(super) fn cell_pixels_message() -> ClientMessage {
-    let (cell_width_px, cell_height_px) = protocol::local_cell_pixels();
+    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
     ClientMessage::CellPixels {
         cell_width_px,
         cell_height_px,
@@ -935,7 +1021,7 @@ pub(super) fn cell_pixels_message() -> ClientMessage {
 }
 
 pub(super) fn resize_message(cols: u16, rows: u16) -> ClientMessage {
-    let (cell_width_px, cell_height_px) = protocol::local_cell_pixels();
+    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
     ClientMessage::Resize {
         cols,
         rows,

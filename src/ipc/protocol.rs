@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::sound::SoundSignal;
 use crate::terminal::theme_probe::TerminalColors;
 
-/// 24 adds Kitty graphics bytes to `FrameData` and `FrameDiff`. 23 adds
-/// `TerminalColors.palette_mask` so unreported ANSI slots are not invented.
-/// `Hello` stays frozen; mismatched peers still stop at Welcome.
-pub const PROTOCOL_VERSION: u32 = 24;
+/// 25 adds `ClientMessage::HostGraphics`. 24 adds Kitty graphics bytes to
+/// `FrameData` and `FrameDiff`. 23 adds `TerminalColors.palette_mask` so
+/// unreported ANSI slots are not invented. `Hello` stays frozen; mismatched
+/// peers still stop at Welcome.
+pub const PROTOCOL_VERSION: u32 = 25;
 /// v0.14.1 shipped protocol 17 with `Welcome` accidentally moved to enum
 /// variant one. Its mismatch reply must use that released position.
 const V0141_PROTOCOL_VERSION: u32 = 17;
@@ -99,6 +100,12 @@ pub enum ClientMessage {
     /// Native clipboard success for the exact copy sent to this attachment.
     ClipboardSucceeded {
         receipt: u64,
+    },
+    /// This display's one-pixel Kitty graphics query. `supported` is true only
+    /// when the host answered OK. Silence and errors stay false, and the server
+    /// then neither places images here nor acknowledges a child's `a=q`.
+    HostGraphics {
+        supported: bool,
     },
 }
 
