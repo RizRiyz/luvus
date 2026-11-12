@@ -5,9 +5,10 @@ use ratatui::layout::{Position, Size};
 use std::io::{self, Write};
 
 #[derive(Default)]
-struct Output {
-    bytes: Vec<u8>,
+pub(super) struct Output {
+    pub(super) bytes: Vec<u8>,
     cursor: Position,
+    pub(super) size: Option<Size>,
 }
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -49,7 +50,7 @@ impl Backend for Output {
         Ok(())
     }
     fn size(&self) -> io::Result<Size> {
-        Ok(Size::new(80, 24))
+        Ok(self.size.unwrap_or(Size::new(80, 24)))
     }
     fn window_size(&mut self) -> io::Result<WindowSize> {
         Ok(WindowSize {
@@ -135,6 +136,7 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
             &mut cursor,
             &mut style,
             &mut visible,
+            &Arc::new(Mutex::new(None)),
         )
         .unwrap();
         terminal.backend_mut().bytes.clear();
@@ -199,6 +201,7 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
             &mut cursor,
             &mut style,
             &mut visible,
+            &Arc::new(Mutex::new(None)),
         )
         .unwrap();
         assert_eq!(
@@ -246,6 +249,7 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
                 &mut cursor,
                 &mut style,
                 &mut visible,
+                &Arc::new(Mutex::new(None)),
             )
             .unwrap();
         }
@@ -271,6 +275,7 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
                 &mut cursor,
                 &mut style,
                 &mut visible,
+                &Arc::new(Mutex::new(None)),
             )
             .unwrap();
             assert_eq!(terminal.backend_mut().bytes, before);
@@ -295,6 +300,7 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
             &mut cursor,
             &mut style,
             &mut visible,
+            &Arc::new(Mutex::new(None)),
         )
         .unwrap();
         assert_eq!(active, Endpoint::Local);
