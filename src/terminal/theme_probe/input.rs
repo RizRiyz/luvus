@@ -108,7 +108,10 @@ fn color_body_prefix(body: &[u8]) -> bool {
         .take_while(|byte| *byte != 0x1b)
         .collect::<Vec<_>>();
     if body.is_empty() || body[0] == b'#' {
-        return body.len() <= 13 && body.get(1..).is_none_or(|rest| rest.iter().all(|b| b.is_ascii_hexdigit()));
+        return body.len() <= 13
+            && body
+                .get(1..)
+                .is_none_or(|rest| rest.iter().all(|b| b.is_ascii_hexdigit()));
     }
     let lower = body
         .iter()
@@ -122,7 +125,11 @@ fn color_body_prefix(body: &[u8]) -> bool {
         && lower[head.len()..]
             .iter()
             .all(|byte| byte.is_ascii_hexdigit() || *byte == b'/')
-        && lower[head.len()..].iter().filter(|byte| **byte == b'/').count() <= 2
+        && lower[head.len()..]
+            .iter()
+            .filter(|byte| **byte == b'/')
+            .count()
+            <= 2
 }
 
 #[derive(Default)]
@@ -503,9 +510,7 @@ mod tests {
             let mut output = Vec::new();
             let mut now = Instant::now();
             for event in events {
-                filter
-                    .push(event, now)
-                    .for_each(|event| output.push(event));
+                filter.push(event, now).for_each(|event| output.push(event));
                 now += if matches!(filter.state, ReplyState::Reply { .. }) {
                     Duration::from_millis(80)
                 } else {
@@ -793,7 +798,9 @@ mod tests {
                 assert!(text.ends_with('z'), "{text:?}");
                 assert!(!text.contains("aa/bb/cc"), "{text:?}");
             } else {
-                assert!(output.iter().any(|event| matches!(event, Event::Key(key) if key.code == KeyCode::Up)));
+                assert!(output
+                    .iter()
+                    .any(|event| matches!(event, Event::Key(key) if key.code == KeyCode::Up)));
             }
         }
     }
