@@ -1578,7 +1578,11 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     // local session that never resizes would split on the fallback aspect.
     let (cell_width_px, cell_height_px) = ipc::protocol::local_cell_pixels();
     app.set_client_cell_pixels(cell_width_px, cell_height_px);
-    let probe = terminal::theme_probe::probe();
+    let probe = if app.wants_host_color_probe() {
+        terminal::theme_probe::probe()
+    } else {
+        terminal::theme_probe::ProbeResult::default()
+    };
     if let Some(colors) = probe.colors.as_ref() {
         app.apply_terminal_colors(colors);
     }

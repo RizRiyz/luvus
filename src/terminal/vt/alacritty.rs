@@ -263,9 +263,6 @@ pub struct AlacrittyEngine {
     program_status: ProgramStatusSlot,
     response_tx: InputSender,
     appearance: Arc<Mutex<PaneAppearance>>,
-    // Read through `EventProxy`; the engine owns the allocation.
-    #[allow(dead_code)]
-    child_colors: Arc<Mutex<ChildColors>>,
     history_budget_bytes: usize,
     output_generation: u64,
     // One bounded summary, invalidated at every storage mutation boundary.
@@ -322,7 +319,7 @@ impl AlacrittyEngine {
             clipboard: clipboard.clone(),
             program_status: program_status.clone(),
             appearance: appearance.clone(),
-            child_colors: child_colors.clone(),
+            child_colors,
         };
         // Alacritty retains history by rows, not bytes. Derive a conservative
         // capacity from Luvus's per-pane byte budget and current width. The
@@ -343,7 +340,6 @@ impl AlacrittyEngine {
             program_status,
             response_tx: resp_tx,
             appearance,
-            child_colors,
             history_budget_bytes,
             output_generation: 0,
             history_metrics_cache: Cell::new(None),

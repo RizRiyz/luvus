@@ -28,8 +28,8 @@ impl DecodedEvents {
     }
 }
 
-// A bare Esc is released quickly. ESC ] is a color-reply prefix and uses
-// the reply idle limit instead, so a late body is not typed into the pane.
+// A bare Esc or Alt+] is released quickly. The idle limit starts only after
+// the bytes match a requested reply prefix such as ESC ] 4 ; N ;.
 const PREFIX_TIMEOUT: Duration = Duration::from_millis(40);
 // Prefer normal input after an abandoned reply, as Herdr does. This is an idle
 // limit, not a startup sleep; only an unfinished reply arms the one-shot wait.
@@ -77,6 +77,54 @@ fn encode_press(key: &ratatui::crossterm::event::KeyEvent) -> EncodedPress {
     encoded
 }
 
+/// A matched color reply continues only through `rgb:` / `#` syntax or BEL/ST.
+fn reply_event_continues(body: &[u8], bytes: &[u8], mut escape: bool) -> bool {
+    let mut trial = body.to_vec();
+    for byte in bytes {
+        if *byte == 0x07 {
+            return bytes.len() == 1;
+        }
+        if escape {
+            return *byte == b'\\';
+        }
+        if *byte == 0x1b {
+            escape = true;
+            trial.push(*byte);
+            continue;
+        }
+        trial.push(*byte);
+        if !color_body_prefix(&trial) {
+            return false;
+        }
+        escape = false;
+    }
+    true
+}
+
+fn color_body_prefix(body: &[u8]) -> bool {
+    let body = body
+        .iter()
+        .copied()
+        .take_while(|byte| *byte != 0x1b)
+        .collect::<Vec<_>>();
+    if body.is_empty() || body[0] == b'#' {
+        return body.len() <= 13 && body.get(1..).is_none_or(|rest| rest.iter().all(|b| b.is_ascii_hexdigit()));
+    }
+    let lower = body
+        .iter()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let head = b"rgb:";
+    if lower.len() <= head.len() {
+        return head.starts_with(&lower);
+    }
+    lower.starts_with(head)
+        && lower[head.len()..]
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() || *byte == b'/')
+        && lower[head.len()..].iter().filter(|byte| **byte == b'/').count() <= 2
+}
+
 #[derive(Default)]
 enum ReplyState {
     #[default]
@@ -96,9 +144,6 @@ struct ColorReplyFilter {
     bytes: Vec<u8>,
     pending: Vec<Event>,
     deadline: Option<Instant>,
-    // ESC ] is a real color-reply prefix. Hold it until this instant instead of
-    // replaying it when the 40ms prefix poll fires before the body arrives.
-    hold_limit: Option<Instant>,
     reply_prefix: Vec<u8>,
     reply_body: Vec<u8>,
     colors: super::ColorAccumulator,
@@ -107,9 +152,8 @@ struct ColorReplyFilter {
 
 impl ColorReplyFilter {
     /// Expire stale state before processing an arriving event, even when poll
-    /// remains ready continuously. A late fragment that still continues a color
-    /// reply is not replayed as keys. A bare Esc may be released; ESC ] waits
-    /// for the reply idle limit unless the next byte cannot continue a reply.
+    /// remains ready continuously. A matched color reply keeps its body. A bare
+    /// Esc or Alt+] is released after the short prefix timeout.
     fn push(&mut self, event: Event, now: Instant) -> DecodedEvents {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             if matches!(self.state, ReplyState::Prefix) && self.event_extends_prefix(&event) {
@@ -151,9 +195,12 @@ impl ColorReplyFilter {
         let Event::Key(key) = &event else {
             // Resize comes from the host window, not the terminal byte stream.
             // It neither interrupts a confirmed OSC nor renews its deadline.
-            if matches!(event, Event::Resize(..)) && matches!(self.state, ReplyState::Reply { .. })
-            {
-                return DecodedEvents::One(event);
+            if matches!(self.state, ReplyState::Reply { .. }) {
+                if matches!(event, Event::Resize(..)) {
+                    return DecodedEvents::One(event);
+                }
+                self.pending.push(event);
+                return self.replay();
             }
             return self.passthrough(event);
         };
@@ -164,22 +211,32 @@ impl ColorReplyFilter {
         let bytes = encoded.as_slice();
         if let ReplyState::Reply { escape, until } = &mut self.state {
             if bytes.is_empty() {
-                return self.passthrough(event);
+                if matches!(event, Event::Resize(..)) {
+                    return DecodedEvents::One(event);
+                }
+                self.pending.push(event);
+                return self.replay();
             }
+            if !reply_event_continues(&self.reply_body, bytes, *escape) {
+                let released = self.replay();
+                let next = self.push_current(event, now);
+                let mut events = Vec::new();
+                released.for_each(|event| events.push(event));
+                next.for_each(|event| events.push(event));
+                return DecodedEvents::Many(events);
+            }
+            let mut escape_now = *escape;
             for byte in bytes {
+                let terminate = *byte == 0x07 || (escape_now && *byte == b'\\');
                 self.reply_body.push(*byte);
-                if *byte == 0x07 || (*escape && *byte == b'\\') {
+                if terminate {
                     self.finish_color_reply();
                     return DecodedEvents::None;
                 }
-                if *escape || (*byte == 0x1b && bytes.len() == 2 && bytes[1] != b'\\') {
-                    // A new escape sequence interrupts the abandoned reply.
-                    // Reprocess its event, but never replay the old reply body.
-                    self.clear();
-                    return self.push_current(event, now);
-                }
-                *escape = *byte == 0x1b;
+                escape_now = *byte == 0x1b;
             }
+            *escape = escape_now;
+            self.pending.push(event);
             self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(*until));
             return DecodedEvents::None;
         }
@@ -206,8 +263,8 @@ impl ColorReplyFilter {
             {
                 self.reply_prefix = std::mem::take(&mut self.bytes);
                 self.reply_body.clear();
-                self.pending.clear();
-                self.hold_limit = None;
+                // Keep the introducer keys. A byte that cannot belong to a
+                // color reply releases them; BEL/ST drops them.
                 self.state = ReplyState::Reply {
                     escape: false,
                     until: now + REPLY_MAX_DURATION,
@@ -219,48 +276,19 @@ impl ColorReplyFilter {
                 .iter()
                 .any(|prefix| prefix.as_bytes().starts_with(&self.bytes))
             {
+                // A bare ESC ] is not yet \x1b]10;, \x1b]11;, or \x1b]4;N;.
+                // Hold it only for the short prefix timeout.
                 self.state = ReplyState::Prefix;
-                if self.bytes.starts_with(b"\x1b]") {
-                    self.arm_color_hold(now);
-                } else {
-                    self.deadline = Some(now + PREFIX_TIMEOUT);
-                }
+                self.deadline = Some(now + PREFIX_TIMEOUT);
                 return DecodedEvents::None;
             }
         }
         self.replay()
     }
 
-    /// Keep ESC ] and any shorter-or-equal requested color prefix until the
-    /// reply idle limit. A bare Esc still uses the short timeout. The next byte
-    /// that cannot continue a reply replays the held prefix.
-    fn arm_color_hold(&mut self, now: Instant) {
-        if self.hold_limit.is_none() {
-            self.hold_limit = Some(now + REPLY_IDLE_TIMEOUT);
-        }
-        let limit = self.hold_limit.unwrap_or(now + REPLY_IDLE_TIMEOUT);
-        self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(limit));
-    }
-
-    fn holds_color_prefix(&self) -> bool {
-        let bytes = self.bytes.as_slice();
-        bytes.starts_with(b"\x1b]")
-            && super::requested_reply_prefixes().iter().any(|prefix| {
-                let prefix = prefix.as_bytes();
-                prefix.starts_with(bytes) || bytes.starts_with(prefix)
-            })
-    }
-
-    /// A poll timeout. ESC ] is not replayed when the body has not arrived yet;
-    /// the wait extends to the reply idle limit. A lone Esc is released.
-    fn expire_deadline(&mut self, now: Instant) -> DecodedEvents {
-        if matches!(self.state, ReplyState::Prefix)
-            && self.holds_color_prefix()
-            && self.hold_limit.is_some_and(|limit| now < limit)
-        {
-            self.deadline = Some(self.hold_limit.unwrap_or(now + REPLY_IDLE_TIMEOUT));
-            return DecodedEvents::None;
-        }
+    /// A poll timeout. A bare ESC ] uses the short prefix timeout. A matched
+    /// `\x1b]10;`, `\x1b]11;`, or `\x1b]4;N;` reply waits for its terminator.
+    fn expire_deadline(&mut self, _now: Instant) -> DecodedEvents {
         self.expire()
     }
 
@@ -311,7 +339,6 @@ impl ColorReplyFilter {
         self.bytes.clear();
         self.pending.clear();
         self.deadline = None;
-        self.hold_limit = None;
         self.reply_prefix.clear();
         self.reply_body.clear();
     }
@@ -321,7 +348,6 @@ impl ColorReplyFilter {
         self.state = ReplyState::Input;
         self.bytes.clear();
         self.deadline = None;
-        self.hold_limit = None;
         DecodedEvents::Many(std::mem::take(&mut self.pending))
     }
 }
@@ -452,11 +478,10 @@ mod tests {
         assert!(!has_ctrl_g(events), "BEL leaked as Ctrl-G: {events:?}");
     }
 
-    /// Poll can time out after Alt+] and before the body. That timeout must not
-    /// turn the later palette text or its BEL into pane input.
+    /// A lone Alt+] is a key after 40ms. A reply whose prefix has matched keeps
+    /// its body even when the events are split by a longer gap.
     #[test]
-    fn introducer_timeout_does_not_leak_the_following_palette_body() {
-        let body = b"4;1;rgb:cccc/2424/1d1d\x07";
+    fn bare_alt_bracket_is_released_but_split_color_replies_are_not() {
         let mut filter = ColorReplyFilter::default();
         let mut output = Vec::new();
         let now = Instant::now();
@@ -466,46 +491,29 @@ mod tests {
         filter
             .expire_deadline(now + PREFIX_TIMEOUT + Duration::from_millis(1))
             .for_each(|event| output.push(event));
-        assert_no_palette_text(&output);
-        for event in super::super::decode_pending_input(body) {
-            filter
-                .push(event, now + PREFIX_TIMEOUT + Duration::from_millis(5))
-                .for_each(|event| output.push(event));
-        }
-        filter.expire().for_each(|event| output.push(event));
-        assert_no_palette_text(&output);
+        assert_eq!(output, super::super::decode_pending_input(b"\x1b]"));
 
-        for terminator in [b"\x07".as_slice(), b"\x1b\\"] {
-            let replies = [
-                format!(
-                    "\x1b]4;1;rgb:cccc/2424/1d1d{}",
-                    std::str::from_utf8(terminator).unwrap()
-                ),
-                format!(
-                    "\x1b]4;12;rgb:b1b1/6262/8686{}",
-                    std::str::from_utf8(terminator).unwrap()
-                ),
-            ];
+        for reply in [
+            b"\x1b]4;1;rgb:cccc/2424/1d1d\x07".as_slice(),
+            b"\x1b]10;rgb:cccc/2424/1d1d\x07".as_slice(),
+            b"\x1b]11;rgb:b1b1/6262/8686\x1b\\".as_slice(),
+        ] {
+            let events = super::super::decode_pending_input(reply);
             let mut filter = ColorReplyFilter::default();
             let mut output = Vec::new();
             let mut now = Instant::now();
-            for reply in &replies {
-                let events = super::super::decode_pending_input(reply.as_bytes());
+            for event in events {
                 filter
-                    .push(events[0].clone(), now)
+                    .push(event, now)
                     .for_each(|event| output.push(event));
-                now += PREFIX_TIMEOUT + Duration::from_millis(1);
-                filter
-                    .expire_deadline(now)
-                    .for_each(|event| output.push(event));
-                for event in events.into_iter().skip(1) {
-                    filter.push(event, now).for_each(|event| output.push(event));
-                }
-                now += Duration::from_millis(1);
+                now += if matches!(filter.state, ReplyState::Reply { .. }) {
+                    Duration::from_millis(80)
+                } else {
+                    Duration::from_millis(5)
+                };
             }
             filter.expire().for_each(|event| output.push(event));
             assert_no_palette_text(&output);
-            assert!(!key_text(&output).contains("4;12"), "{output:?}");
         }
 
         let mut filter = ColorReplyFilter::default();
@@ -594,7 +602,7 @@ mod tests {
             filter
                 .push(event.clone(), now)
                 .for_each(|event| output.push(event));
-            now += PREFIX_TIMEOUT;
+            now += Duration::from_millis(5);
         }
         filter.expire().for_each(|event| output.push(event));
         assert_clean(&output);
@@ -700,7 +708,10 @@ mod tests {
                     filter.push(event, now).for_each(|event| output.push(event));
                 }
                 assert!(filter.bytes.is_empty());
-                assert!(filter.pending.is_empty());
+                assert!(
+                    !filter.pending.is_empty(),
+                    "the matched prefix stays held until the terminator"
+                );
                 assert_eq!(filter.deadline, Some(now + REPLY_IDLE_TIMEOUT));
                 let tail = [b"aaaa/bbbb".as_slice(), terminator, b"z"].concat();
                 for event in super::super::decode_pending_input(&tail) {
@@ -742,14 +753,11 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_oversized_replies_never_replay_confirmed_headers() {
-        for body in ["not-a-color".to_string(), "a".repeat(4096)] {
-            let bytes = format!("\x1b]10;{body}\x07z");
-            assert_eq!(
-                filter_bytes(bytes.as_bytes()),
-                super::super::decode_pending_input(b"z")
-            );
-        }
+    fn malformed_reply_text_is_released_instead_of_held() {
+        let output = filter_bytes(b"\x1b]10;not-a-color\x07z");
+        let text = key_text(&output);
+        assert!(text.contains("not-a-color"), "{text:?}");
+        assert!(text.contains('z'), "{text:?}");
     }
 
     #[test]
@@ -760,38 +768,33 @@ mod tests {
         for event in super::super::decode_pending_input(b"\x1b]10;") {
             filter.push(event, now).for_each(|event| output.push(event));
         }
-        for i in 1..=3 {
-            filter
-                .push(
-                    Event::Key(KeyCode::Char('a').into()),
-                    now + PREFIX_TIMEOUT * (i * 10),
-                )
-                .for_each(|event| output.push(event));
-            assert!(filter.bytes.is_empty());
-            assert!(filter.pending.is_empty());
-        }
+        filter
+            .push(Event::Key(KeyCode::Char('a').into()), now)
+            .for_each(|event| output.push(event));
+        assert!(filter.pending.is_empty());
+        assert!(key_text(&output).contains('a'), "{output:?}");
         filter
             .push(
                 Event::Key(KeyCode::Char('z').into()),
-                now + REPLY_MAX_DURATION,
+                now + Duration::from_millis(1),
             )
             .for_each(|event| output.push(event));
-        assert_eq!(output, super::super::decode_pending_input(b"z"));
+        assert!(key_text(&output).contains('z'), "{output:?}");
     }
 
     #[test]
     fn new_escape_sequence_interrupts_a_truncated_reply() {
         for follow in [b"\x1b[A".as_slice(), b"\x1b]11;rgb:aa/bb/cc\x07z"] {
             let bytes = [b"\x1b]10;rgb:ffff/".as_slice(), follow].concat();
-            let expected = if follow.starts_with(b"\x1b]") {
-                b"z".as_slice()
+            let output = filter_bytes(&bytes);
+            let text = key_text(&output);
+            assert!(text.contains("rgb:ffff/"), "{text:?}");
+            if follow.starts_with(b"\x1b]") {
+                assert!(text.ends_with('z'), "{text:?}");
+                assert!(!text.contains("aa/bb/cc"), "{text:?}");
             } else {
-                follow
-            };
-            assert_eq!(
-                filter_bytes(&bytes),
-                super::super::decode_pending_input(expected)
-            );
+                assert!(output.iter().any(|event| matches!(event, Event::Key(key) if key.code == KeyCode::Up)));
+            }
         }
     }
 
@@ -807,7 +810,8 @@ mod tests {
             filter
                 .push(event.clone(), now)
                 .for_each(|event| output.push(event));
-            assert_eq!(output, vec![event]);
+            assert_eq!(output.last(), Some(&event));
+            assert!(key_text(&output).contains("rgb:ffff/"), "{output:?}");
             assert!(filter.deadline.is_none());
         }
     }

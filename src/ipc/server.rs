@@ -415,9 +415,8 @@ pub fn run() -> Result<()> {
     app.reconcile_automations();
     shutdown::install(tx.clone());
 
-    // Host color sync is independent of the selected UI theme. The atomic
-    // stays true so a later theme change does not stop pane queries.
-    let terminal_theme = Arc::new(AtomicBool::new(true));
+    // New attaches probe only while Terminal or theme-follow needs host colors.
+    let terminal_theme = Arc::new(AtomicBool::new(app.wants_host_color_probe()));
     api::start_server(api_listener, tx.clone(), events);
     start_client_listener(client_listener, tx.clone(), terminal_theme.clone());
     drop(startup_lock);
@@ -477,6 +476,7 @@ pub fn run() -> Result<()> {
     // rate so their final coalesced revision is not delayed.
     let mut last_rearm = Instant::now();
     loop {
+        terminal_theme.store(app.wants_host_color_probe(), Ordering::Relaxed);
         // Pending + clients attached → wait only until the cap frees up.
         // Otherwise sleep until the next real deadline, or block on the
         // channel when nothing is due (PTY/API/client/signal wake the loop).

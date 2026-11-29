@@ -4619,6 +4619,12 @@ impl App {
         }
     }
 
+    /// OSC palette probes block attach on terminals that never answer. Ask only
+    /// when the UI theme is Terminal or automatic light/dark switching is on.
+    pub(crate) fn wants_host_color_probe(&self) -> bool {
+        self.config.theme == "terminal" || self.config.theme_follow.auto_switch
+    }
+
     /// Apply colors reported by the terminal displaying the foreground client.
     ///
     /// The Terminal UI theme stays on Reset and ANSI indexes so the host palette
