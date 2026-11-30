@@ -489,6 +489,9 @@ impl App {
                         | Some(GeneralRow::FileClick)
                         | Some(GeneralRow::SoundStyle)
                 ),
+                // Dark/light names move only from their arrows. The follow
+                // switch on row 0 still toggles from a row click.
+                Some(SettingsTab::Theme) => (1..THEME_FOLLOW_ROWS).contains(&i),
                 // Number/enum module settings likewise only move via `‹ ›`.
                 Some(SettingsTab::Modules) => self.module_row_is_slider(i),
                 _ => false,
@@ -1059,18 +1062,57 @@ impl App {
 
     /// Swap the server's in-memory registry after an off-loop scan. A missing
     /// configured theme falls back visually without erasing its stored ID, so
-    /// restoring the file and reloading brings the selection back.
+    /// restoring the file and reloading brings the selection back. Host colors
+    /// already known recompute the effective theme immediately; the saved
+    /// manual theme is not replaced.
     pub(crate) fn replace_theme_registry(&mut self, registry: crate::theme::ThemeRegistry) -> bool {
         let selected_exists = registry.get(&self.config.theme).is_some();
         self.theme_registry = registry;
-        if self.config.theme != "terminal" {
-            let selected = self.theme_registry.theme_or_default(&self.config.theme);
-            let theme_id = self.config.theme.clone();
-            self.set_effective_theme(&theme_id, selected);
+        if let Some(colors) = self.host_terminal_colors.clone() {
+            self.reapply_reloaded_host_theme(&colors);
+        } else if self.config.theme != "terminal" {
+            self.install_reloaded_configured_theme();
         }
         self.clamp_settings_cursor();
         self.changelog_rows = None;
         selected_exists
+    }
+
+    /// Reload-only resolution. A normal host-color update still leaves a missing
+    /// follow target untouched; losing that target from the registry must not.
+    fn reapply_reloaded_host_theme(
+        &mut self,
+        colors: &crate::terminal::theme_probe::TerminalColors,
+    ) {
+        if self.config.theme_follow.auto_switch {
+            let name = match crate::terminal::appearance::ColorScheme::from_terminal_colors(colors)
+            {
+                crate::terminal::appearance::ColorScheme::Dark => {
+                    self.config.theme_follow.dark.as_str()
+                }
+                crate::terminal::appearance::ColorScheme::Light => {
+                    self.config.theme_follow.light.as_str()
+                }
+            };
+            if self.theme_registry.theme(name).is_some() {
+                self.apply_terminal_colors(colors);
+                return;
+            }
+        }
+        self.followed_theme = None;
+        self.install_reloaded_configured_theme();
+    }
+
+    /// Install the saved theme from the registry just loaded, or the visual
+    /// default when its file is gone. The stored theme ID is left unchanged.
+    fn install_reloaded_configured_theme(&mut self) {
+        let theme_id = self.config.theme.clone();
+        let theme = if theme_id == "terminal" {
+            Theme::terminal_native()
+        } else {
+            self.theme_registry.theme_or_default(&theme_id)
+        };
+        self.set_effective_theme(&theme_id, theme);
     }
 
     /// Swap the UI language live + persist (docs/21) — mirrors `apply_theme`.
@@ -1669,6 +1711,216 @@ mod tests {
         );
         assert_eq!(app.effective_theme_id(), "noir");
         assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+    }
+
+    #[test]
+    fn theme_reload_recomputes_follow_without_replacing_the_manual_theme() {
+        let _env = crate::persist::test_env("theme-reload-follow");
+        let source = crate::persist::ensure_config_dir().join("reload-follow.toml");
+        let body = |accent: &str| {
+            format!(
+                r##"schema = 1
+id = "reload-follow"
+display_name = "Reload Follow"
+description = ""
+author = ""
+version = "1.0.0"
+requires_luvus = ">=0.11.0"
+appearance = "dark"
+extends = "noir"
+
+[colors]
+accent = "{accent}"
+"##
+            )
+        };
+        std::fs::write(&source, body("#112233")).unwrap();
+        crate::theme::install::install(source.to_str().unwrap(), true).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark = "reload-follow".into();
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        let dark = host_colors([0x11, 0x11, 0x11]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(app.config.theme, "noir");
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "identical host colors do not refresh"
+        );
+
+        let installed = app
+            .theme_registry
+            .get("reload-follow")
+            .and_then(|entry| match &entry.source {
+                crate::theme::registry::ThemeSource::Local { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .expect("the installed theme path");
+        std::fs::write(&installed, body("#445566")).unwrap();
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "noir", "reload keeps the manual theme");
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x44, 0x55, 0x66),
+            "reload applies the new registry immediately"
+        );
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "the recomputed theme does not refresh again for the same colors"
+        );
+
+        let followed = app.theme.clone();
+        app.config.theme_follow.light = "missing-theme".into();
+        let light = host_colors([0xf8, 0xf8, 0xf8]);
+        app.apply_terminal_colors(&light);
+        assert_eq!(
+            app.effective_theme_id(),
+            "reload-follow",
+            "a normal host update keeps the current target when the new name is missing"
+        );
+        assert_eq!(app.theme, followed);
+        assert_eq!(app.config.theme, "noir");
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+
+        app.config.theme_follow.auto_switch = false;
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.effective_theme_id(), "noir");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.light = "missing-theme".into();
+        let light = host_colors([0xf8, 0xf8, 0xf8]);
+        app.apply_terminal_colors(&light);
+        assert_eq!(app.config.theme, "noir");
+        assert_ne!(app.effective_theme_id(), "missing-theme");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+    }
+
+    #[test]
+    fn theme_reload_falls_back_when_the_effective_file_was_removed() {
+        let _env = crate::persist::test_env("theme-reload-deleted-file");
+        let source = crate::persist::ensure_config_dir().join("reload-follow.toml");
+        let body = |accent: &str| {
+            format!(
+                r##"schema = 1
+id = "reload-follow"
+display_name = "Reload Follow"
+description = ""
+author = ""
+version = "1.0.0"
+requires_luvus = ">=0.11.0"
+appearance = "dark"
+extends = "noir"
+
+[colors]
+accent = "{accent}"
+"##
+            )
+        };
+        std::fs::write(&source, body("#112233")).unwrap();
+        let installed = crate::theme::install::install(source.to_str().unwrap(), true).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark = "reload-follow".into();
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        let dark = host_colors([0x11, 0x11, 0x11]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x11, 0x22, 0x33)
+        );
+
+        std::fs::remove_file(&installed.path).unwrap();
+        app.apply_terminal_colors(&dark);
+        assert_eq!(
+            app.effective_theme_id(),
+            "reload-follow",
+            "a host update before reload still uses the cached registry"
+        );
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "noir", "the saved manual id stays");
+        assert_eq!(app.config.theme_follow.dark, "reload-follow");
+        assert_eq!(app.effective_theme_id(), "noir");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+
+        std::fs::write(&installed.path, body("#112233")).unwrap();
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x11, 0x22, 0x33),
+            "restoring the file and reloading follows it again"
+        );
+
+        let manual = crate::persist::ensure_config_dir().join("reload-manual.toml");
+        let manual_body = |accent: &str| {
+            format!(
+                r##"schema = 1
+id = "reload-manual"
+display_name = "Reload Manual"
+description = ""
+author = ""
+version = "1.0.0"
+requires_luvus = ">=0.11.0"
+appearance = "dark"
+extends = "noir"
+
+[colors]
+accent = "{accent}"
+"##
+            )
+        };
+        std::fs::write(&manual, manual_body("#778899")).unwrap();
+        let installed_manual =
+            crate::theme::install::install(manual.to_str().unwrap(), true).unwrap();
+        app.replace_theme_registry(crate::theme::ThemeRegistry::load());
+        app.config.theme_follow.auto_switch = false;
+        app.apply_theme("reload-manual");
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "identical cached host colors do not refresh the manual theme"
+        );
+        assert_eq!(app.pane_appearance.background, dark.bg);
+        assert_eq!(app.effective_theme_id(), "reload-manual");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x77, 0x88, 0x99)
+        );
+
+        std::fs::remove_file(&installed_manual.path).unwrap();
+        assert!(!app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(
+            app.config.theme, "reload-manual",
+            "deleting the manual file does not erase its saved id"
+        );
+        assert!(!app.config.theme_follow.auto_switch);
+        assert_eq!(app.effective_theme_id(), "reload-manual");
+        assert_eq!(app.theme, Theme::quattro_rally());
+
+        std::fs::write(&installed_manual.path, manual_body("#778899")).unwrap();
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "reload-manual");
+        assert_eq!(app.effective_theme_id(), "reload-manual");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x77, 0x88, 0x99),
+            "restoring the manual file and reloading brings its colors back"
+        );
     }
 
     #[test]
@@ -2645,6 +2897,85 @@ mod tests {
             config::FILE_CLICK_TAB,
             "the arrow is what steps the value"
         );
+    }
+
+    #[test]
+    fn clicking_a_theme_follow_label_selects_it_without_changing_it() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("theme-follow-row-click");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        app.open_settings();
+        app.settings_set_tab(SettingsTab::Theme);
+        if let Some(ui) = app.settings.as_mut() {
+            ui.cursor = THEME_FOLLOW_ROWS;
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        for row in [1usize, 2] {
+            let rect = app
+                .settings_ctl_rects
+                .iter()
+                .find(|(index, _)| *index == row)
+                .map(|(_, rect)| *rect)
+                .expect("theme follow row");
+            let before = (
+                app.config.theme_follow.auto_switch,
+                app.config.theme_follow.dark.clone(),
+                app.config.theme_follow.light.clone(),
+            );
+            app.handle_settings_click(rect.x + 2, rect.y);
+            assert_eq!(app.settings.as_ref().unwrap().cursor, row);
+            assert_eq!(
+                (
+                    app.config.theme_follow.auto_switch,
+                    app.config.theme_follow.dark.clone(),
+                    app.config.theme_follow.light.clone(),
+                ),
+                before,
+                "the label and row body only select the follow row"
+            );
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        }
+
+        let (_, _, arrow) = app
+            .settings_arrow_rects
+            .iter()
+            .find(|(index, delta, _)| *index == 1 && *delta == 1)
+            .copied()
+            .expect("the dark theme row has a right arrow");
+        let dark_before = app.config.theme_follow.dark.clone();
+        app.handle_settings_click(arrow.x, arrow.y);
+        assert_ne!(app.config.theme_follow.dark, dark_before);
+        assert_eq!(app.settings.as_ref().unwrap().cursor, 1);
+
+        if let Some(ui) = app.settings.as_mut() {
+            ui.cursor = 2;
+        }
+        let light_before = app.config.theme_follow.light.clone();
+        app.handle_event(phase(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        assert_ne!(
+            app.config.theme_follow.light, light_before,
+            "the keyboard still cycles a selected follow row"
+        );
+
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let toggle = app
+            .settings_ctl_rects
+            .iter()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, rect)| *rect)
+            .expect("the follow switch row");
+        let enabled = app.config.theme_follow.auto_switch;
+        app.handle_settings_click(toggle.x + 2, toggle.y);
+        assert_eq!(app.config.theme_follow.auto_switch, !enabled);
+        assert_eq!(app.settings.as_ref().unwrap().cursor, 0);
     }
 
     /// The General tab's modified-Enter fallback chooser cycles through the
