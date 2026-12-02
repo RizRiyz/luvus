@@ -1761,7 +1761,7 @@ fn render_client(
                     .clone_from(&app.rendered_hyperlinks);
                 client.retained_ready = true;
                 (
-                    ui::shell_overlay_rect(app, area),
+                    target.overlay(),
                     app.named_session_slot_rect,
                     app.named_session_button_rect,
                     (
@@ -1820,7 +1820,7 @@ fn render_client(
                             width: overlay.width,
                             height: overlay.height,
                         }),
-                        overlay_dims_background: app.picker.is_some(),
+                        overlay_dims_background: target.overlay_dims_background(),
                         workspace_focused: app.sidebar_focus
                             == Some(crate::app::SidebarListFocus::Workspaces),
                         workspace_modal: shell_overlay.is_some()

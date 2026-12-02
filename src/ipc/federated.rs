@@ -2068,6 +2068,16 @@ fn cache_dock_projection(
     owner_local: bool,
 ) {
     let (x, y) = dock.rect.map_or((0, 0), |rect| (rect.x, rect.y));
+    // A full frame can arrive while a modal is open (e.g. on resize). Do not
+    // keep its dimmed backdrop or popup border as the normal dock palette.
+    if dock.rect.is_some_and(|rect| {
+        rect.overlay_dims_background
+            || rect
+                .overlay
+                .is_some_and(|overlay| shell_block_contains(overlay, x, y))
+    }) {
+        return;
+    }
     let index = usize::from(y)
         .saturating_mul(usize::from(frame.width))
         .saturating_add(usize::from(x));
@@ -6693,6 +6703,59 @@ mod tests {
         assert!(shell_rect_matches_sidebar_state(rect, &state));
         state.layout.left.width = 26;
         assert!(!shell_rect_matches_sidebar_state(rect, &state));
+    }
+
+    #[test]
+    fn full_frames_do_not_cache_dimmed_or_occluded_dock_cells() {
+        let mut dock = DockState::default();
+        let mut rect = ShellDockRect {
+            resize: None,
+            session_slot: None,
+            session_button: None,
+            overlay: None,
+            overlay_dims_background: false,
+            workspace_focused: false,
+            workspace_modal: false,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            show_paths: false,
+            normal_fg: 0,
+            secondary_fg: 0,
+            active_fg: 0,
+            active_secondary_fg: 0,
+            active_bg: 0,
+            branch_fg: 0,
+            chrome: dock.form_theme,
+        };
+        let frame = |color| {
+            let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 2, 1));
+            buf[(0, 0)].set_bg(color);
+            protocol::frame_from_buffer(&buf, None, false, protocol::HostCursorStyle::default())
+        };
+        let normal = Color::Rgb(25, 45, 65);
+        let restored = Color::Rgb(20, 45, 55);
+        dock.rect = Some(rect);
+        cache_dock_projection(&mut dock, &frame(normal), true, true);
+        assert_eq!(dock.base.bg, normal);
+        for (x, dim) in [(1, true), (0, false)] {
+            rect.overlay = Some(protocol::ShellDockBlock {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
+            rect.overlay_dims_background = dim;
+            dock.rect = Some(rect);
+            cache_dock_projection(&mut dock, &frame(Color::Red), true, true);
+            assert_eq!(dock.base.bg, normal);
+            assert_eq!(dock.owner_base.as_ref().unwrap().bg, normal);
+        }
+        rect.overlay = None;
+        dock.rect = Some(rect);
+        cache_dock_projection(&mut dock, &frame(restored), true, true);
+        assert_eq!(dock.owner_base.as_ref().unwrap().bg, restored);
     }
 
     #[test]

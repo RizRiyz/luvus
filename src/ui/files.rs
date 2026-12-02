@@ -949,18 +949,10 @@ pub(super) fn draw_named_delete_confirm(
     t: &Theme,
 ) -> (Option<Rect>, Option<Rect>) {
     use ratatui::layout::Alignment;
-    use ratatui::widgets::{Block, Borders, Clear};
-    // Dim backdrop.
-    let buf = f.buffer_mut();
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_bg(t.crust);
-            }
-        }
-    }
+    use ratatui::widgets::{Block, Borders};
+    f.dim_overlay_background(area, None, t.crust);
     let modal = delete_confirm_rect(area);
-    f.render_widget(Clear, modal);
+    f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.coral).bg(t.surface0))

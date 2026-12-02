@@ -2329,6 +2329,14 @@ impl MenuScroll {
         offset
     }
 
+    #[cfg(test)]
+    pub(crate) fn popup_rect(&self, id: PopupId) -> Option<Rect> {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|&(drawn, rect, _)| (drawn == id).then_some(rect))
+    }
+
     /// Adjust one popup so `selected` remains inside its visible row window.
     pub fn reveal(&mut self, id: PopupId, selected: usize, window: usize, max: usize) {
         if window == 0 {
