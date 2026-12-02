@@ -896,7 +896,12 @@ fn apply(
             client.behind = false;
             client.retained_ready = false;
             client.retained_pane_content.clear();
-            if interest == SurfaceInterest::Prepared && client.shell_dock_layout.rows > 0 {
+            // A machine-aware client owns the dock with zero reserved rows and,
+            // while switching, falls back to the previous surface's rect; resend
+            // ours even if unchanged, or a different fold layout there sticks.
+            if interest == SurfaceInterest::Prepared
+                && (client.shell_dock_layout.rows > 0 || client.last_shell_dock.is_some())
+            {
                 client.shell_dock_dirty = true;
             }
             if interest == SurfaceInterest::Suspended {
@@ -2951,6 +2956,60 @@ mod tests {
         }
         assert!(clients[&7].prepare_ticket.is_none());
         assert_eq!(foreground, None);
+    }
+
+    /// A machine-aware client switching back to this surface keeps the previous
+    /// surface's dock rect until a ShellDock says otherwise, so re-preparing
+    /// must resend ours even when it has not changed (else a fold layout that
+    /// differs between machines leaves a gap or an overlap in WORKSPACES).
+    #[test]
+    fn reprepared_machine_client_gets_its_dock_rect_again() {
+        let _env = crate::persist::test_env("reprepared-shell-dock");
+        let (app_tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(80, 24, app_tx).unwrap();
+        let (mut client, rx) = display_client(80, 24, 1);
+        client.machine_capable = true;
+        client.shell_dock_layout.owns_workspaces = true;
+        let mut clients = HashMap::from([(7, client)]);
+        let mut foreground = Some(7);
+        let mut interactive_size = (80, 24);
+        let mut next_activity = 2;
+        let mut scratch = RenderScratch::default();
+        let mut render =
+            |app: &mut App, clients: &mut HashMap<_, ClientState>, foreground: &mut _| {
+                if let Some(client) = clients.get(&7) {
+                    client.sender.frame_pending.store(false, Ordering::Release);
+                }
+                render_clients(
+                    app,
+                    clients,
+                    foreground,
+                    &mut interactive_size,
+                    true,
+                    false,
+                    &mut scratch,
+                )
+            };
+
+        let sent_dock = |rx: &mpsc::Receiver<ServerMessage>| {
+            rx.try_iter()
+                .any(|message| matches!(message, ServerMessage::ShellDock(Some(_))))
+        };
+        assert!(render(&mut app, &mut clients, &mut foreground));
+        assert!(sent_dock(&rx), "the first frame carries the rect");
+
+        for interest in [SurfaceInterest::Suspended, SurfaceInterest::Prepared] {
+            assert!(apply(
+                AppEvent::ClientSurfaceInterest { id: 7, interest },
+                &mut app,
+                &mut clients,
+                &mut foreground,
+                &mut (80, 24),
+                &mut next_activity,
+            ));
+        }
+        assert!(render(&mut app, &mut clients, &mut foreground));
+        assert!(sent_dock(&rx), "the unchanged rect is sent again");
     }
 
     #[test]
