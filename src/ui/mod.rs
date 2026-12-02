@@ -2764,6 +2764,37 @@ mod dock_projection_tests {
     }
 
     #[test]
+    fn session_delete_confirmation_publishes_drawn_overlay_bounds() {
+        let _env = crate::persist::test_env("session-delete-overlay-projection");
+        let area = Rect::new(0, 0, 120, 40);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        app.named_session_menu = Some(crate::app::session_menu::NamedSessionMenu {
+            generation: 1,
+            rows: vec![],
+            cursor: 0,
+            scroll: 0,
+            loading: false,
+            prompt: None,
+            error: None,
+            preparing: false,
+        });
+        app.session_delete_confirm = Some("review".into());
+        let mut buffer = Buffer::empty(area);
+        let mut target = RenderTarget::new(&mut buffer, area);
+        let projection = render_projection(&mut target, &mut app);
+        let dock = projection.shell_dock.unwrap();
+        let modal = projection.shell_overlay.unwrap();
+        assert!(modal.width > 0 && modal.height > 0);
+        assert!(modal.right() > dock.x && modal.x < dock.right());
+        assert!(target.overlay_dims_background());
+        assert!(target.overlay_owns_input());
+        assert_eq!(buffer[(modal.x, modal.y)].symbol(), "┌");
+    }
+
+    #[test]
     fn machine_picker_projects_only_its_native_modal_rectangle() {
         let _env = crate::persist::test_env("machine-picker-overlay-projection");
         let (tx, _rx) = std::sync::mpsc::channel();

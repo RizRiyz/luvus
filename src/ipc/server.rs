@@ -231,6 +231,7 @@ struct ClientState {
     cell_width_px: u16,
     cell_height_px: u16,
     terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    colors_known: bool,
     render_buf: Buffer,
     last_frame: Option<protocol::FrameData>,
     behind: bool,
@@ -252,6 +253,12 @@ struct ClientState {
     clipboard_receipt: Option<u64>,
 }
 
+struct ReportedDisplay {
+    terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    colors_known: bool,
+    interest: SurfaceInterest,
+}
+
 #[derive(Default)]
 struct RenderScratch {
     damage: HashMap<crate::ids::PaneId, crate::terminal::vt::DamageSnapshot>,
@@ -267,7 +274,7 @@ impl ClientState {
         rows: u16,
         cell_width_px: u16,
         cell_height_px: u16,
-        terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
+        display: ReportedDisplay,
         last_activity: u64,
     ) -> Self {
         let size = (cols.max(1), rows.max(1));
@@ -276,7 +283,8 @@ impl ClientState {
             size,
             cell_width_px,
             cell_height_px,
-            terminal_colors,
+            terminal_colors: display.terminal_colors,
+            colors_known: display.colors_known,
             render_buf: Buffer::empty(Rect::new(0, 0, size.0, size.1)),
             last_frame: None,
             behind: false,
@@ -285,7 +293,7 @@ impl ClientState {
             retained_hyperlinks: Vec::new(),
             retained_ready: false,
             last_activity,
-            interest: SurfaceInterest::Active,
+            interest: display.interest,
             prepare_ticket: None,
             shell_dock_layout: protocol::ShellDockLayout::default(),
             shell_sidebars: None,
@@ -802,6 +810,8 @@ fn apply(
             cols,
             rows,
             terminal_colors,
+            colors_known,
+            interest,
         } => {
             crate::logging::event(
                 crate::logging::EventKind::ServerClientAttach,
@@ -828,15 +838,39 @@ fn apply(
                     // fallback aspect.
                     0,
                     0,
-                    terminal_colors,
+                    ReportedDisplay {
+                        terminal_colors,
+                        colors_known,
+                        interest,
+                    },
                     activity,
                 ),
             );
-            app.commander = None;
-            *foreground = Some(id);
-            apply_foreground_client(app, clients, *foreground);
+            if interest == SurfaceInterest::Active {
+                app.commander = None;
+                *foreground = Some(id);
+                apply_foreground_client(app, clients, *foreground);
+            }
             app.mark_runtime_scans_dirty();
             true
+        }
+        AppEvent::HostTerminalColors(_) => false,
+        AppEvent::ClientTerminalColors { id, colors } => {
+            let Some(client) = clients.get_mut(&id) else {
+                return false;
+            };
+            let applies = client.interest == SurfaceInterest::Active && *foreground == Some(id);
+            let unchanged = client.colors_known && client.terminal_colors == colors;
+            client.terminal_colors = colors.clone();
+            client.colors_known = true;
+            if unchanged || !applies || app.config.theme != "terminal" {
+                return false;
+            }
+            if let Some(colors) = colors {
+                app.apply_terminal_colors(&colors)
+            } else {
+                app.clear_host_terminal_colors()
+            }
         }
         AppEvent::ClientDetach { id } => {
             crate::logging::event(
@@ -1305,11 +1339,13 @@ fn apply_foreground_client(app: &mut App, clients: &Clients, foreground: Option<
         return;
     };
     app.set_client_cell_pixels(client.cell_width_px, client.cell_height_px);
-    if app.config.theme != "terminal" {
+    if app.config.theme != "terminal" || !client.colors_known {
         return;
     }
     if let Some(colors) = client.terminal_colors.as_ref() {
         app.apply_terminal_colors(colors);
+    } else {
+        app.clear_host_terminal_colors();
     }
 }
 
@@ -1911,12 +1947,6 @@ fn render_client(
         }
         client.last_shell_workspaces = shell_workspaces;
     }
-    // The client samples the dock background from full frames only. Once
-    // the sample cell is readable again, don't leave it on the old palette.
-    let refresh_dock_base = client
-        .last_shell_dock
-        .is_some_and(|dock| !dock.can_sample_background())
-        && shell_dock.is_some_and(|dock| dock.can_sample_background());
     if client.shell_dock_dirty || shell_dock != client.last_shell_dock {
         if client
             .send_control(ServerMessage::ShellDock(shell_dock))
@@ -1932,7 +1962,6 @@ fn render_client(
     }
 
     let full = force_all
-        || refresh_dock_base
         || client.force_full
         || client.behind
         || client.last_frame.as_ref().is_none_or(|previous| {
@@ -2195,6 +2224,8 @@ pub(super) fn handle_client(
             cols,
             rows,
             terminal_colors,
+            colors_known: true,
+            interest: protocol::SurfaceInterest::Active,
         })
         .is_err()
     {
@@ -2397,7 +2428,15 @@ pub(super) fn handle_client(
                 let _ = app_tx.send(AppEvent::ClientDetach { id });
                 break;
             }
-            Ok(ClientMessage::Hello { .. } | ClientMessage::TerminalColors(_)) => {}
+            Ok(ClientMessage::TerminalColors(colors)) => {
+                if app_tx
+                    .send(AppEvent::ClientTerminalColors { id, colors })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(ClientMessage::Hello { .. }) => {}
         }
     }
 }
@@ -2695,7 +2734,11 @@ mod tests {
                 rows,
                 0,
                 0,
-                None,
+                super::ReportedDisplay {
+                    terminal_colors: None,
+                    colors_known: true,
+                    interest: SurfaceInterest::Active,
+                },
                 activity,
             ),
             rx,
@@ -2750,10 +2793,10 @@ mod tests {
         let (mut client, rx) = display_client(160, 46, 1);
         client.machine_capable = true;
         client.shell_dock_layout.owns_workspaces = true;
-        let render = |app: &mut App, client: &mut ClientState| {
+        let render = |app: &mut App, client: &mut ClientState, force_all: bool| {
             client.sender.frame_pending.store(false, Ordering::Release);
             assert!(
-                super::render_client(app, client, true, false, false, &HashMap::new()).enqueued
+                super::render_client(app, client, true, force_all, false, &HashMap::new()).enqueued
             );
             rx.try_iter().last().unwrap()
         };
@@ -2763,7 +2806,7 @@ mod tests {
                 &frame.cells[usize::from(dock.y) * usize::from(frame.width) + usize::from(dock.x)];
             crate::ipc::protocol::unpack(cell.bg)
         };
-        let ServerMessage::Frame(initial) = render(&mut app, &mut client) else {
+        let ServerMessage::Frame(initial) = render(&mut app, &mut client, false) else {
             panic!("expected initial full frame");
         };
         let old = sample(initial, client.last_shell_dock.unwrap());
@@ -2772,7 +2815,7 @@ mod tests {
         app.theme.base = new;
         assert_ne!(old, new);
         client.force_full = true; // e.g. a full frame requested while Settings is open
-        let ServerMessage::Frame(dimmed) = render(&mut app, &mut client) else {
+        let ServerMessage::Frame(dimmed) = render(&mut app, &mut client, true) else {
             panic!("expected full frame while Settings is open");
         };
         let dock = client.last_shell_dock.unwrap();
@@ -2780,15 +2823,18 @@ mod tests {
         assert_ne!(sample(dimmed, dock), new);
 
         app.close_settings();
-        let ServerMessage::Frame(restored) = render(&mut app, &mut client) else {
+        assert!(app.force_redraw);
+        let forced = std::mem::take(&mut app.force_redraw);
+        let ServerMessage::Frame(restored) = render(&mut app, &mut client, forced) else {
             panic!("a diff cannot refresh the cached dock background");
         };
+        assert!(forced, "closing Settings must request a full repaint");
         let dock = client.last_shell_dock.unwrap();
         assert!(!dock.overlay_dims_background);
         assert_eq!(sample(restored, dock), new);
         app.show_toast("Copied");
         assert!(matches!(
-            render(&mut app, &mut client),
+            render(&mut app, &mut client, false),
             ServerMessage::FrameDiff(_)
         ));
     }
@@ -3928,7 +3974,11 @@ mod tests {
             32,
             0,
             0,
-            None,
+            super::ReportedDisplay {
+                terminal_colors: None,
+                colors_known: true,
+                interest: SurfaceInterest::Active,
+            },
             1,
         );
         let frame = || {
