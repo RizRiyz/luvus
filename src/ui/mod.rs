@@ -2008,16 +2008,33 @@ pub(crate) fn clip_columns(s: &str, max: usize) -> String {
 /// it floats over everything; the loop clears it after ~1.4s.
 fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, app: &App) {
     use ratatui::widgets::Borders;
-    let w = (display_width(text) as u16 + 6).min(area.width);
+    let w = display_width(text)
+        .saturating_add(6)
+        .min(usize::from(area.width)) as u16;
     let h = 3u16;
     if w < 6 || area.height < h + 3 {
         return;
     }
-    let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.bottom().saturating_sub(h + 2); // just above the status line
-    let rect = Rect::new(x, y, w, h);
+    let mut rect = Rect::new(area.x + (area.width - w) / 2, y, w, h);
     if let Some(dock) = app.client_shell_dock_rect {
-        // Toast pixels outside the dock must not grow the menu's skip rectangle.
+        if f.overlay_owns_input() && !rect.intersection(dock).is_empty() {
+            // One wire rectangle can't describe both a popup and a separate
+            // toast without hiding the dock rows between them. Fit the toast
+            // beside the dock instead, leaving the popup's coverage unchanged.
+            let left = dock.x.saturating_sub(area.x);
+            let right = area.right().saturating_sub(dock.right());
+            let (start, available) = if left >= right {
+                (area.x, left)
+            } else {
+                (dock.right(), right)
+            };
+            let width = w.min(available);
+            if width < 6 {
+                return;
+            }
+            rect = Rect::new(start + (available - width) / 2, y, width, h);
+        }
         f.record_dock_occlusion(rect.intersection(dock));
         if !f.overlay_owns_input() {
             // The dock's resize seam can extend below its rows.
@@ -2040,7 +2057,14 @@ fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, app: &App
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("✓ ", Style::new().fg(t.green)),
-            Span::styled(text.to_string(), Style::new().fg(t.text).bold()),
+            Span::styled(
+                if rect.width < w {
+                    truncate(text, usize::from(inner.width.saturating_sub(2)))
+                } else {
+                    text.to_string()
+                },
+                Style::new().fg(t.text).bold(),
+            ),
         ]))
         .alignment(Alignment::Center),
         inner,
@@ -2780,6 +2804,50 @@ mod dock_projection_tests {
         assert!(target.overlay_owns_input());
         assert_eq!(with_toast.shell_overlay, Some(menu));
         assert!(buffer.content.iter().any(|cell| cell.symbol() == "✓"));
+    }
+
+    #[test]
+    fn long_toast_keeps_dock_rows_visible_below_a_workspace_menu() {
+        let _env = crate::persist::test_env("workspace-menu-long-toast");
+        let area = Rect::new(0, 0, 160, 46);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        let mut layout = app.sidebars.to_config();
+        layout.left.docks = vec!["workspaces".into()];
+        for right in [false, true] {
+            if right {
+                std::mem::swap(&mut layout.left, &mut layout.right);
+            }
+            app.sidebars = crate::app::Sidebars::from_config(&layout);
+            app.open_ws_menu(0, if right { 137 } else { 2 }, 4);
+            let mut buffer = Buffer::empty(area);
+            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+            let menu = projection.shell_overlay.unwrap();
+            let dock = projection.shell_dock.unwrap();
+            assert!(!menu.intersection(dock).is_empty());
+            assert!(menu.bottom() < 41 && dock.bottom() > 44);
+            let toast_row = 42;
+            let dock_row: Vec<_> = (dock.x..dock.right())
+                .map(|x| buffer[(x, toast_row)].clone())
+                .collect();
+
+            app.show_toast(format!("Copied {}", "x".repeat(160)));
+            buffer.reset();
+            let mut target = RenderTarget::new(&mut buffer, area);
+            let with_toast = render_projection(&mut target, &mut app);
+            assert!(target.overlay_owns_input());
+            assert_eq!(with_toast.shell_overlay, Some(menu));
+            assert!((dock.x..dock.right())
+                .map(|x| &buffer[(x, toast_row)])
+                .eq(dock_row.iter()));
+            let row: String = (area.x..area.right())
+                .map(|x| buffer[(x, toast_row)].symbol())
+                .collect();
+            assert!(row.contains("✓ Copied") && row.contains('…'), "{row}");
+            app.toast = None;
+        }
     }
 
     #[test]
