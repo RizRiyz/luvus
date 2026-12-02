@@ -2123,25 +2123,6 @@ fn handle_dock_input(
                 }
                 return Ok(false);
             }
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if let Some(seam) = dock
-                    .rect
-                    .filter(|rect| !rect.workspace_modal)
-                    .and_then(|rect| rect.resize)
-                    .filter(|seam| {
-                        mouse.column == seam.column
-                            && mouse.row >= seam.top
-                            && mouse.row < seam.bottom
-                    })
-                {
-                    // Remote chrome is client-owned: claim its resize gesture
-                    // locally so the visible seam follows the pointer without
-                    // waiting for an SSH round trip. Local keeps the native
-                    // server path that was already immediate.
-                    dock.width_drag = Some(seam);
-                    return Ok(matches!(active, Endpoint::Remote { .. }));
-                }
-            }
         }
     }
     if !machines.is_empty() && dock.sidebars.is_none() && !dock.overlay_open() {
@@ -2162,19 +2143,24 @@ fn handle_dock_input(
                     return Ok(true);
                 }
             }
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if let Some(resize) = dock
-                    .rect
-                    .filter(|rect| !rect.workspace_modal)
-                    .and_then(|rect| rect.resize)
-                {
-                    if mouse.column == resize.column
-                        && mouse.row >= resize.top
-                        && mouse.row < resize.bottom
+        }
+    }
+    if !dock.overlay_open() && (dock.sidebars.is_some() || !machines.is_empty()) {
+        if let (ClientMessage::Mouse(mouse), Some(rect)) = (message, dock.rect) {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) && !rect.workspace_modal {
+                if let Some(seam) = rect.resize.filter(|seam| {
+                    mouse.column == seam.column && mouse.row >= seam.top && mouse.row < seam.bottom
+                }) {
+                    if rect
+                        .overlay
+                        .is_some_and(|overlay| overlay.contains(mouse.column, mouse.row))
                     {
-                        dock.width_drag = Some(resize);
+                        // Don't start a resize here or forward the press to the native seam.
                         return Ok(true);
                     }
+                    // Scoped remote chrome resizes locally; scoped Local keeps the native path.
+                    dock.width_drag = Some(seam);
+                    return Ok(dock.sidebars.is_none() || matches!(active, Endpoint::Remote { .. }));
                 }
             }
         }
@@ -6993,6 +6979,111 @@ mod tests {
             "search cannot select a workspace the filter hid"
         );
         assert!(dock.selected_hit.is_none());
+    }
+
+    #[test]
+    fn toast_blocks_new_dock_resizes_but_not_an_owned_drag() {
+        let _env = crate::persist::test_env("dock-toast-resize");
+        let socket = crate::persist::ensure_config_dir().join("sock");
+        let _listener = crate::ipc::transport::bind(&socket).unwrap();
+        let writer = Arc::new(Mutex::new(crate::ipc::transport::connect(&socket).unwrap()));
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let (events, _receiver) = std::sync::mpsc::sync_channel(1);
+        let mut machines = HashMap::from([(
+            "box".into(),
+            machine_with_sessions("box", &["default"], MachineState::Online),
+        )]);
+        let remote = Endpoint::Remote {
+            machine_id: "box".into(),
+            session: "default".into(),
+        };
+        let layout = crate::config::Config::default().sidebars();
+        let width = layout.left.width;
+        let seam = protocol::ShellResize {
+            left: true,
+            column: width - 1,
+            top: 2,
+            bottom: 23,
+            origin: 0,
+            maximum: 44,
+        };
+        for scoped in [true, false] {
+            let mut dock = DockState {
+                sidebars: scoped.then(|| protocol::ShellSidebars {
+                    revision: 1,
+                    layout: layout.clone(),
+                    workspace_paths: false,
+                }),
+                workspace_width: Some(width),
+                rect: Some(ShellDockRect {
+                    resize: Some(seam),
+                    session_slot: None,
+                    session_button: None,
+                    overlay: Some(protocol::ShellDockBlock {
+                        x: seam.column - 1,
+                        y: 19,
+                        width: 12,
+                        height: 3,
+                    }),
+                    overlay_dims_background: false,
+                    workspace_focused: false,
+                    workspace_modal: false,
+                    x: 0,
+                    y: 2,
+                    width,
+                    height: 21,
+                    show_paths: false,
+                    normal_fg: 0,
+                    secondary_fg: 0,
+                    active_fg: 0,
+                    active_secondary_fg: 0,
+                    active_bg: 0,
+                    branch_fg: 0,
+                    chrome: DockState::default().form_theme,
+                }),
+                ..DockState::default()
+            };
+            let mut mouse = |dock: &mut DockState, kind, row| {
+                handle_dock_input(
+                    &ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+                        kind,
+                        column: seam.column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    dock,
+                    &remote,
+                    &mut None,
+                    &mut None,
+                    &mut machines,
+                    &writer,
+                    &mut terminal,
+                    &events,
+                )
+                .unwrap()
+            };
+            assert!(
+                mouse(&mut dock, MouseEventKind::Down(MouseButton::Left), 20),
+                "a covered seam press must not be forwarded to the server"
+            );
+            assert!(
+                dock.width_drag.is_none(),
+                "a covered seam must not start a drag (scoped: {scoped})"
+            );
+            assert!(mouse(&mut dock, MouseEventKind::Down(MouseButton::Left), 6));
+            assert_eq!(dock.width_drag, Some(seam));
+            assert!(mouse(&mut dock, MouseEventKind::Up(MouseButton::Left), 20));
+            assert!(
+                dock.width_drag.is_none(),
+                "release over a toast still ends an existing drag"
+            );
+        }
     }
 
     #[test]

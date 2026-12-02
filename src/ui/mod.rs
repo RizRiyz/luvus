@@ -59,18 +59,18 @@ impl<'a> RenderTarget<'a> {
     }
     /// Clear an input-owning popup and record its bounds for the client-owned dock.
     pub(crate) fn clear_overlay(&mut self, area: Rect) {
-        self.overlay_owns_input |= self.clear_occluding_rect(area);
-    }
-    /// Clear an opaque region without claiming input. The wire format carries
-    /// one rectangle, so stacked overlays use their union.
-    fn clear_occluding_rect(&mut self, area: Rect) -> bool {
         let area = self.area.intersection(area);
-        if area.is_empty() {
-            return false;
+        if !area.is_empty() {
+            self.record_dock_occlusion(area);
+            self.overlay_owns_input = true;
+            self.render_widget(Clear, area);
         }
-        self.overlay = Some(self.overlay.map_or(area, |rect| rect.union(area)));
-        self.render_widget(Clear, area);
-        true
+    }
+    /// The wire format carries one rectangle, so stacked overlays use their union.
+    fn record_dock_occlusion(&mut self, area: Rect) {
+        if !area.is_empty() {
+            self.overlay = Some(self.overlay.map_or(area, |rect| rect.union(area)));
+        }
     }
     pub(crate) fn overlay_owns_input(&self) -> bool {
         self.overlay_owns_input
@@ -671,7 +671,7 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
         app.new_ws_rect = None;
         app.last_cursor = None;
         if let Some((text, _)) = &app.toast {
-            draw_toast(f, area, text, &t);
+            draw_toast(f, area, text, &t, app);
         }
         return;
     }
@@ -1275,7 +1275,7 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     }
     // A transient toast (e.g. "Copied") flashes on top of everything.
     if let Some((text, _)) = &app.toast {
-        draw_toast(f, area, text, &t);
+        draw_toast(f, area, text, &t, app);
     }
 
     let cursor = if app.mode == Mode::PaneNavigate
@@ -2006,7 +2006,7 @@ pub(crate) fn clip_columns(s: &str, max: usize) -> String {
 
 /// A small centered toast box near the bottom (e.g. "✓ Copied"). Drawn last, so
 /// it floats over everything; the loop clears it after ~1.4s.
-fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme) {
+fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, app: &App) {
     use ratatui::widgets::Borders;
     let w = (display_width(text) as u16 + 6).min(area.width);
     let h = 3u16;
@@ -2016,7 +2016,21 @@ fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme) {
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.bottom().saturating_sub(h + 2); // just above the status line
     let rect = Rect::new(x, y, w, h);
-    f.clear_occluding_rect(rect);
+    if let Some(dock) = app.client_shell_dock_rect {
+        // Toast pixels outside the dock must not grow the menu's skip rectangle.
+        f.record_dock_occlusion(rect.intersection(dock));
+        if !f.overlay_owns_input() {
+            // The dock's resize seam can extend below its rows.
+            let seam = app
+                .left_seam
+                .filter(|seam| seam.x == dock.right().saturating_sub(1))
+                .or(app.right_seam);
+            if let Some(seam) = seam {
+                f.record_dock_occlusion(rect.intersection(seam));
+            }
+        }
+    }
+    f.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.accent).bg(t.surface0))
@@ -2743,6 +2757,29 @@ mod dock_projection_tests {
             "the owner-local dock remains visible outside the picker"
         );
         assert_ne!(projection.shell_overlay, Some(area));
+    }
+
+    #[test]
+    fn toast_outside_workspaces_does_not_enlarge_the_menu_overlay() {
+        let _env = crate::persist::test_env("workspace-menu-toast");
+        let area = Rect::new(0, 0, 160, 46);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        app.open_ws_menu(0, 2, 4);
+        let mut buffer = Buffer::empty(area);
+        let mut target = RenderTarget::new(&mut buffer, area);
+        let menu_only = render_projection(&mut target, &mut app);
+        let menu = menu_only.shell_overlay.unwrap();
+        let dock = menu_only.shell_dock.unwrap();
+        assert!(!menu.intersection(dock).is_empty());
+
+        app.show_toast("Copied");
+        let with_toast = render_projection(&mut target, &mut app);
+        assert!(target.overlay_owns_input());
+        assert_eq!(with_toast.shell_overlay, Some(menu));
+        assert!(buffer.content.iter().any(|cell| cell.symbol() == "✓"));
     }
 
     #[test]
