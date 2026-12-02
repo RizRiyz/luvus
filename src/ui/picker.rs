@@ -506,6 +506,10 @@ pub(super) fn draw_pane_rename(
     draw_rename(f, area, cat.menu_rename, buf, cursor, hover, cat, t)
 }
 
+pub(super) fn rename_rect(area: Rect) -> Rect {
+    centered_rect(area, area.width.saturating_sub(6).clamp(36, 64), 6)
+}
+
 /// Shared single-field rename modal (tab / workspace): a title, an editable
 /// buffer, and the clickable ⏎/esc footer hints. Returns each hint's rect.
 #[allow(clippy::too_many_arguments)]
@@ -520,8 +524,7 @@ fn draw_rename(
     t: &Theme,
 ) -> (Option<Rect>, Option<Rect>) {
     dim_backdrop(f, area, t);
-    let w = area.width.saturating_sub(6).clamp(36, 64).min(area.width);
-    let modal = centered_rect(area, w, 6);
+    let modal = rename_rect(area);
     f.render_widget(Clear, modal);
     let block = Block::new()
         .borders(Borders::ALL)

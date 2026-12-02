@@ -927,6 +927,17 @@ pub(super) fn draw_delete_confirm(
     draw_named_delete_confirm(f, area, &name, &head, hover, t)
 }
 
+pub(super) fn delete_confirm_rect(area: Rect) -> Rect {
+    let w = area.width.saturating_sub(6).clamp(30, 60).min(area.width);
+    let h = 6u16.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
 /// Generic delete confirmation for resources that are not filesystem paths.
 /// Keeping the renderer string-based avoids filesystem probes on the app loop.
 pub(super) fn draw_named_delete_confirm(
@@ -948,11 +959,7 @@ pub(super) fn draw_named_delete_confirm(
             }
         }
     }
-    let w = area.width.saturating_sub(6).clamp(30, 60).min(area.width);
-    let h = 6u16;
-    let mx = area.x + (area.width.saturating_sub(w)) / 2;
-    let my = area.y + (area.height.saturating_sub(h)) / 2;
-    let modal = Rect::new(mx, my, w, h);
+    let modal = delete_confirm_rect(area);
     f.render_widget(Clear, modal);
     let block = Block::new()
         .borders(Borders::ALL)

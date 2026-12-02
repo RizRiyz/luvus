@@ -173,6 +173,22 @@ pub(crate) fn shell_overlay_rect(app: &App, area: Rect) -> Option<Rect> {
             return Some(*rect);
         }
     }
+    if let Some(rect) = app.worktree_prompt_rect {
+        return Some(rect);
+    }
+    if let Some((_, rect)) = app
+        .worktree_open_rects
+        .iter()
+        .find(|(hit, _)| matches!(hit, crate::app::PickerHit::Modal))
+    {
+        return Some(*rect);
+    }
+    if app.worktree_delete.is_some() {
+        return Some(files::delete_confirm_rect(area));
+    }
+    if app.ws_rename.is_some() {
+        return Some(picker::rename_rect(area));
+    }
     if let Some(rect) = app
         .settings_modal_rect
         .or(app.changelog_modal_rect)
@@ -183,13 +199,19 @@ pub(crate) fn shell_overlay_rect(app: &App, area: Rect) -> Option<Rect> {
 
     let mut popup: Option<Rect> = None;
     let mut include = |rect: Rect| {
+        if rect.is_empty() {
+            return;
+        }
         popup = Some(match popup {
             None => rect,
             Some(current) => current.union(rect),
         });
     };
     if let Some(menu) = &app.ws_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
+        menu.items
+            .iter()
+            .chain(&menu.quick_rects)
+            .for_each(|(_, rect)| include(*rect));
     }
     if let Some(menu) = &app.tab_menu {
         menu.items.iter().for_each(|(_, rect)| include(*rect));
@@ -344,10 +366,14 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
         .search
         .as_mut()
         .map(|search| std::mem::take(&mut search.rects));
-    let ws_menu_items = app
-        .ws_menu
-        .as_mut()
-        .map(|menu| std::mem::take(&mut menu.items));
+    let ws_menu_state = app.ws_menu.as_mut().map(|menu| {
+        (
+            std::mem::take(&mut menu.items),
+            std::mem::take(&mut menu.quick_rects),
+            menu.quick_open,
+            menu.quick_selected,
+        )
+    });
     let tab_menu_state = app.tab_menu.as_mut().map(|menu| {
         (
             std::mem::take(&mut menu.items),
@@ -518,8 +544,13 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
     if let (Some(rects), Some(search)) = (search_rects, app.search.as_mut()) {
         search.rects = rects;
     }
-    if let (Some(items), Some(menu)) = (ws_menu_items, app.ws_menu.as_mut()) {
-        menu.items = items;
+    if let (Some(state), Some(menu)) = (ws_menu_state, app.ws_menu.as_mut()) {
+        (
+            menu.items,
+            menu.quick_rects,
+            menu.quick_open,
+            menu.quick_selected,
+        ) = state;
     }
     if let (Some((items, swap_rects, swap_open)), Some(menu)) =
         (tab_menu_state, app.tab_menu.as_mut())
@@ -2796,6 +2827,36 @@ mod dock_projection_tests {
             "the owner-local dock remains visible outside the picker"
         );
         assert_ne!(projection.shell_overlay, Some(area));
+    }
+
+    #[test]
+    fn workspace_dialogs_preserve_dock_rows_outside_their_bounds() {
+        use crate::app::WsMenuItem;
+        let _env = crate::persist::test_env("workspace-dialog-projection");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        let area = Rect::new(0, 0, 120, 40);
+        for action in [
+            WsMenuItem::NewWorktree,
+            WsMenuItem::OpenWorktree,
+            WsMenuItem::DeleteWorktree,
+            WsMenuItem::Rename,
+        ] {
+            app.open_ws_menu(0, 2, 4);
+            app.ws_menu_action(action);
+            let mut buffer = Buffer::empty(area);
+            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+            let overlay = projection.shell_overlay.expect("dialog owns a rectangle");
+            assert!(
+                overlay.x > 0 && overlay.y > 0,
+                "{action:?} covers the dock: {overlay:?}"
+            );
+            app.handle_event(crate::event::AppEvent::Key(
+                ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Esc),
+            ));
+        }
     }
 }
 

@@ -1823,7 +1823,8 @@ fn render_client(
                         overlay_dims_background: app.picker.is_some(),
                         workspace_focused: app.sidebar_focus
                             == Some(crate::app::SidebarListFocus::Workspaces),
-                        workspace_modal: app.mode != crate::app::Mode::Normal
+                        workspace_modal: shell_overlay.is_some()
+                            || app.mode != crate::app::Mode::Normal
                             || app.ws_menu.is_some()
                             || app.ws_rename.is_some()
                             || app.named_session_menu.is_some(),
