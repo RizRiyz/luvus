@@ -422,13 +422,6 @@ impl DockState {
     }
 }
 
-fn shell_block_contains(block: protocol::ShellDockBlock, x: u16, y: u16) -> bool {
-    x >= block.x
-        && x < block.x.saturating_add(block.width)
-        && y >= block.y
-        && y < block.y.saturating_add(block.height)
-}
-
 fn frame_diff_intersects_rect(diff: &protocol::FrameDiff, rect: Rect) -> bool {
     let width = u32::from(diff.width);
     if width == 0 || rect.is_empty() {
@@ -2070,12 +2063,7 @@ fn cache_dock_projection(
     let (x, y) = dock.rect.map_or((0, 0), |rect| (rect.x, rect.y));
     // A full frame can arrive while a modal is open (e.g. on resize). Do not
     // keep its dimmed backdrop or popup border as the normal dock palette.
-    if dock.rect.is_some_and(|rect| {
-        rect.overlay_dims_background
-            || rect
-                .overlay
-                .is_some_and(|overlay| shell_block_contains(overlay, x, y))
-    }) {
+    if dock.rect.is_some_and(|rect| !rect.can_sample_background()) {
         return;
     }
     let index = usize::from(y)
@@ -2885,6 +2873,16 @@ fn handle_dock_input(
     }
     let point = (mouse.column, mouse.row).into();
     let dock_area = Rect::new(rect.x, rect.y, rect.width, rect.height);
+    // A non-modal overlay (such as a toast) only blocks the cells it covers.
+    if rect
+        .overlay
+        .is_some_and(|overlay| overlay.contains(mouse.column, mouse.row))
+    {
+        if matches!(mouse.kind, MouseEventKind::Moved) && dock.hover.take().is_some() {
+            dock.dirty = true;
+        }
+        return Ok(false);
+    }
     if matches!(mouse.kind, MouseEventKind::Moved) {
         let hover = dock
             .hits
@@ -2915,15 +2913,6 @@ fn handle_dock_input(
         };
         dock.dirty = true;
         return Ok(true);
-    }
-    // A server-owned popup may overlap the appended endpoint rows. Its pixels
-    // and input remain authoritative; only unobscured endpoint cells belong to
-    // this client-side hit layer.
-    if rect
-        .overlay
-        .is_some_and(|overlay| shell_block_contains(overlay, mouse.column, mouse.row))
-    {
-        return Ok(false);
     }
     if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
         let point = (mouse.column, mouse.row).into();
@@ -4873,7 +4862,7 @@ fn paint_dock_content(
                 cell.set_bg(dim_bg);
             }
         }
-        cells.retain(|(x, y, _)| !shell_block_contains(overlay, *x, *y));
+        cells.retain(|(x, y, _)| !overlay.contains(*x, *y));
     }
     super::client::sync_begin();
     super::client::paint(terminal, &cells, *cursor, cursor_visible, false, cursor)?;

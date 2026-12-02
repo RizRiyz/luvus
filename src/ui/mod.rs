@@ -27,6 +27,7 @@ pub struct RenderTarget<'a> {
     buf: &'a mut Buffer,
     area: Rect,
     overlay: Option<Rect>,
+    overlay_owns_input: bool,
     overlay_dims_background: bool,
     cursor: Option<(u16, u16)>,
     cursor_visible: bool,
@@ -40,6 +41,7 @@ impl<'a> RenderTarget<'a> {
             buf,
             area,
             overlay: None,
+            overlay_owns_input: false,
             overlay_dims_background: false,
             cursor: None,
             cursor_visible: false,
@@ -55,14 +57,23 @@ impl<'a> RenderTarget<'a> {
     pub fn render_widget<W: Widget>(&mut self, widget: W, area: Rect) {
         widget.render(area, self.buf);
     }
-    /// Clear an opaque overlay and record the same bounds for the client-owned dock.
-    /// The wire format carries one rectangle, so stacked overlays use their union.
+    /// Clear an input-owning popup and record its bounds for the client-owned dock.
     pub(crate) fn clear_overlay(&mut self, area: Rect) {
+        self.overlay_owns_input |= self.clear_occluding_rect(area);
+    }
+    /// Clear an opaque region without claiming input. The wire format carries
+    /// one rectangle, so stacked overlays use their union.
+    fn clear_occluding_rect(&mut self, area: Rect) -> bool {
         let area = self.area.intersection(area);
-        if !area.is_empty() {
-            self.overlay = Some(self.overlay.map_or(area, |rect| rect.union(area)));
-            self.render_widget(Clear, area);
+        if area.is_empty() {
+            return false;
         }
+        self.overlay = Some(self.overlay.map_or(area, |rect| rect.union(area)));
+        self.render_widget(Clear, area);
+        true
+    }
+    pub(crate) fn overlay_owns_input(&self) -> bool {
+        self.overlay_owns_input
     }
     /// Dim the backdrop without occluding the client-owned dock or changing symbols.
     fn dim_overlay_background(&mut self, area: Rect, fg: Option<Color>, bg: Color) {
@@ -590,6 +601,7 @@ pub(crate) fn patch_terminal_damage(
 
 fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     f.overlay = None;
+    f.overlay_owns_input = false;
     f.overlay_dims_background = false;
     let t = app.theme.clone();
     // The active i18n catalog (Copy `&'static`), passed to draw fns that don't
@@ -2004,7 +2016,7 @@ fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme) {
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.bottom().saturating_sub(h + 2); // just above the status line
     let rect = Rect::new(x, y, w, h);
-    f.clear_overlay(rect);
+    f.clear_occluding_rect(rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.accent).bg(t.surface0))

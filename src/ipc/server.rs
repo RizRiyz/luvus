@@ -1823,7 +1823,7 @@ fn render_client(
                         overlay_dims_background: target.overlay_dims_background(),
                         workspace_focused: app.sidebar_focus
                             == Some(crate::app::SidebarListFocus::Workspaces),
-                        workspace_modal: shell_overlay.is_some()
+                        workspace_modal: target.overlay_owns_input()
                             || app.mode != crate::app::Mode::Normal
                             || app.ws_menu.is_some()
                             || app.ws_rename.is_some()
@@ -1911,6 +1911,12 @@ fn render_client(
         }
         client.last_shell_workspaces = shell_workspaces;
     }
+    // The client samples the dock background from full frames only. Once
+    // the sample cell is readable again, don't leave it on the old palette.
+    let refresh_dock_base = client
+        .last_shell_dock
+        .is_some_and(|dock| !dock.can_sample_background())
+        && shell_dock.is_some_and(|dock| dock.can_sample_background());
     if client.shell_dock_dirty || shell_dock != client.last_shell_dock {
         if client
             .send_control(ServerMessage::ShellDock(shell_dock))
@@ -1926,6 +1932,7 @@ fn render_client(
     }
 
     let full = force_all
+        || refresh_dock_base
         || client.force_full
         || client.behind
         || client.last_frame.as_ref().is_none_or(|previous| {
@@ -2693,6 +2700,97 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn toast_occludes_dock_rows_without_claiming_dock_input() {
+        let _env = crate::persist::test_env("toast-shell-dock");
+        let (tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        let (mut client, _rx) = display_client(100, 30, 1);
+        client.machine_capable = true;
+        client.shell_dock_layout.owns_workspaces = true;
+        let mut layout = app.sidebars.to_config();
+        layout.left.docks = vec!["workspaces".into()];
+        client.shell_sidebars = Some(crate::ipc::protocol::ShellSidebars {
+            revision: 1,
+            layout,
+            workspace_paths: false,
+        });
+        app.show_toast("x".repeat(84));
+
+        assert!(
+            super::render_client(&mut app, &mut client, true, false, false, &HashMap::new())
+                .enqueued
+        );
+        let dock = client.last_shell_dock.unwrap();
+        let toast = dock.overlay.expect("toast still covers cells");
+        assert!(toast.x < dock.x + dock.width && toast.y < dock.y + dock.height);
+        assert!(!dock.workspace_modal, "a toast must not steal dock input");
+
+        client.sender.frame_pending.store(false, Ordering::Release);
+        app.help_open = true;
+        assert!(
+            super::render_client(&mut app, &mut client, true, false, false, &HashMap::new())
+                .enqueued
+        );
+        assert!(
+            client.last_shell_dock.unwrap().workspace_modal,
+            "the underlying modal still owns input"
+        );
+    }
+
+    #[test]
+    fn closing_dimmed_settings_sends_a_sampleable_dock_frame() {
+        use ratatui::style::Color;
+
+        let _env = crate::persist::test_env("settings-dock-palette");
+        let (tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(160, 46, tx).unwrap();
+        let (mut client, rx) = display_client(160, 46, 1);
+        client.machine_capable = true;
+        client.shell_dock_layout.owns_workspaces = true;
+        let render = |app: &mut App, client: &mut ClientState| {
+            client.sender.frame_pending.store(false, Ordering::Release);
+            assert!(
+                super::render_client(app, client, true, false, false, &HashMap::new()).enqueued
+            );
+            rx.try_iter().last().unwrap()
+        };
+        let sample = |frame: crate::ipc::protocol::FrameData,
+                      dock: crate::ipc::protocol::ShellDockRect| {
+            let cell =
+                &frame.cells[usize::from(dock.y) * usize::from(frame.width) + usize::from(dock.x)];
+            crate::ipc::protocol::unpack(cell.bg)
+        };
+        let ServerMessage::Frame(initial) = render(&mut app, &mut client) else {
+            panic!("expected initial full frame");
+        };
+        let old = sample(initial, client.last_shell_dock.unwrap());
+        app.open_settings();
+        let new = Color::Rgb(12, 34, 56);
+        app.theme.base = new;
+        assert_ne!(old, new);
+        client.force_full = true; // e.g. a full frame requested while Settings is open
+        let ServerMessage::Frame(dimmed) = render(&mut app, &mut client) else {
+            panic!("expected full frame while Settings is open");
+        };
+        let dock = client.last_shell_dock.unwrap();
+        assert!(dock.overlay_dims_background);
+        assert_ne!(sample(dimmed, dock), new);
+
+        app.close_settings();
+        let ServerMessage::Frame(restored) = render(&mut app, &mut client) else {
+            panic!("a diff cannot refresh the cached dock background");
+        };
+        let dock = client.last_shell_dock.unwrap();
+        assert!(!dock.overlay_dims_background);
+        assert_eq!(sample(restored, dock), new);
+        app.show_toast("Copied");
+        assert!(matches!(
+            render(&mut app, &mut client),
+            ServerMessage::FrameDiff(_)
+        ));
     }
 
     #[test]
