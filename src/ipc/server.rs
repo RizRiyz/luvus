@@ -231,6 +231,7 @@ struct ClientState {
     cell_width_px: u16,
     cell_height_px: u16,
     terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    /// Distinguishes “probe still running” from “this display reported none”.
     colors_known: bool,
     render_buf: Buffer,
     last_frame: Option<protocol::FrameData>,
@@ -253,18 +254,18 @@ struct ClientState {
     clipboard_receipt: Option<u64>,
 }
 
-struct ReportedDisplay {
-    terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
-    colors_known: bool,
-    interest: SurfaceInterest,
-}
-
 #[derive(Default)]
 struct RenderScratch {
     damage: HashMap<crate::ids::PaneId, crate::terminal::vt::DamageSnapshot>,
     generations: HashMap<crate::ids::PaneId, u64>,
     order: Vec<u64>,
     dead: Vec<u64>,
+}
+
+struct ReportedDisplay {
+    terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    colors_known: bool,
+    interest: SurfaceInterest,
 }
 
 impl ClientState {
@@ -414,8 +415,8 @@ pub fn run() -> Result<()> {
     app.reconcile_automations();
     shutdown::install(tx.clone());
 
-    let mut terminal_theme_enabled = app.config.theme == "terminal";
-    let terminal_theme = Arc::new(AtomicBool::new(terminal_theme_enabled));
+    // New attaches probe only while Terminal or theme-follow needs host colors.
+    let terminal_theme = Arc::new(AtomicBool::new(app.wants_host_color_probe()));
     api::start_server(api_listener, tx.clone(), events);
     start_client_listener(client_listener, tx.clone(), terminal_theme.clone());
     drop(startup_lock);
@@ -475,6 +476,7 @@ pub fn run() -> Result<()> {
     // rate so their final coalesced revision is not delayed.
     let mut last_rearm = Instant::now();
     loop {
+        terminal_theme.store(app.wants_host_color_probe(), Ordering::Relaxed);
         // Pending + clients attached → wait only until the cap frees up.
         // Otherwise sleep until the next real deadline, or block on the
         // channel when nothing is due (PTY/API/client/signal wake the loop).
@@ -557,12 +559,6 @@ pub fn run() -> Result<()> {
             );
             record_event_render_request(source, changed, &mut render_request);
         }
-        let enabled = app.config.theme == "terminal";
-        if enabled != terminal_theme_enabled {
-            terminal_theme_enabled = enabled;
-            terminal_theme.store(enabled, Ordering::Relaxed);
-        }
-
         if app.should_quit {
             broadcast(
                 &mut clients,
@@ -846,6 +842,8 @@ fn apply(
                     activity,
                 ),
             );
+            // A background handshake is not the current display. Its colors stay
+            // on that client until it becomes Active.
             if interest == SurfaceInterest::Active {
                 app.commander = None;
                 *foreground = Some(id);
@@ -860,16 +858,26 @@ fn apply(
                 return false;
             };
             let applies = client.interest == SurfaceInterest::Active && *foreground == Some(id);
-            let unchanged = client.colors_known && client.terminal_colors == colors;
-            client.terminal_colors = colors.clone();
-            client.colors_known = true;
-            if unchanged || !applies || app.config.theme != "terminal" {
-                return false;
-            }
-            if let Some(colors) = colors {
-                app.apply_terminal_colors(&colors)
-            } else {
-                app.clear_host_terminal_colors()
+            match colors {
+                Some(colors) => {
+                    let unchanged =
+                        client.colors_known && client.terminal_colors.as_ref() == Some(&colors);
+                    client.terminal_colors = Some(colors.clone());
+                    client.colors_known = true;
+                    if unchanged || !applies {
+                        return false;
+                    }
+                    app.apply_terminal_colors(&colors)
+                }
+                None => {
+                    let unchanged = client.colors_known && client.terminal_colors.is_none();
+                    client.terminal_colors = None;
+                    client.colors_known = true;
+                    if unchanged || !applies {
+                        return false;
+                    }
+                    app.clear_host_terminal_colors()
+                }
             }
         }
         AppEvent::ClientDetach { id } => {
@@ -1333,13 +1341,13 @@ fn latest_client(clients: &Clients) -> Option<u64> {
 }
 
 /// Adopt the foreground client's per-display state. Cell pixels drive automatic
-/// split geometry; the palette only matters for the `terminal` theme.
+/// split geometry; host colors can update the UI theme and pane appearance.
 fn apply_foreground_client(app: &mut App, clients: &Clients, foreground: Option<u64>) {
     let Some(client) = foreground.and_then(|id| clients.get(&id)) else {
         return;
     };
     app.set_client_cell_pixels(client.cell_width_px, client.cell_height_px);
-    if app.config.theme != "terminal" || !client.colors_known {
+    if !client.colors_known {
         return;
     }
     if let Some(colors) = client.terminal_colors.as_ref() {
@@ -2171,13 +2179,21 @@ pub(super) fn handle_client(
     {
         return;
     }
-    let terminal_colors = if probe_terminal {
-        match protocol::read_message::<_, ClientMessage>(&mut reader) {
-            Ok(ClientMessage::TerminalColors(colors)) => colors,
-            _ => return,
-        }
+    // A background connection sends its non-Active interest before colors.
+    // Reading that interest first keeps the new client from becoming the
+    // foreground display and applying its palette during handshake.
+    let mut interest = SurfaceInterest::Active;
+    let (terminal_colors, colors_known) = if probe_terminal {
+        let colors = loop {
+            match protocol::read_message::<_, ClientMessage>(&mut reader) {
+                Ok(ClientMessage::SurfaceInterest(next)) => interest = next,
+                Ok(ClientMessage::TerminalColors(next)) => break next,
+                _ => return,
+            }
+        };
+        (colors, true)
     } else {
-        None
+        (None, true)
     };
 
     let (message_tx, message_rx) = mpsc::channel::<ServerMessage>();
@@ -2224,8 +2240,8 @@ pub(super) fn handle_client(
             cols,
             rows,
             terminal_colors,
-            colors_known: true,
-            interest: protocol::SurfaceInterest::Active,
+            colors_known,
+            interest,
         })
         .is_err()
     {
@@ -2718,6 +2734,222 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    fn host_report(bg: [u8; 3]) -> crate::terminal::theme_probe::TerminalColors {
+        crate::terminal::theme_probe::TerminalColors {
+            fg: [0xee, 0xee, 0xee],
+            bg,
+            palette: [[0; 3]; 16],
+            palette_mask: 1,
+        }
+    }
+
+    fn connect_display(
+        id: u64,
+        colors: Option<crate::terminal::theme_probe::TerminalColors>,
+        colors_known: bool,
+        interest: SurfaceInterest,
+    ) -> AppEvent {
+        let (messages, _rx) = mpsc::channel();
+        AppEvent::ClientConnected {
+            id,
+            messages,
+            frame_pending: Arc::new(AtomicBool::new(false)),
+            cols: 80,
+            rows: 24,
+            terminal_colors: colors,
+            colors_known,
+            interest,
+        }
+    }
+
+    #[test]
+    fn suspended_handshake_keeps_the_current_display_palette() {
+        let _env = crate::persist::test_env("theme-owner-background");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("terminal");
+        let dark = host_report([0x11, 0x11, 0x11]);
+        let mut clients = HashMap::new();
+        let mut foreground = None;
+        let mut size = (80, 24);
+        let mut activity = 1;
+        assert!(apply(
+            connect_display(1, Some(dark.clone()), true, SurfaceInterest::Active),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        let light = host_report([0xf8, 0xf8, 0xf8]);
+        assert!(apply(
+            connect_display(2, Some(light.clone()), true, SurfaceInterest::Suspended),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert_eq!(foreground, Some(1));
+        assert_eq!(clients[&2].interest, SurfaceInterest::Suspended);
+        assert_eq!(clients[&2].terminal_colors.as_ref(), Some(&light));
+        assert_eq!(app.host_terminal_colors.as_ref(), Some(&dark));
+        assert_eq!(app.theme, crate::ui::theme::Theme::terminal_native());
+        for color in [
+            app.theme.crust,
+            app.theme.mantle,
+            app.theme.base,
+            app.theme.surface0,
+            app.theme.surface1,
+            app.theme.overlay0,
+            app.theme.overlay1,
+            app.theme.subtext0,
+            app.theme.subtext1,
+            app.theme.text,
+            app.theme.accent,
+            app.theme.sel_bg,
+            app.theme.border,
+            app.theme.border_focus,
+            app.theme.green,
+            app.theme.mint,
+            app.theme.amber,
+            app.theme.coral,
+        ] {
+            assert!(
+                !matches!(color, ratatui::style::Color::Rgb(_, _, _)),
+                "terminal UI must stay on Reset or ANSI, not {color:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_empty_foreground_restores_terminal_fallback() {
+        let _env = crate::persist::test_env("theme-owner-clear");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("terminal");
+        let dark = host_report([0x11, 0x11, 0x11]);
+        let mut clients = HashMap::new();
+        let mut foreground = None;
+        let mut size = (80, 24);
+        let mut activity = 1;
+        assert!(apply(
+            connect_display(1, Some(dark), true, SurfaceInterest::Active),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert!(apply(
+            connect_display(2, None, true, SurfaceInterest::Active),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert_eq!(foreground, Some(2));
+        assert!(app.host_terminal_colors.is_none());
+        assert_eq!(app.config.theme, "terminal");
+        assert_eq!(app.theme, crate::ui::theme::Theme::terminal_native());
+    }
+
+    #[test]
+    fn pending_probe_does_not_clear_and_a_later_report_applies() {
+        let _env = crate::persist::test_env("theme-owner-pending");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("terminal");
+        let dark = host_report([0x11, 0x11, 0x11]);
+        let mut clients = HashMap::new();
+        let mut foreground = None;
+        let mut size = (80, 24);
+        let mut activity = 1;
+        assert!(apply(
+            connect_display(1, Some(dark.clone()), true, SurfaceInterest::Active),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert!(apply(
+            connect_display(2, None, false, SurfaceInterest::Active),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert_eq!(foreground, Some(2));
+        assert_eq!(
+            app.host_terminal_colors.as_ref(),
+            Some(&dark),
+            "a probe that has not arrived must not clear the previous display"
+        );
+        let light = host_report([0xf8, 0xf8, 0xf8]);
+        assert!(apply(
+            AppEvent::ClientTerminalColors {
+                id: 2,
+                colors: Some(light.clone()),
+            },
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert_eq!(app.host_terminal_colors.as_ref(), Some(&light));
+    }
+
+    #[test]
+    fn activating_a_suspended_client_replays_its_cached_colors() {
+        let _env = crate::persist::test_env("theme-owner-replay");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("terminal");
+        let dark = host_report([0x11, 0x11, 0x11]);
+        let light = host_report([0xf8, 0xf8, 0xf8]);
+        let mut clients = HashMap::new();
+        let mut foreground = None;
+        let mut size = (80, 24);
+        let mut activity = 1;
+        assert!(apply(
+            connect_display(1, Some(dark), true, SurfaceInterest::Active),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert!(apply(
+            connect_display(2, Some(light.clone()), true, SurfaceInterest::Suspended),
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert!(apply(
+            AppEvent::ClientSurfaceInterest {
+                id: 2,
+                interest: SurfaceInterest::Active,
+            },
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert_eq!(foreground, Some(2));
+        assert_eq!(app.host_terminal_colors.as_ref(), Some(&light));
+    }
+
     fn display_client(
         cols: u16,
         rows: u16,
@@ -2736,7 +2968,7 @@ mod tests {
                 0,
                 super::ReportedDisplay {
                     terminal_colors: None,
-                    colors_known: true,
+                    colors_known: false,
                     interest: SurfaceInterest::Active,
                 },
                 activity,
@@ -3976,7 +4208,7 @@ mod tests {
             0,
             super::ReportedDisplay {
                 terminal_colors: None,
-                colors_known: true,
+                colors_known: false,
                 interest: SurfaceInterest::Active,
             },
             1,
