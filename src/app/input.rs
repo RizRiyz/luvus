@@ -10818,6 +10818,67 @@ mod link_click_tests {
         assert_eq!(app.pending_open_url.as_deref(), Some(URL));
     }
 
+    #[test]
+    fn keyboard_pane_menu_ignores_a_link_drawn_at_the_pane_center() {
+        let _env = crate::persist::test_env("pane-menu-center-link");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let pane = app.layout().focus;
+        let pane_rect = app
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .expect("pane geometry")
+            .1;
+        let center = (
+            pane_rect.x.saturating_add(pane_rect.width / 2),
+            pane_rect.y.saturating_add(pane_rect.height / 2),
+        );
+        let content = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .expect("pane content")
+            .1;
+        assert!(
+            center.0 >= content.x
+                && center.0 < content.right()
+                && center.1 >= content.y
+                && center.1 < content.bottom(),
+            "the pane center must land in its terminal grid"
+        );
+        let grid_col = center.0 - content.x;
+        let grid_row = center.1 - content.y;
+        let start = grid_col.saturating_sub(8);
+        app.panes
+            .get(&pane)
+            .unwrap()
+            .engine
+            .lock()
+            .unwrap()
+            .advance(format!("\x1b[{};{}H{URL}", grid_row + 1, start + 1).as_bytes());
+        assert!(
+            app.link_at_screen(center.0, center.1).is_some(),
+            "the center cell is a real link"
+        );
+
+        app.open_focused_pane_menu();
+        assert!(app.pane_menu.as_ref().unwrap().link.is_none());
+        assert!(!app.pane_menu_items().contains(&PaneMenuItem::OpenLink));
+        assert!(!app.pane_menu_items().contains(&PaneMenuItem::OpenFile));
+
+        app.open_pane_menu(pane, center.0, center.1);
+        assert_eq!(
+            app.pane_menu.as_ref().unwrap().link,
+            Some(LinkTarget::Url(URL.to_string())),
+            "a right-click on the same cell still offers the link"
+        );
+        assert!(app.pane_menu_items().contains(&PaneMenuItem::OpenLink));
+    }
+
     /// The double-click fallback: the whitespace-delimited word under a cell,
     /// with the single span it covers. Used when a cell isn't a path or URL.
     #[test]

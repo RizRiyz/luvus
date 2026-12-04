@@ -8668,12 +8668,17 @@ impl App {
             .unwrap_or((1, 1));
         self.open_pane_menu(pane, anchor.0, anchor.1);
         if self.pane_menu.is_some() {
+            // The anchor is the pane center, not a cell the user pointed at.
+            // Drop the link lookup so a URL drawn there cannot become Open Link.
+            if let Some(menu) = self.pane_menu.as_mut() {
+                menu.link = None;
+                menu.center_on_anchor = true;
+            }
             let first = self
                 .pane_menu_items()
                 .iter()
                 .position(|item| *item != PaneMenuItem::Divider);
             if let Some(menu) = self.pane_menu.as_mut() {
-                menu.center_on_anchor = true;
                 menu.selected = first;
             }
         }
