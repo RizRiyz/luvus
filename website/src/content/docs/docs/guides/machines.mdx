@@ -355,6 +355,22 @@ after a crash. At most 64 unreconciled receipts and 256 KiB are retained. A full
 invalid, or unwritable journal blocks new installations before remote changes.
 Recovery never starts in the background or reuses an earlier installation approval.
 
+### Post-quantum key exchange
+
+Luvus runs your installed OpenSSH and does not override its algorithm choices,
+so a machine connection uses post-quantum hybrid key exchange whenever both the
+local and remote OpenSSH offer it: `mlkem768x25519-sha256` from OpenSSH 9.9
+(the default from 10.0), or `sntrup761x25519-sha512` from OpenSSH 9.0.
+`luvus doctor` reports which one your local `ssh` supports. To confirm what a
+host actually negotiates, run:
+
+```sh
+ssh -v dev@buildbox exit 2>&1 | grep "kex: algorithm"
+```
+
+This protects the session keys against later decryption. Host keys and login
+signatures remain classical (Ed25519 or RSA), as in every OpenSSH release.
+
 ## Client-owned sidebars
 
 Both sidebars follow the client window across Local, remote workspaces, and

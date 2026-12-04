@@ -186,18 +186,20 @@ touches the agent's stored session.
 ## Fork a session into a new pane
 
 Sometimes you want to try a different direction without losing where you are.
-**Fork to New Pane** branches the agent conversation in the current pane into a
-brand new pane beside it. The fork inherits the **entire context** of the
-original session, but under a new session id, so the two run independently: keep
-the original going in the left pane and explore the branch on the right, with no
-crossed wires.
+**Fork Right** and **Fork Down** branch the agent conversation in the current
+pane into a brand new pane beside or below it. The fork inherits the **entire
+context** of the original session, but under a new session id, so the two run
+independently: keep the original going and explore the branch next to it, with
+no crossed wires.
 
-Two ways to trigger it:
+Ways to trigger it:
 
-- **Right-click** the pane and choose **Fork to New Pane**.
-- Press **`Ctrl+Space f`** to fork the focused pane.
-- Run `luvus agent fork <target>` from the CLI. Add `--name <alias>` to name
-  the new fork or `--no-focus` to leave the current view unchanged.
+- **Right-click** the pane and choose **Fork Right** or **Fork Down**.
+- Press **`Ctrl+Space f`** to fork the focused pane to the right, or
+  **`Ctrl+Space F`** to fork it below.
+- Run `luvus agent fork <target>` from the CLI. Add `--down` to stack the fork
+  below the source (`--right` is the default), `--name <alias>` to name the new
+  fork, or `--no-focus` to leave the current view unchanged.
 
 The new pane opens straight into the agent, already caught up on the whole
 conversation, exactly as if you had resumed it, except the original session is
@@ -257,7 +259,7 @@ an exact binding that was reported and persisted, which restores as
 without it, use `luvus pane report --agent devin --session <id>`. Scheduled
 Devin work is offered with **Read only** or **Full access**, not **Workspace**.
 
-Muse Code supports native detection and resume, but not **Fork to New Pane**.
+Muse Code supports native detection and resume, but not forking to a new pane.
 Its `/fork` command exists only inside the active TUI, and its CLI refuses to
 resume the same live session in a sibling pane.
 
@@ -270,7 +272,7 @@ Letta Code reports its exact selected conversation through an optional quiet
 `SessionStart` hook. Luvus persists that pane binding and resumes it with
 `letta --conversation <id>`, but does not inspect Letta memory, conversations,
 credentials, or cloud state. Letta does not currently expose a reviewed
-external conversation-fork command, so **Fork to New Pane** stays unavailable.
+external conversation-fork command, so forking to a new pane stays unavailable.
 
 ## Precise events: the integration hook
 

@@ -1036,11 +1036,13 @@ pub struct PaneMenu {
     pub document_preview: Option<(PathBuf, crate::files::preview::PreviewKind)>,
 }
 
-/// Where "Move to tab" sends the pane: an existing tab (by index) or a fresh one.
+/// Where "Move Pane" sends the pane: an existing tab (by index), a fresh one, or
+/// beside (`Axis::Col`) or below (`Axis::Row`) another pane in the workspace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MoveTarget {
     Tab(usize),
     NewTab,
+    NextTo { pane: PaneId, axis: Axis },
 }
 
 /// Why an existing pane could not be re-parented to another tab. Indices in
@@ -1054,6 +1056,10 @@ pub enum PaneMoveError {
     SameTab,
     TargetNotPaneTab,
     NoChange,
+    /// The anchor pane is missing, in another workspace, or not in a pane tab.
+    TargetPaneNotFound,
+    /// A pane cannot be placed next to itself.
+    SamePane,
 }
 
 /// The pane's new location after a successful move (internal zero-based indices).
@@ -1125,13 +1131,15 @@ pub enum PaneMenuItem {
     /// "Open File" — open the file path that was under the right-click, in luvus
     /// rather than the OS (docs/58). Offered only for a path that exists.
     OpenFile,
-    /// "Fork to new pane" — branch this pane's agent session into a new pane to
-    /// the right, preserving the original's context (docs/23). Shown only for
-    /// fork-capable agents.
+    /// "Fork Right" / "Fork Down": branch this pane's agent session into a new
+    /// pane to the right or below, preserving the original's context (docs/23).
+    /// Shown only for fork-capable agents.
     ForkPane,
+    ForkPaneDown,
     /// "What's running here?" — the OS process tree for this pane (docs/07).
     RunningCmd,
-    /// Parent row: hovering it opens a submenu of tabs to move this pane into.
+    /// Parent row ("Move Pane"): opens a submenu of tabs to move this pane into
+    /// and other panes to place it beside or below.
     MoveToTab,
     /// "Rename" this pane (sets its live name, shown on the title strip).
     RenamePane,
@@ -1151,6 +1159,7 @@ impl PaneMenuItem {
         PaneMenuItem::SplitHorizontal,
         PaneMenuItem::Transpose,
         PaneMenuItem::ForkPane,
+        PaneMenuItem::ForkPaneDown,
         PaneMenuItem::OpenLink,
         PaneMenuItem::OpenFile,
         PaneMenuItem::RunningCmd,
@@ -6216,6 +6225,7 @@ impl App {
     pub fn fork_agent_pane(
         &mut self,
         pane: PaneId,
+        axis: Axis,
         focus: bool,
     ) -> Result<AgentForkResult, AgentForkError> {
         if !self.panes.contains_key(&pane) {
@@ -6259,7 +6269,7 @@ impl App {
             crate::agent::fork_command(&agent, &sid).ok_or(AgentForkError::UnsupportedAgent)?;
 
         let new_id = self
-            .spawn_and_attach_new_pane(wsi, ti, pane, Axis::Col, focus, |app| {
+            .spawn_and_attach_new_pane(wsi, ti, pane, axis, focus, |app| {
                 app.spawn_resume_pane(cwd, &fork)
             })
             .ok_or(AgentForkError::SpawnFailed)?;
@@ -6305,7 +6315,13 @@ impl App {
     /// TUI compatibility wrapper: the existing pane/mission actions fork and
     /// follow the new sibling, while unsupported panes remain a quiet no-op.
     pub fn fork_pane(&mut self, pane: PaneId) -> bool {
-        self.fork_agent_pane(pane, true).is_ok()
+        self.fork_pane_toward(pane, Axis::Col)
+    }
+
+    /// Fork beside (`Axis::Col`) or below (`Axis::Row`) the source pane and
+    /// follow the new sibling, as the pane menu and fork shortcuts do.
+    pub fn fork_pane_toward(&mut self, pane: PaneId, axis: Axis) -> bool {
+        self.fork_agent_pane(pane, axis, true).is_ok()
     }
 
     fn new_tab(&mut self) {
@@ -7381,7 +7397,9 @@ impl App {
             .iter()
             .copied()
             .filter(|it| has_move || *it != PaneMenuItem::MoveToTab)
-            .filter(|it| can_fork || *it != PaneMenuItem::ForkPane)
+            .filter(|it| {
+                can_fork || !matches!(it, PaneMenuItem::ForkPane | PaneMenuItem::ForkPaneDown)
+            })
             .filter(|it| can_transpose || *it != PaneMenuItem::Transpose)
             .filter(|it| has_url || *it != PaneMenuItem::OpenLink)
             .filter(|it| has_file || *it != PaneMenuItem::OpenFile)
@@ -8131,7 +8149,7 @@ impl App {
         if self.active_is_git() || self.active_is_orch() || self.active_is_mission() {
             return;
         }
-        let move_targets = self.pane_move_targets();
+        let move_targets = self.pane_move_targets(pane);
         let can_fork = self.can_fork_pane(pane);
         let can_transpose = self
             .pane_location(pane)
@@ -8189,7 +8207,7 @@ impl App {
     /// The tabs this pane could move into: every other real pane tab in the
     /// workspace (not the current one, not a dashboard), then a fresh tab. Empty
     /// when there's nowhere useful to move (one pane in one tab).
-    fn pane_move_targets(&self) -> Vec<(MoveTarget, String)> {
+    fn pane_move_targets(&self, source: PaneId) -> Vec<(MoveTarget, String)> {
         let wsi = self.active_ws;
         let cur = self.workspaces[wsi].active_tab;
         let mut targets = Vec::new();
@@ -8212,7 +8230,52 @@ impl App {
         if other_tabs || many_panes {
             targets.push((MoveTarget::NewTab, self.catalog.menu_new_tab.to_string()));
         }
+        // Then beside / below every other pane in this workspace: panes in the
+        // current tab first (rearranging), then those in other pane tabs, which
+        // carry their tab label so equal names stay distinguishable.
+        let tabs = &self.workspaces[wsi].tabs;
+        let order = std::iter::once(cur).chain((0..tabs.len()).filter(|ti| *ti != cur));
+        for ti in order {
+            let Some(tab) = tabs.get(ti).filter(|tab| tab.is_renameable()) else {
+                continue;
+            };
+            for anchor in tab.layout.leaves() {
+                if anchor == source {
+                    continue;
+                }
+                let mut label = self.pane_move_label(anchor);
+                if ti != cur {
+                    let tab_label = tab.name.clone().unwrap_or_else(|| format!("#{}", ti + 1));
+                    label = format!("{label} · {tab_label}");
+                }
+                for (axis, template) in [
+                    (Axis::Col, self.catalog.menu_move_right_of),
+                    (Axis::Row, self.catalog.menu_move_below),
+                ] {
+                    targets.push((
+                        MoveTarget::NextTo { pane: anchor, axis },
+                        template.replace("{pane}", &label),
+                    ));
+                }
+            }
+        }
         targets
+    }
+
+    /// A short name for a pane in the move menu: its alias, else its agent,
+    /// else its numeric ID (the same ID `luvus pane` commands accept).
+    fn pane_move_label(&self, pane: PaneId) -> String {
+        let id = pane.0.to_string();
+        let name = self.agent_name_for(pane).map(str::to_string).or_else(|| {
+            self.is_agent_pane(pane)
+                .then(|| self.status.get(&pane).map(|st| st.agent.clone()))
+                .flatten()
+                .filter(|agent| !agent.is_empty())
+        });
+        match name {
+            Some(name) => format!("{name} ({id})"),
+            None => self.catalog.menu_pane_id.replace("{id}", &id),
+        }
     }
 
     /// Move `pane` into another tab in its current workspace, keeping its process
@@ -8240,6 +8303,8 @@ impl App {
         if !self.workspaces[wsi].tabs[src].is_renameable() {
             return Err(PaneMoveError::SourceNotPaneTab);
         }
+        // Tab of the anchor pane for `NextTo`, resolved before anything changes.
+        let mut anchor_tab = 0;
         match target {
             MoveTarget::Tab(ti) => {
                 let tabs = &self.workspaces[wsi].tabs;
@@ -8259,6 +8324,16 @@ impl App {
                 if source_is_lone_tab {
                     return Err(PaneMoveError::NoChange);
                 }
+            }
+            MoveTarget::NextTo { pane: anchor, .. } => {
+                if anchor == pane {
+                    return Err(PaneMoveError::SamePane);
+                }
+                anchor_tab = self.workspaces[wsi]
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.is_renameable() && tab.layout.contains(anchor))
+                    .ok_or(PaneMoveError::TargetPaneNotFound)?;
             }
         }
 
@@ -8286,6 +8361,21 @@ impl App {
                     .tabs
                     .push(Tab::panes(TileLayout::new(pane)));
                 self.workspaces[wsi].tabs.len() - 1
+            }
+            MoveTarget::NextTo { pane: anchor, axis } => {
+                // The anchor stays in its tab, so only a different source tab can
+                // have emptied; removing it shifts later tabs down by one.
+                let mut ti = anchor_tab;
+                if emptied {
+                    self.workspaces[wsi].tabs.remove(src);
+                    if src < ti {
+                        ti -= 1;
+                    }
+                }
+                let layout = &mut self.workspaces[wsi].tabs[ti].layout;
+                layout.focus = anchor;
+                layout.split_focused(axis, pane);
+                ti
             }
         };
 
@@ -8525,7 +8615,10 @@ impl App {
             PaneMenuItem::SplitHorizontal => self.split(Axis::Row), // stacked
             PaneMenuItem::Transpose => {} // handled above without changing focus
             PaneMenuItem::ForkPane => {
-                self.fork_pane(pane);
+                self.fork_pane_toward(pane, Axis::Col);
+            }
+            PaneMenuItem::ForkPaneDown => {
+                self.fork_pane_toward(pane, Axis::Row);
             }
             PaneMenuItem::OpenLink | PaneMenuItem::OpenFile => {
                 if let Some(t) = link {
@@ -18903,7 +18996,7 @@ fi
         app.workspaces[0].active_tab = 0; // back to the pane we'll move
 
         // The submenu offers tab #1 as a target.
-        let targets = app.pane_move_targets();
+        let targets = app.pane_move_targets(p);
         assert!(
             targets.iter().any(|(t, _)| *t == MoveTarget::Tab(1)),
             "tab 1 is a move target"
@@ -19001,7 +19094,7 @@ fi
         app.open_mission_control(0);
         app.workspaces[0].active_tab = 0;
         assert!(
-            !app.pane_move_targets()
+            !app.pane_move_targets(pane)
                 .iter()
                 .any(|(target, _)| *target == MoveTarget::Tab(1)),
             "dashboard tabs are not offered as pane destinations"
@@ -20093,6 +20186,186 @@ fi
         assert_eq!(app.workspaces.len(), 1);
         assert_eq!(app.ws().tabs.len(), 1);
         assert!(app.resumable.is_empty());
+    }
+
+    #[test]
+    fn fork_down_stacks_the_fork_below_and_the_menu_offers_both_directions() {
+        let _env = crate::persist::test_env("fork-pane-down");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let src = app.layout().focus;
+        {
+            let st = app.status.get_mut(&src).unwrap();
+            st.agent = "claude".into();
+            st.agent_session = Some(AgentSession {
+                agent: "claude".into(),
+                session_id: "sess-down".into(),
+            });
+        }
+        app.open_pane_menu(src, 1, 1);
+        let items = app.pane_menu_items();
+        assert!(
+            items.contains(&PaneMenuItem::ForkPane),
+            "Fork Right is offered"
+        );
+        assert!(
+            items.contains(&PaneMenuItem::ForkPaneDown),
+            "Fork Down is offered"
+        );
+        app.pane_menu_action(PaneMenuItem::ForkPaneDown);
+
+        let fork = app.layout().focus;
+        assert_ne!(fork, src, "the fork is focused");
+        let area = Rect::new(0, 0, 120, 40);
+        let rs = app.layout().pane_rect(area, src).unwrap();
+        let rf = app.layout().pane_rect(area, fork).unwrap();
+        assert_eq!(
+            (rf.x, rf.width),
+            (rs.x, rs.width),
+            "the fork shares the column"
+        );
+        assert!(rf.y > rs.y, "the fork sits below its source");
+
+        // The shortcut forks the focused pane downward too.
+        app.layout_mut().focus = src;
+        app.run_cmd(crate::app::keys::Cmd::ForkSessionDown);
+        assert_eq!(app.layout().len(), 3, "Ctrl+Space F forks again");
+
+        // A plain shell offers neither fork row.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut plain = App::new(80, 24, tx).unwrap();
+        let pane = plain.layout().focus;
+        plain.open_pane_menu(pane, 1, 1);
+        let items = plain.pane_menu_items();
+        assert!(!items.contains(&PaneMenuItem::ForkPane));
+        assert!(!items.contains(&PaneMenuItem::ForkPaneDown));
+    }
+
+    #[test]
+    fn move_menu_offers_beside_and_below_every_other_pane_in_the_workspace() {
+        let _env = crate::persist::test_env("pane-move-next-to-menu");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let a = app.layout().focus;
+        app.split(Axis::Col);
+        let b = app.layout().focus;
+        app.run_cmd(crate::app::keys::Cmd::NewTab);
+        let c = app.layout().focus;
+        app.workspaces[0].active_tab = 0;
+
+        let targets = app.pane_move_targets(a);
+        let label = |target: MoveTarget| {
+            targets
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, label)| label.clone())
+        };
+        let below_b = label(MoveTarget::NextTo {
+            pane: b,
+            axis: Axis::Row,
+        })
+        .expect("below b");
+        assert!(below_b.starts_with("Below "), "{below_b}");
+        assert!(below_b.contains(&b.0.to_string()), "{below_b}");
+        assert!(label(MoveTarget::NextTo {
+            pane: b,
+            axis: Axis::Col
+        })
+        .is_some());
+        let beside_c = label(MoveTarget::NextTo {
+            pane: c,
+            axis: Axis::Col,
+        })
+        .expect("beside c");
+        assert!(
+            beside_c.ends_with(" · #2"),
+            "another tab's pane names its tab: {beside_c}"
+        );
+        assert!(
+            label(MoveTarget::NextTo {
+                pane: a,
+                axis: Axis::Col
+            })
+            .is_none(),
+            "a pane is never offered next to itself"
+        );
+        let first_pane_row = targets
+            .iter()
+            .position(|(t, _)| matches!(t, MoveTarget::NextTo { .. }))
+            .unwrap();
+        assert_eq!(
+            targets[first_pane_row].0,
+            MoveTarget::NextTo {
+                pane: b,
+                axis: Axis::Col
+            },
+            "panes in the current tab come first"
+        );
+    }
+
+    #[test]
+    fn move_next_to_a_pane_in_another_tab_collapses_the_emptied_source_tab() {
+        let _env = crate::persist::test_env("pane-move-next-to-tab");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let a = app.layout().focus;
+        app.run_cmd(crate::app::keys::Cmd::NewTab);
+        let b = app.layout().focus;
+        app.run_cmd(crate::app::keys::Cmd::NewTab);
+        let c = app.layout().focus;
+
+        // `a` is alone in tab 0; moving it below `c` removes tab 0, so `c`'s tab
+        // shifts from index 2 to 1.
+        let moved = app
+            .move_pane_to_tab(
+                a,
+                MoveTarget::NextTo {
+                    pane: c,
+                    axis: Axis::Row,
+                },
+            )
+            .unwrap();
+        assert_eq!(moved.tab, 1);
+        assert_eq!(app.ws().tabs.len(), 2);
+        assert_eq!(app.ws().active_tab, 1);
+        assert!(app.ws().tabs[0].layout.contains(b));
+        assert!(app.ws().tabs[1].layout.contains(a) && app.ws().tabs[1].layout.contains(c));
+        assert_eq!(app.layout().focus, a);
+        let area = Rect::new(0, 0, 120, 40);
+        assert!(
+            app.layout().pane_rect(area, a).unwrap().y > app.layout().pane_rect(area, c).unwrap().y
+        );
+        assert!(app.panes.contains_key(&a), "the moved pane keeps its PTY");
+
+        assert_eq!(
+            app.move_pane_to_tab(
+                a,
+                MoveTarget::NextTo {
+                    pane: a,
+                    axis: Axis::Col
+                }
+            ),
+            Err(PaneMoveError::SamePane)
+        );
+        let before = app.ws().tabs[1].layout.leaves();
+        app.create_workspace_at(std::env::temp_dir());
+        let other = app.layout().focus;
+        assert_eq!(
+            app.move_pane_to_tab(
+                a,
+                MoveTarget::NextTo {
+                    pane: other,
+                    axis: Axis::Col
+                }
+            ),
+            Err(PaneMoveError::TargetPaneNotFound),
+            "a pane only moves within its own workspace"
+        );
+        assert_eq!(
+            app.workspaces[0].tabs[1].layout.leaves(),
+            before,
+            "failure is atomic"
+        );
     }
 
     #[test]

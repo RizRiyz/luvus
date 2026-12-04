@@ -1079,6 +1079,45 @@ fn pane_move_api_moves_to_new_and_existing_tabs_without_restarting() {
 }
 
 #[test]
+fn pane_move_api_places_a_pane_beside_or_below_another_pane() {
+    let _env = crate::persist::test_env("pane-move-api-next-to");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let a = app.layout().focus;
+    app.split(crate::layout::Axis::Col);
+    let b = app.layout().focus;
+    app.split(crate::layout::Axis::Col);
+    let c = app.layout().focus;
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+
+    let out = app
+        .dispatch(
+            "pane.move",
+            &json!({"pane": c.0.to_string(), "target_pane": a.0.to_string(), "direction": "down"}),
+        )
+        .expect("a pane moves below another pane in its tab");
+    assert_eq!(out["type"], "pane_move");
+    assert_eq!(out["tab"], "1");
+    let ra = app.layout().pane_rect(area, a).unwrap();
+    let rc = app.layout().pane_rect(area, c).unwrap();
+    assert_eq!((rc.x, rc.width), (ra.x, ra.width), "c shares a's column");
+    assert!(rc.y > ra.y, "c sits below a");
+    assert_eq!(app.layout().focus, c, "focus follows the moved pane");
+
+    // Direction defaults to right of the target pane.
+    app.dispatch(
+        "pane.move",
+        &json!({"pane": b.0.to_string(), "target_pane": c.0.to_string()}),
+    )
+    .expect("a pane moves beside another pane");
+    let rb = app.layout().pane_rect(area, b).unwrap();
+    let rc = app.layout().pane_rect(area, c).unwrap();
+    assert_eq!(rb.y, rc.y, "b shares c's row");
+    assert!(rb.x > rc.x, "b sits right of c");
+    assert!(app.panes.contains_key(&a) && app.panes.contains_key(&b) && app.panes.contains_key(&c));
+}
+
+#[test]
 fn pane_move_api_validates_destination_shape_and_range() {
     let _env = crate::persist::test_env("pane-move-api-invalid");
     let (tx, _rx) = std::sync::mpsc::channel();
@@ -1092,6 +1131,10 @@ fn pane_move_api_validates_destination_shape_and_range() {
         json!({"pane": pane.0.to_string(), "tab": 0}),
         json!({"pane": pane.0.to_string(), "tab": 9}),
         json!({"pane": pane.0.to_string(), "new_tab": "yes"}),
+        json!({"pane": pane.0.to_string(), "direction": "down", "new_tab": true}),
+        json!({"pane": pane.0.to_string(), "target_pane": pane.0.to_string()}),
+        json!({"pane": pane.0.to_string(), "target_pane": "999999"}),
+        json!({"pane": pane.0.to_string(), "target_pane": "x"}),
     ] {
         let err = app
             .dispatch("pane.move", &params)
