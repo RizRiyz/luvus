@@ -238,9 +238,11 @@ impl App {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(PaneId(parse_u32_value(value, "target_pane")?)),
             };
-            let destinations = usize::from(new_tab)
-                + usize::from(tab.is_some())
-                + usize::from(target_pane.is_some());
+            // Count a present `tab` even when it is malformed, so a bad value is
+            // rejected below instead of being ignored beside `target_pane`.
+            let tab_given = tab.is_some() || p.get("tab").is_some_and(|value| !value.is_null());
+            let destinations =
+                usize::from(new_tab) + usize::from(tab_given) + usize::from(target_pane.is_some());
             if destinations != 1 {
                 return Err((
                     "invalid_request".to_string(),

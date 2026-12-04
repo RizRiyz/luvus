@@ -1135,6 +1135,7 @@ fn pane_move_api_validates_destination_shape_and_range() {
         json!({"pane": pane.0.to_string(), "target_pane": pane.0.to_string()}),
         json!({"pane": pane.0.to_string(), "target_pane": "999999"}),
         json!({"pane": pane.0.to_string(), "target_pane": "x"}),
+        json!({"pane": pane.0.to_string(), "target_pane": pane.0.to_string(), "tab": "invalid"}),
     ] {
         let err = app
             .dispatch("pane.move", &params)

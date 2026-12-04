@@ -1643,7 +1643,7 @@ fn doctor(context: crate::i18n::cli::Context) -> i32 {
             Some(algorithm) => println!(
                 "  ✓ ssh-pq  {}",
                 context.render(
-                    "post-quantum key exchange: {algorithm} (used when the remote OpenSSH supports it)",
+                    "post-quantum key exchange available: {algorithm} (actual use depends on both hosts' SSH settings)",
                     &[("algorithm", algorithm)],
                 )
             ),
@@ -6618,7 +6618,7 @@ mod tests {
         for code in ["en", "es", "pt", "fr", "de", "id", "zh", "ja", "ko"] {
             let language = Language::from_code(code);
             let available = text(
-                "post-quantum key exchange: {algorithm} (used when the remote OpenSSH supports it)",
+                "post-quantum key exchange available: {algorithm} (actual use depends on both hosts' SSH settings)",
                 language,
             );
             assert!(available.contains("{algorithm}"), "{code}: {available}");
