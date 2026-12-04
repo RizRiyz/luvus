@@ -927,6 +927,17 @@ pub(super) fn draw_delete_confirm(
     draw_named_delete_confirm(f, area, &name, &head, hover, t)
 }
 
+pub(super) fn delete_confirm_rect(area: Rect) -> Rect {
+    let w = area.width.saturating_sub(6).clamp(30, 60).min(area.width);
+    let h = 6u16.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
 /// Generic delete confirmation for resources that are not filesystem paths.
 /// Keeping the renderer string-based avoids filesystem probes on the app loop.
 pub(super) fn draw_named_delete_confirm(
@@ -938,22 +949,10 @@ pub(super) fn draw_named_delete_confirm(
     t: &Theme,
 ) -> (Option<Rect>, Option<Rect>) {
     use ratatui::layout::Alignment;
-    use ratatui::widgets::{Block, Borders, Clear};
-    // Dim backdrop.
-    let buf = f.buffer_mut();
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_bg(t.crust);
-            }
-        }
-    }
-    let w = area.width.saturating_sub(6).clamp(30, 60).min(area.width);
-    let h = 6u16;
-    let mx = area.x + (area.width.saturating_sub(w)) / 2;
-    let my = area.y + (area.height.saturating_sub(h)) / 2;
-    let modal = Rect::new(mx, my, w, h);
-    f.render_widget(Clear, modal);
+    use ratatui::widgets::{Block, Borders};
+    f.dim_overlay_background(area, None, t.crust);
+    let modal = delete_confirm_rect(area);
+    f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.coral).bg(t.surface0))

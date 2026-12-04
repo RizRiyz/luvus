@@ -253,6 +253,9 @@ impl App {
     pub fn close_settings(&mut self) {
         self.settings = None;
         self.module_setting_edit = None;
+        // Settings dims the server frame, so the dock's cached background must
+        // be refreshed from a complete undimmed frame when it closes.
+        self.force_redraw = true;
     }
 
     /// Open the changelog modal (click the status-line version number), scrolled to

@@ -2330,6 +2330,14 @@ impl MenuScroll {
         offset
     }
 
+    #[cfg(test)]
+    pub(crate) fn popup_rect(&self, id: PopupId) -> Option<Rect> {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|&(drawn, rect, _)| (drawn == id).then_some(rect))
+    }
+
     /// Adjust one popup so `selected` remains inside its visible row window.
     pub fn reveal(&mut self, id: PopupId, selected: usize, window: usize, max: usize) {
         if window == 0 {
@@ -8005,6 +8013,9 @@ impl App {
     /// Keyboard navigation for the workspace context menu. Dividers are skipped;
     /// mouse-opened menus acquire a selection on the first navigation key.
     pub fn handle_ws_menu_key(&mut self, key: KeyEvent) {
+        // A stationary pointer over a different row must not undo keyboard
+        // navigation when the popup is drawn again.
+        self.hover = None;
         let Some(index) = self.ws_menu_target_index() else {
             self.ws_menu = None;
             return;
@@ -16222,6 +16233,7 @@ fi
         // it with Enter, then move down and run Copy Branch.
         app.open_ws_menu(0, 6, 6);
         app.pending_clipboard = None;
+        app.hover = Some((parent.x, parent.y - 1));
         while app.ws_menu.as_ref().and_then(|menu| menu.selected)
             != Some(
                 app.ws_menu_items(0)
@@ -16233,6 +16245,7 @@ fi
             app.handle_ws_menu_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         }
         app.handle_ws_menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(
             app.ws_menu.as_ref().unwrap().quick_open,
             "Enter opened the submenu"

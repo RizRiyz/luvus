@@ -361,12 +361,31 @@ pub struct ShellDockRect {
     pub chrome: MachineFormTheme,
 }
 
+impl ShellDockRect {
+    /// The client samples the dock background at its top-left cell.
+    pub(super) fn can_sample_background(&self) -> bool {
+        !self.overlay_dims_background
+            && !self
+                .overlay
+                .is_some_and(|overlay| overlay.contains(self.x, self.y))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShellDockBlock {
     pub x: u16,
     pub y: u16,
     pub width: u16,
     pub height: u16,
+}
+
+impl ShellDockBlock {
+    pub(super) fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.x
+            && x < self.x.saturating_add(self.width)
+            && y >= self.y
+            && y < self.y.saturating_add(self.height)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
