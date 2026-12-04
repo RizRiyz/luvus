@@ -176,9 +176,11 @@ fork or preserve the current focus:
 ```sh
 luvus agent get reviewer
 luvus agent fork reviewer --name experiment --no-focus
+luvus agent fork reviewer --down
 ```
 
-The fork inherits the source conversation and receives its own new session.
+The fork inherits the source conversation and receives its own new session. It
+opens to the right of the source unless `--down` stacks it below.
 Native forks currently support Claude, Grok, Codex, Kilo Code, Pi, and OMP. If the target is
 unsupported, its session cannot be resolved, or its pane cannot start, the
 skill reports Luvus's structured error instead of substituting a split, new
@@ -187,12 +189,14 @@ agent, or resume operation that could lose or reuse the wrong context.
 ### Arrange panes and tabs
 
 The skill can move a running pane to another tab without restarting its
-process, or append a new tab for it. Resolve the pane and inspect the tabs in
-its workspace before changing the layout:
+process, append a new tab for it, or place it beside or below another pane.
+Resolve the pane and inspect the tabs in its workspace before changing the
+layout:
 
 ```sh
 luvus pane move 7 --tab 2
 luvus pane move 7 --new-tab
+luvus pane move 7 --below 3
 ```
 
 It can also reorder tabs in the active workspace:

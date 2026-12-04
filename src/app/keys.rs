@@ -102,6 +102,7 @@ pub enum Cmd {
     SplitAuto,
     TransposePane,
     ForkSession,
+    ForkSessionDown,
     ClosePane,
     ZoomPane,
     ResizeMode,
@@ -156,6 +157,7 @@ impl Cmd {
         Cmd::SplitAuto,
         Cmd::TransposePane,
         Cmd::ForkSession,
+        Cmd::ForkSessionDown,
         Cmd::ClosePane,
         Cmd::ZoomPane,
         Cmd::ResizeMode,
@@ -214,6 +216,7 @@ impl Cmd {
             Cmd::SplitAuto => "split_auto",
             Cmd::TransposePane => "transpose_pane",
             Cmd::ForkSession => "fork_session",
+            Cmd::ForkSessionDown => "fork_session_down",
             Cmd::ClosePane => "close_pane",
             Cmd::ZoomPane => "zoom_pane",
             Cmd::ResizeMode => "resize_mode",
@@ -277,6 +280,7 @@ impl Cmd {
             Cmd::SplitAuto => cat.cmd_split_auto,
             Cmd::TransposePane => cat.menu_transpose,
             Cmd::ForkSession => cat.cmd_fork_session,
+            Cmd::ForkSessionDown => cat.cmd_fork_session_down,
             Cmd::ClosePane => cat.cmd_close_pane,
             Cmd::ZoomPane => cat.cmd_zoom_pane,
             Cmd::ResizeMode => cat.cmd_resize_mode,
@@ -329,6 +333,7 @@ impl Cmd {
             | Cmd::SplitAuto
             | Cmd::TransposePane
             | Cmd::ForkSession
+            | Cmd::ForkSessionDown
             | Cmd::ClosePane
             | Cmd::ZoomPane
             | Cmd::ResizeMode
@@ -379,6 +384,7 @@ impl Cmd {
             Cmd::SplitAuto => "+",
             Cmd::TransposePane => "T",
             Cmd::ForkSession => "f",
+            Cmd::ForkSessionDown => "F",
             Cmd::ClosePane => "x",
             Cmd::ZoomPane => "z",
             Cmd::ResizeMode => "r",
@@ -998,6 +1004,9 @@ impl App {
             // isn't a fork-capable agent).
             Cmd::ForkSession => {
                 self.fork_pane(self.layout().focus);
+            }
+            Cmd::ForkSessionDown => {
+                self.fork_pane_toward(self.layout().focus, Axis::Row);
             }
             Cmd::ClosePane => {
                 // A git tab / orchestration board has no real pane — close the
