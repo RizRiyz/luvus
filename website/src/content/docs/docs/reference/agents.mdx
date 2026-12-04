@@ -49,14 +49,15 @@ testnet.
 - **Session resume** discovers the agent's latest session from its own on-disk
   store, keyed by the pane's folder, and runs the agent's resume command on
   restore.
-- **Fork to New Pane** branches the running session into a new pane beside it,
-  preserving the original's full context under a new session id while the
+- **Fork Right** and **Fork Down** branch the running session into a new pane
+  beside or below it, preserving the original's full context under a new session id while the
   original keeps running. It needs an agent with a native fork command, so today
   that is **Claude** (`claude --resume <id> --fork-session`), **Grok**
   (`grok --resume <id> --fork-session`), **Codex** (`codex fork <id>`),
   **Kilo Code** (`kilo --session <id> --fork`), **Pi** (`pi --fork <id>`),
   and **Oh My Pi (omp)** (`omp --fork <id>`).
-  Right-click the pane and choose **Fork to New Pane**, or press `Ctrl+Space f`.
+  Right-click the pane and choose **Fork Right** or **Fork Down**, or press
+  `Ctrl+Space f` (right) or `Ctrl+Space F` (down).
   The action only appears when Luvus can resolve the source session safely.
 - **Hook**, via `luvus integration install <agent>`, makes the agent report its
   exact session id and lifecycle events. OMP additionally reports authoritative
@@ -138,7 +139,7 @@ testnet.
 
 Luvus resumes an exactly reported Hermes session with `hermes --resume <id>`.
 Hermes currently exposes branching only from inside its own TUI, so Luvus does
-not present **Fork to New Pane** for Hermes.
+not present **Fork Right** or **Fork Down** for Hermes.
 
 Cursor's short command is `agent`. That process is recognized when its script
 is `cursor-agent/versions/<version>/index.js`, which is how the installed

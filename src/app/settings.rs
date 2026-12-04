@@ -11,6 +11,8 @@ use crate::ui::theme;
 pub const KEYS_PREFIX_ROW: usize = 0;
 pub const KEYS_PRESET_ROW: usize = 1;
 pub const KEYS_HEADER_ROWS: usize = 2;
+/// Auto-switch, dark theme, and light theme sit above the theme list.
+pub const THEME_FOLLOW_ROWS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
@@ -63,10 +65,10 @@ pub struct SettingsUi {
     /// Candidate prefix captured once and waiting for the same chord again.
     /// Nothing is persisted until confirmation succeeds.
     pub prefix_candidate: Option<String>,
-    /// First visual row shown in the Layout tab. Persisting this while the modal
-    /// is open prevents a visible dock/bar button click from re-anchoring the
-    /// list around its newly selected row.
-    pub layout_scroll: usize,
+    /// First visual row shown in the scrolling tabs (General and Layout).
+    /// Persisting this while the modal is open prevents a visible button click
+    /// from re-anchoring the list around its newly selected row.
+    pub list_scroll: usize,
     /// In the Keys tab: capturing the next key press to rebind `cursor`'s command.
     pub capturing: bool,
 }
@@ -90,6 +92,7 @@ pub enum LayoutRow {
     DiffLineNumbers,
     DiffMarkers,
     DiffColors,
+    DiffProvider,
     DiffLiveRefresh,
     #[cfg(windows)]
     Shell,
@@ -118,6 +121,7 @@ pub enum GeneralRow {
     /// Open a new tab/split at the workspace root instead of inheriting the
     /// focused pane's cwd.
     NewPaneToWorkspaceRoot,
+    FocusFollowsMouse,
     /// Show each agent's live session title in the AGENTS sidebar.
     AgentTitle,
     SoundStyle,
@@ -151,6 +155,7 @@ impl App {
             GeneralRow::CheckUpdates,
             GeneralRow::ResumeFlags,
             GeneralRow::NewPaneToWorkspaceRoot,
+            GeneralRow::FocusFollowsMouse,
             GeneralRow::AgentTitle,
             GeneralRow::SoundStyle,
             GeneralRow::SoundDone,
@@ -166,7 +171,7 @@ impl App {
     /// Preserve the existing divider above `AgentTitle`; adding a Commander
     /// setting before it shifts that boundary by one.
     pub fn general_section_start(&self) -> usize {
-        8
+        9
     }
 
     /// The Layout tab's ordered selectable rows (docs/29). The first index of the
@@ -189,6 +194,7 @@ impl App {
         v.push(LayoutRow::DiffLineNumbers);
         v.push(LayoutRow::DiffMarkers);
         v.push(LayoutRow::DiffColors);
+        v.push(LayoutRow::DiffProvider);
         v.push(LayoutRow::DiffLiveRefresh);
         v.push(LayoutRow::LeftVisible);
         v.push(LayoutRow::RightVisible);
@@ -241,7 +247,7 @@ impl App {
             tab: SettingsTab::General,
             cursor: 0,
             prefix_candidate: None,
-            layout_scroll: 0,
+            list_scroll: 0,
             capturing: false,
         });
     }
@@ -249,6 +255,9 @@ impl App {
     pub fn close_settings(&mut self) {
         self.settings = None;
         self.module_setting_edit = None;
+        // Settings dims the server frame, so the dock's cached background must
+        // be refreshed from a complete undimmed frame when it closes.
+        self.force_redraw = true;
     }
 
     /// Open the changelog modal (click the status-line version number), scrolled to
@@ -269,7 +278,7 @@ impl App {
     pub fn settings_rows(&self, tab: SettingsTab) -> usize {
         match tab {
             SettingsTab::General => self.general_rows().len(),
-            SettingsTab::Theme => self.theme_registry.entries().len(),
+            SettingsTab::Theme => self.theme_registry.entries().len() + THEME_FOLLOW_ROWS,
             SettingsTab::Layout => self.layout_rows().len(),
             // Rebindable commands first, then the read-only reference rows — the
             // cursor steps through both so the whole reference is keyboard-reachable.
@@ -350,7 +359,8 @@ impl App {
             let continuous = match key.code {
                 KeyCode::Up | KeyCode::Down => true,
                 KeyCode::Left | KeyCode::Right => match tab {
-                    SettingsTab::Theme | SettingsTab::Language => true,
+                    SettingsTab::Theme => cursor >= THEME_FOLLOW_ROWS,
+                    SettingsTab::Language => true,
                     SettingsTab::Layout => matches!(
                         self.layout_rows().get(cursor),
                         Some(
@@ -470,6 +480,7 @@ impl App {
                     Some(LayoutRow::SidebarWidth)
                         | Some(LayoutRow::RightWidth)
                         | Some(LayoutRow::MobileWidth)
+                        | Some(LayoutRow::Scrollback)
                         | Some(LayoutRow::DiffContext)
                         | Some(LayoutRow::Dock(_))
                         | Some(LayoutRow::Bar(_))
@@ -482,8 +493,13 @@ impl App {
                     self.general_rows().get(i),
                     Some(GeneralRow::FileOpen)
                         | Some(GeneralRow::FileClick)
+                        | Some(GeneralRow::ShiftEnter)
+                        | Some(GeneralRow::CommanderWorking)
                         | Some(GeneralRow::SoundStyle)
                 ),
+                // Dark/light names move only from their arrows. The follow
+                // switch on row 0 still toggles from a row click.
+                Some(SettingsTab::Theme) => (1..THEME_FOLLOW_ROWS).contains(&i),
                 // Number/enum module settings likewise only move via `‹ ›`.
                 Some(SettingsTab::Modules) => self.module_row_is_slider(i),
                 _ => false,
@@ -496,10 +512,12 @@ impl App {
 
     fn settings_set_tab(&mut self, tab: SettingsTab) {
         let cursor = match tab {
-            SettingsTab::Theme => self
-                .theme_registry
-                .index_of(&self.config.theme)
-                .unwrap_or(0),
+            SettingsTab::Theme => {
+                self.theme_registry
+                    .index_of(&self.config.theme)
+                    .unwrap_or(0)
+                    + THEME_FOLLOW_ROWS
+            }
             SettingsTab::Language => lang_cursor(&self.config.language),
             _ => 0,
         };
@@ -507,7 +525,7 @@ impl App {
             ui.tab = tab;
             ui.cursor = cursor;
             ui.prefix_candidate = None;
-            ui.layout_scroll = 0;
+            ui.list_scroll = 0;
             ui.capturing = false;
         }
     }
@@ -533,13 +551,15 @@ impl App {
         }
         // Theme / Language preview live as the selection moves.
         if tab == SettingsTab::Theme {
-            if let Some(id) = self
-                .theme_registry
-                .entries()
-                .get(new)
-                .map(|entry| entry.id.clone())
-            {
-                self.apply_theme(&id);
+            if let Some(index) = new.checked_sub(THEME_FOLLOW_ROWS) {
+                if let Some(id) = self
+                    .theme_registry
+                    .entries()
+                    .get(index)
+                    .map(|entry| entry.id.clone())
+                {
+                    self.apply_theme(&id);
+                }
             }
         } else if tab == SettingsTab::Language {
             self.apply_language(crate::i18n::LANGS[new]);
@@ -552,7 +572,11 @@ impl App {
         };
         match tab {
             // radio tabs: ‹ › move the selection like up/down
-            SettingsTab::Theme | SettingsTab::Language => self.settings_move(delta),
+            SettingsTab::Theme if cursor < THEME_FOLLOW_ROWS => {
+                self.adjust_theme_follow(cursor, delta)
+            }
+            SettingsTab::Theme => self.settings_move(delta),
+            SettingsTab::Language => self.settings_move(delta),
             SettingsTab::Layout => self.adjust_layout(cursor, delta),
             SettingsTab::General => self.adjust_general(cursor, delta),
             // Only the preset row responds to ‹ › (it cycles presets); rebinding a
@@ -573,8 +597,11 @@ impl App {
             ui.prefix_candidate = None;
         }
         match tab {
+            SettingsTab::Theme if cursor < THEME_FOLLOW_ROWS => self.adjust_theme_follow(cursor, 1),
             SettingsTab::Theme => {
-                let index = cursor.min(self.theme_registry.entries().len().saturating_sub(1));
+                let index = cursor
+                    .saturating_sub(THEME_FOLLOW_ROWS)
+                    .min(self.theme_registry.entries().len().saturating_sub(1));
                 if let Some(id) = self
                     .theme_registry
                     .entries()
@@ -832,8 +859,76 @@ impl App {
         }
     }
 
+    fn adjust_theme_follow(&mut self, cursor: usize, delta: i32) {
+        match cursor {
+            0 => {
+                self.config.theme_follow.auto_switch = !self.config.theme_follow.auto_switch;
+            }
+            1 => self.cycle_theme_follow_name(true, delta),
+            2 => self.cycle_theme_follow_name(false, delta),
+            _ => return,
+        }
+        if cursor != 0 {
+            // cycle_theme_follow_name already persisted and reapplied.
+            return;
+        }
+        self.persist_config();
+        self.reapply_host_theme();
+    }
+
+    fn cycle_theme_follow_name(&mut self, dark: bool, delta: i32) {
+        let mut names = vec![String::new()];
+        names.extend(
+            self.theme_registry
+                .entries()
+                .iter()
+                .map(|entry| entry.id.clone()),
+        );
+        let current = if dark {
+            self.config.theme_follow.dark.as_str()
+        } else {
+            self.config.theme_follow.light.as_str()
+        };
+        let index = names.iter().position(|name| name == current).unwrap_or(0) as i32;
+        let count = names.len() as i32;
+        let next = ((index + delta).rem_euclid(count.max(1))) as usize;
+        let chosen = names[next].clone();
+        if dark {
+            self.config.theme_follow.dark = chosen;
+        } else {
+            self.config.theme_follow.light = chosen;
+        }
+        self.persist_config();
+        self.reapply_host_theme();
+    }
+
+    pub(crate) fn theme_follow_label(&self, dark: bool) -> String {
+        let name = if dark {
+            self.config.theme_follow.dark.as_str()
+        } else {
+            self.config.theme_follow.light.as_str()
+        };
+        if name.is_empty() {
+            self.catalog.theme_follow_off.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn reapply_host_theme(&mut self) {
+        if let Some(colors) = self.host_terminal_colors.clone() {
+            self.apply_terminal_colors(&colors);
+        }
+    }
+
     fn settings_enter_theme(&mut self, cursor: usize) {
-        let index = cursor.min(self.theme_registry.entries().len().saturating_sub(1));
+        if cursor < THEME_FOLLOW_ROWS {
+            self.adjust_theme_follow(cursor, 1);
+            return;
+        }
+        let index = cursor
+            .saturating_sub(THEME_FOLLOW_ROWS)
+            .min(self.theme_registry.entries().len().saturating_sub(1));
         if let Some((id, removable)) = self.theme_registry.entries().get(index).map(|entry| {
             (
                 entry.id.clone(),
@@ -975,18 +1070,57 @@ impl App {
 
     /// Swap the server's in-memory registry after an off-loop scan. A missing
     /// configured theme falls back visually without erasing its stored ID, so
-    /// restoring the file and reloading brings the selection back.
+    /// restoring the file and reloading brings the selection back. Host colors
+    /// already known recompute the effective theme immediately; the saved
+    /// manual theme is not replaced.
     pub(crate) fn replace_theme_registry(&mut self, registry: crate::theme::ThemeRegistry) -> bool {
         let selected_exists = registry.get(&self.config.theme).is_some();
         self.theme_registry = registry;
-        if self.config.theme != "terminal" {
-            let selected = self.theme_registry.theme_or_default(&self.config.theme);
-            let theme_id = self.config.theme.clone();
-            self.set_effective_theme(&theme_id, selected);
+        if let Some(colors) = self.host_terminal_colors.clone() {
+            self.reapply_reloaded_host_theme(&colors);
+        } else if self.config.theme != "terminal" {
+            self.install_reloaded_configured_theme();
         }
         self.clamp_settings_cursor();
         self.changelog_rows = None;
         selected_exists
+    }
+
+    /// Reload-only resolution. A normal host-color update still leaves a missing
+    /// follow target untouched; losing that target from the registry must not.
+    fn reapply_reloaded_host_theme(
+        &mut self,
+        colors: &crate::terminal::theme_probe::TerminalColors,
+    ) {
+        if self.config.theme_follow.auto_switch {
+            let name = match crate::terminal::appearance::ColorScheme::from_terminal_colors(colors)
+            {
+                crate::terminal::appearance::ColorScheme::Dark => {
+                    self.config.theme_follow.dark.as_str()
+                }
+                crate::terminal::appearance::ColorScheme::Light => {
+                    self.config.theme_follow.light.as_str()
+                }
+            };
+            if self.theme_registry.theme(name).is_some() {
+                self.apply_terminal_colors(colors);
+                return;
+            }
+        }
+        self.followed_theme = None;
+        self.install_reloaded_configured_theme();
+    }
+
+    /// Install the saved theme from the registry just loaded, or the visual
+    /// default when its file is gone. The stored theme ID is left unchanged.
+    fn install_reloaded_configured_theme(&mut self) {
+        let theme_id = self.config.theme.clone();
+        let theme = if theme_id == "terminal" {
+            Theme::terminal_native()
+        } else {
+            self.theme_registry.theme_or_default(&theme_id)
+        };
+        self.set_effective_theme(&theme_id, theme);
     }
 
     /// Swap the UI language live + persist (docs/21) — mirrors `apply_theme`.
@@ -1102,6 +1236,22 @@ impl App {
             LayoutRow::DiffColors => {
                 self.config.layout.diff_color_mode = self.config.layout.diff_color_mode.cycle();
                 self.persist_config();
+            }
+            LayoutRow::DiffProvider => {
+                use crate::diff::model::DiffProvider;
+                self.config.layout.diff_provider = match self.config.layout.diff_provider {
+                    DiffProvider::Git => DiffProvider::Difftastic,
+                    DiffProvider::Difftastic => DiffProvider::Git,
+                };
+                self.persist_config();
+                let ids: Vec<_> = self
+                    .views
+                    .iter()
+                    .filter_map(|(id, view)| matches!(view, ViewKind::Diff(_)).then_some(*id))
+                    .collect();
+                for id in ids {
+                    self.schedule_diff_read(id);
+                }
             }
             LayoutRow::DiffLiveRefresh => {
                 self.config.layout.diff_live_refresh = !self.config.layout.diff_live_refresh;
@@ -1354,6 +1504,10 @@ impl App {
                     !self.config.layout.new_pane_to_workspace_root;
                 self.persist_config();
             }
+            Some(GeneralRow::FocusFollowsMouse) => {
+                self.config.layout.focus_follows_mouse = !self.config.layout.focus_follows_mouse;
+                self.persist_config();
+            }
             Some(GeneralRow::AgentTitle) => {
                 self.config.layout.agent_title = !self.config.layout.agent_title;
                 self.persist_config();
@@ -1439,6 +1593,413 @@ mod tests {
 
     fn phase(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> AppEvent {
         AppEvent::Key(KeyEvent::new_with_kind(code, modifiers, kind))
+    }
+
+    fn terminal_theme_has_rgb(theme: &Theme) -> bool {
+        [
+            theme.crust,
+            theme.mantle,
+            theme.base,
+            theme.surface0,
+            theme.surface1,
+            theme.overlay0,
+            theme.overlay1,
+            theme.subtext0,
+            theme.subtext1,
+            theme.text,
+            theme.accent,
+            theme.sel_bg,
+            theme.border,
+            theme.border_focus,
+            theme.green,
+            theme.mint,
+            theme.amber,
+            theme.coral,
+        ]
+        .into_iter()
+        .any(|color| matches!(color, ratatui::style::Color::Rgb(_, _, _)))
+    }
+
+    fn host_colors(bg: [u8; 3]) -> crate::terminal::theme_probe::TerminalColors {
+        crate::terminal::theme_probe::TerminalColors {
+            fg: [0xee, 0xee, 0xee],
+            bg,
+            palette: [[0; 3]; 16],
+            palette_mask: 1,
+        }
+    }
+
+    #[test]
+    fn host_colors_follow_panes_without_replacing_a_manual_theme() {
+        let _env = crate::persist::test_env("theme-follow-manual");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.apply_theme("noir");
+        let dark = host_colors([0x11, 0x11, 0x11]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.pane_appearance.background, dark.bg);
+        assert_eq!(app.pane_appearance.host.unwrap().palette_mask, 1);
+
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark = "noir".into();
+        app.config.theme_follow.light = "missing-theme".into();
+        let light = host_colors([0xf8, 0xf8, 0xf8]);
+        assert!(app.apply_terminal_colors(&light));
+        assert_eq!(
+            app.config.theme, "noir",
+            "an unknown follow target stays put"
+        );
+
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        assert!(app.apply_terminal_colors(&light));
+        assert_eq!(app.effective_theme_id(), "catppuccin-latte");
+        assert_eq!(app.config.theme, "noir", "following is runtime-only");
+        assert_eq!(app.pane_appearance.background, light.bg);
+        app.save_sidebars();
+        app.flush_config_for_test(&rx);
+        assert_eq!(
+            crate::config::load().theme,
+            "noir",
+            "automatic following must not replace the saved manual theme"
+        );
+    }
+
+    #[test]
+    fn an_empty_follow_target_does_not_freeze_terminal_derivation() {
+        let _env = crate::persist::test_env("theme-follow-empty-target");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("terminal");
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark.clear();
+        let dark = host_colors([0x11, 0x11, 0x11]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.config.theme, "terminal");
+        assert_eq!(app.theme, Theme::terminal_native());
+        assert!(!terminal_theme_has_rgb(&app.theme));
+        assert_eq!(app.pane_appearance.background, dark.bg);
+    }
+
+    #[test]
+    fn followed_theme_reports_match_the_installed_theme() {
+        let _env = crate::persist::test_env("theme-follow-reported-id");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark = "noir".into();
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        let light = host_colors([0xf8, 0xf8, 0xf8]);
+        assert!(app.apply_terminal_colors(&light));
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.effective_theme_id(), "catppuccin-latte");
+        assert_eq!(
+            app.theme,
+            app.theme_registry.theme("catppuccin-latte").unwrap()
+        );
+
+        app.apply_theme("noir");
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.effective_theme_id(), "noir");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+        assert!(
+            app.theme_registry.list_json(app.effective_theme_id())["themes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|theme| theme["id"] == "noir" && theme["active"] == true)
+        );
+
+        assert!(app.apply_terminal_colors(&light));
+        assert_eq!(app.effective_theme_id(), "catppuccin-latte");
+        app.config.theme_follow.auto_switch = false;
+        assert!(app.apply_terminal_colors(&light));
+        assert_eq!(
+            app.config.theme, "noir",
+            "following stays out of the saved theme"
+        );
+        assert_eq!(app.effective_theme_id(), "noir");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+    }
+
+    #[test]
+    fn theme_reload_recomputes_follow_without_replacing_the_manual_theme() {
+        let _env = crate::persist::test_env("theme-reload-follow");
+        let source = crate::persist::ensure_config_dir().join("reload-follow.toml");
+        let body = |accent: &str| {
+            format!(
+                r##"schema = 1
+id = "reload-follow"
+display_name = "Reload Follow"
+description = ""
+author = ""
+version = "1.0.0"
+requires_luvus = ">=0.11.0"
+appearance = "dark"
+extends = "noir"
+
+[colors]
+accent = "{accent}"
+"##
+            )
+        };
+        std::fs::write(&source, body("#112233")).unwrap();
+        crate::theme::install::install(source.to_str().unwrap(), true).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark = "reload-follow".into();
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        let dark = host_colors([0x11, 0x11, 0x11]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(app.config.theme, "noir");
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "identical host colors do not refresh"
+        );
+
+        let installed = app
+            .theme_registry
+            .get("reload-follow")
+            .and_then(|entry| match &entry.source {
+                crate::theme::registry::ThemeSource::Local { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .expect("the installed theme path");
+        std::fs::write(&installed, body("#445566")).unwrap();
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "noir", "reload keeps the manual theme");
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x44, 0x55, 0x66),
+            "reload applies the new registry immediately"
+        );
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "the recomputed theme does not refresh again for the same colors"
+        );
+
+        let followed = app.theme.clone();
+        app.config.theme_follow.light = "missing-theme".into();
+        let light = host_colors([0xf8, 0xf8, 0xf8]);
+        app.apply_terminal_colors(&light);
+        assert_eq!(
+            app.effective_theme_id(),
+            "reload-follow",
+            "a normal host update keeps the current target when the new name is missing"
+        );
+        assert_eq!(app.theme, followed);
+        assert_eq!(app.config.theme, "noir");
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+
+        app.config.theme_follow.auto_switch = false;
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.effective_theme_id(), "noir");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.light = "missing-theme".into();
+        let light = host_colors([0xf8, 0xf8, 0xf8]);
+        app.apply_terminal_colors(&light);
+        assert_eq!(app.config.theme, "noir");
+        assert_ne!(app.effective_theme_id(), "missing-theme");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+    }
+
+    #[test]
+    fn theme_reload_falls_back_when_the_effective_file_was_removed() {
+        let _env = crate::persist::test_env("theme-reload-deleted-file");
+        let source = crate::persist::ensure_config_dir().join("reload-follow.toml");
+        let body = |accent: &str| {
+            format!(
+                r##"schema = 1
+id = "reload-follow"
+display_name = "Reload Follow"
+description = ""
+author = ""
+version = "1.0.0"
+requires_luvus = ">=0.11.0"
+appearance = "dark"
+extends = "noir"
+
+[colors]
+accent = "{accent}"
+"##
+            )
+        };
+        std::fs::write(&source, body("#112233")).unwrap();
+        let installed = crate::theme::install::install(source.to_str().unwrap(), true).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        app.config.theme_follow.auto_switch = true;
+        app.config.theme_follow.dark = "reload-follow".into();
+        app.config.theme_follow.light = "catppuccin-latte".into();
+        let dark = host_colors([0x11, 0x11, 0x11]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x11, 0x22, 0x33)
+        );
+
+        std::fs::remove_file(&installed.path).unwrap();
+        app.apply_terminal_colors(&dark);
+        assert_eq!(
+            app.effective_theme_id(),
+            "reload-follow",
+            "a host update before reload still uses the cached registry"
+        );
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "noir", "the saved manual id stays");
+        assert_eq!(app.config.theme_follow.dark, "reload-follow");
+        assert_eq!(app.effective_theme_id(), "noir");
+        assert_eq!(app.theme, app.theme_registry.theme("noir").unwrap());
+
+        std::fs::write(&installed.path, body("#112233")).unwrap();
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.effective_theme_id(), "reload-follow");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x11, 0x22, 0x33),
+            "restoring the file and reloading follows it again"
+        );
+
+        let manual = crate::persist::ensure_config_dir().join("reload-manual.toml");
+        let manual_body = |accent: &str| {
+            format!(
+                r##"schema = 1
+id = "reload-manual"
+display_name = "Reload Manual"
+description = ""
+author = ""
+version = "1.0.0"
+requires_luvus = ">=0.11.0"
+appearance = "dark"
+extends = "noir"
+
+[colors]
+accent = "{accent}"
+"##
+            )
+        };
+        std::fs::write(&manual, manual_body("#778899")).unwrap();
+        let installed_manual =
+            crate::theme::install::install(manual.to_str().unwrap(), true).unwrap();
+        app.replace_theme_registry(crate::theme::ThemeRegistry::load());
+        app.config.theme_follow.auto_switch = false;
+        app.apply_theme("reload-manual");
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "identical cached host colors do not refresh the manual theme"
+        );
+        assert_eq!(app.pane_appearance.background, dark.bg);
+        assert_eq!(app.effective_theme_id(), "reload-manual");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x77, 0x88, 0x99)
+        );
+
+        std::fs::remove_file(&installed_manual.path).unwrap();
+        assert!(!app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(
+            app.config.theme, "reload-manual",
+            "deleting the manual file does not erase its saved id"
+        );
+        assert!(!app.config.theme_follow.auto_switch);
+        assert_eq!(app.effective_theme_id(), "reload-manual");
+        assert_eq!(app.theme, Theme::quattro_rally());
+
+        std::fs::write(&installed_manual.path, manual_body("#778899")).unwrap();
+        assert!(app.replace_theme_registry(crate::theme::ThemeRegistry::load()));
+        assert_eq!(app.config.theme, "reload-manual");
+        assert_eq!(app.effective_theme_id(), "reload-manual");
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x77, 0x88, 0x99),
+            "restoring the manual file and reloading brings its colors back"
+        );
+    }
+
+    #[test]
+    fn held_theme_arrows_do_not_repeat_follow_controls() {
+        let _env = crate::persist::test_env("theme-follow-repeat");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.open_settings();
+        app.settings_set_tab(SettingsTab::Theme);
+        if let Some(ui) = app.settings.as_mut() {
+            ui.cursor = 0;
+        }
+        app.handle_event(phase(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        assert!(app.config.theme_follow.auto_switch);
+        app.handle_event(phase(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(
+            app.config.theme_follow.auto_switch,
+            "holding the arrow must not toggle following again"
+        );
+    }
+
+    #[test]
+    fn terminal_reselection_and_host_refresh_rederive_without_changing_manual_themes() {
+        let _env = crate::persist::test_env("terminal-reselection-derived");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        assert!(!app.config.theme_follow.auto_switch);
+        app.apply_theme("terminal");
+        assert_eq!(app.theme, Theme::terminal_native());
+        let dark = host_colors([26, 26, 46]);
+        app.apply_terminal_colors(&dark);
+        assert_eq!(app.theme, Theme::terminal_native());
+        assert!(!terminal_theme_has_rgb(&app.theme));
+        assert_eq!(app.pane_appearance.background, dark.bg);
+        app.apply_theme("noir");
+        let manual = app.theme.clone();
+        let light = host_colors([248; 3]);
+        app.apply_terminal_colors(&light);
+        assert_eq!(app.theme, manual);
+        app.apply_theme("terminal");
+        assert_eq!(app.theme, Theme::terminal_native());
+        assert!(!terminal_theme_has_rgb(&app.theme));
+        assert_eq!(app.pane_appearance.background, light.bg);
+        app.apply_terminal_colors(&dark);
+        assert_eq!(
+            app.theme,
+            Theme::terminal_native(),
+            "a later probe does not bake RGB into the Terminal UI"
+        );
+        assert_eq!(app.pane_appearance.background, dark.bg);
+        assert!(
+            !app.apply_terminal_colors(&dark),
+            "identical replies do not refresh"
+        );
+        assert_eq!(
+            app.pane_appearance.host.unwrap().palette_mask,
+            dark.palette_mask
+        );
     }
 
     #[test]
@@ -1686,7 +2247,7 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let before = app.settings.as_ref().unwrap().layout_scroll;
+        let before = app.settings.as_ref().unwrap().list_scroll;
         assert!(before > 0, "the regression requires a scrolled Layout list");
 
         let rows = app.layout_rows();
@@ -1709,7 +2270,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            app.settings.as_ref().unwrap().layout_scroll,
+            app.settings.as_ref().unwrap().list_scroll,
             before,
             "clicking a visible placement button must not re-anchor the modal"
         );
@@ -1756,6 +2317,32 @@ mod tests {
             crate::diff::DiffMarkerStyle::Bars,
             "reverse navigation follows the same ordering"
         );
+    }
+
+    #[test]
+    fn diff_provider_setting_cycles_and_persists() {
+        use crate::diff::model::DiffProvider;
+        let _env = crate::persist::test_env("diff-provider");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(120, 32, tx).unwrap();
+        app.open_settings();
+        app.settings.as_mut().unwrap().tab = SettingsTab::Layout;
+        let row = app
+            .layout_rows()
+            .iter()
+            .position(|r| matches!(r, LayoutRow::DiffProvider))
+            .unwrap();
+        assert_eq!(app.config.layout.diff_provider, DiffProvider::Git);
+        app.settings_adjust(row, 1);
+        app.flush_config_for_test(&rx);
+        assert_eq!(
+            crate::config::load().layout.diff_provider,
+            DiffProvider::Difftastic
+        );
+        app.settings_adjust(row, -1);
+        assert_eq!(app.config.layout.diff_provider, DiffProvider::Git);
+        let unknown: DiffProvider = serde_json::from_str("\"future-provider\"").unwrap();
+        assert_eq!(unknown, DiffProvider::Git);
     }
 
     #[test]
@@ -1884,6 +2471,29 @@ mod tests {
         assert!(!old.layout.new_pane_to_workspace_root);
     }
 
+    #[test]
+    fn focus_follows_mouse_toggle_persists() {
+        let _env = crate::persist::test_env("focus-follows-mouse");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(80, 24, tx).unwrap();
+        assert!(!app.config.layout.focus_follows_mouse);
+        let old: crate::config::Config = serde_json::from_str(r#"{"layout":{}}"#).unwrap();
+        assert!(!old.layout.focus_follows_mouse);
+
+        let row = app
+            .general_rows()
+            .iter()
+            .position(|r| *r == GeneralRow::FocusFollowsMouse)
+            .unwrap();
+        assert!(row < app.general_section_start());
+        app.adjust_general(row, 1);
+        assert!(app.config.layout.focus_follows_mouse);
+        app.flush_config_for_test(&rx);
+        assert!(crate::config::load().layout.focus_follows_mouse);
+        app.adjust_general(row, 1);
+        assert!(!app.config.layout.focus_follows_mouse);
+    }
+
     // The General tab is the two file choosers plus the Notifications section:
     // the selected sound style, two persisted event toggles, and separate test
     // rows for the completion and attention cues.
@@ -1896,7 +2506,7 @@ mod tests {
         if let Some(ui) = app.settings.as_mut() {
             ui.tab = SettingsTab::General;
         }
-        assert_eq!(app.settings_rows(SettingsTab::General), 14);
+        assert_eq!(app.settings_rows(SettingsTab::General), 15);
         let rows = app.general_rows();
         assert_eq!(rows[0], GeneralRow::FileOpen, "file-open leads the tab");
         assert_eq!(
@@ -2324,6 +2934,185 @@ mod tests {
         );
     }
 
+    /// The scrollback slider is drawn with `‹ ›` arrows like the width sliders,
+    /// so a click on its row body must only select it. It was missing from the
+    /// Layout slider list, so the click stepped the budget and persisted it.
+    #[test]
+    fn clicking_the_scrollback_row_body_selects_without_changing_it() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("settings-scrollback-body-click");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(100, 30, tx).unwrap();
+        app.open_settings();
+        if let Some(ui) = app.settings.as_mut() {
+            ui.tab = SettingsTab::Layout;
+            ui.cursor = 0;
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let i = app
+            .layout_rows()
+            .iter()
+            .position(|row| matches!(row, LayoutRow::Scrollback))
+            .expect("the Layout tab has a scrollback row");
+        let rect = app
+            .settings_ctl_rects
+            .iter()
+            .find(|(index, _)| *index == i)
+            .map(|(_, rect)| *rect)
+            .expect("the scrollback row has a control rect");
+        let before = app.config.layout.scrollback_bytes;
+
+        app.handle_settings_click(rect.x + 2, rect.y);
+
+        assert_eq!(app.settings.as_ref().unwrap().cursor, i);
+        assert_eq!(app.config.layout.scrollback_bytes, before);
+        assert_eq!(crate::config::load().layout.scrollback_bytes, before);
+    }
+
+    /// The modified-Enter and Commander sliders follow the same rule as the
+    /// file choosers: a click on the row body selects them, only the arrows
+    /// step the value. Both were missing from the slider list.
+    #[test]
+    fn clicking_legacy_slider_row_bodies_selects_without_changing_them() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("settings-slider-body-click-legacy");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(100, 30, tx).unwrap();
+        app.open_settings();
+        if let Some(ui) = app.settings.as_mut() {
+            ui.tab = SettingsTab::General;
+            ui.cursor = 0;
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        for row in [GeneralRow::ShiftEnter, GeneralRow::CommanderWorking] {
+            let i = app
+                .general_rows()
+                .iter()
+                .position(|r| *r == row)
+                .unwrap_or_else(|| panic!("{row:?} is on the General tab"));
+            let rect = app
+                .settings_ctl_rects
+                .iter()
+                .find(|(index, _)| *index == i)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{row:?} has a control rect"));
+            let before = (
+                app.config.layout.shift_enter.clone(),
+                app.config.commander_working_policy,
+            );
+
+            app.handle_settings_click(rect.x + 2, rect.y);
+
+            assert_eq!(
+                app.settings.as_ref().unwrap().cursor,
+                i,
+                "{row:?} body click moves the cursor to it"
+            );
+            assert_eq!(
+                (
+                    app.config.layout.shift_enter.clone(),
+                    app.config.commander_working_policy
+                ),
+                before,
+                "{row:?} body click does not step the value"
+            );
+            let loaded = crate::config::load();
+            assert_eq!(
+                loaded.layout.shift_enter, before.0,
+                "{row:?} body click does not persist a change"
+            );
+            assert_eq!(
+                loaded.commander_working_policy, before.1,
+                "{row:?} body click does not persist a change"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_a_theme_follow_label_selects_it_without_changing_it() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("theme-follow-row-click");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(100, 30, tx).unwrap();
+        app.open_settings();
+        app.settings_set_tab(SettingsTab::Theme);
+        if let Some(ui) = app.settings.as_mut() {
+            ui.cursor = THEME_FOLLOW_ROWS;
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        for row in [1usize, 2] {
+            let rect = app
+                .settings_ctl_rects
+                .iter()
+                .find(|(index, _)| *index == row)
+                .map(|(_, rect)| *rect)
+                .expect("theme follow row");
+            let before = (
+                app.config.theme_follow.auto_switch,
+                app.config.theme_follow.dark.clone(),
+                app.config.theme_follow.light.clone(),
+            );
+            app.handle_settings_click(rect.x + 2, rect.y);
+            assert_eq!(app.settings.as_ref().unwrap().cursor, row);
+            assert_eq!(
+                (
+                    app.config.theme_follow.auto_switch,
+                    app.config.theme_follow.dark.clone(),
+                    app.config.theme_follow.light.clone(),
+                ),
+                before,
+                "the label and row body only select the follow row"
+            );
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        }
+
+        let (_, _, arrow) = app
+            .settings_arrow_rects
+            .iter()
+            .find(|(index, delta, _)| *index == 1 && *delta == 1)
+            .copied()
+            .expect("the dark theme row has a right arrow");
+        let dark_before = app.config.theme_follow.dark.clone();
+        app.handle_settings_click(arrow.x, arrow.y);
+        assert_ne!(app.config.theme_follow.dark, dark_before);
+        assert_eq!(app.settings.as_ref().unwrap().cursor, 1);
+
+        if let Some(ui) = app.settings.as_mut() {
+            ui.cursor = 2;
+        }
+        let light_before = app.config.theme_follow.light.clone();
+        app.handle_event(phase(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        assert_ne!(
+            app.config.theme_follow.light, light_before,
+            "the keyboard still cycles a selected follow row"
+        );
+
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let toggle = app
+            .settings_ctl_rects
+            .iter()
+            .find(|(index, _)| *index == 0)
+            .map(|(_, rect)| *rect)
+            .expect("the follow switch row");
+        let enabled = app.config.theme_follow.auto_switch;
+        app.handle_settings_click(toggle.x + 2, toggle.y);
+        assert_eq!(app.config.theme_follow.auto_switch, !enabled);
+        assert_eq!(app.settings.as_ref().unwrap().cursor, 0);
+    }
+
     /// The General tab's modified-Enter fallback chooser cycles through the
     /// known legacy sequences and drives the bytes `encode_key` forwards when
     /// no Kitty keyboard mode is active.
@@ -2527,7 +3316,7 @@ mod tests {
         assert_eq!(crate::config::load().theme, "custom-enter");
         app.open_settings();
         app.settings_set_tab(SettingsTab::Theme);
-        let index = app.theme_registry.index_of("custom-enter").unwrap();
+        let index = app.theme_registry.index_of("custom-enter").unwrap() + THEME_FOLLOW_ROWS;
         app.settings_activate(index);
         assert!(!app.theme_uninstall_pending("custom-enter"));
         app.settings_enter_theme(index);

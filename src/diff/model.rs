@@ -97,6 +97,25 @@ impl DiffColorMode {
     }
 }
 
+/// Only reviewed structured adapters are accepted, never arbitrary difftool shell commands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffProvider {
+    Difftastic,
+    #[default]
+    #[serde(other)]
+    Git,
+}
+
+impl DiffProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Difftastic => "difftastic",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffFilter {
@@ -108,6 +127,16 @@ pub enum DiffFilter {
 }
 
 impl DiffFilter {
+    pub fn label(self, catalog: &crate::i18n::Catalog) -> &'static str {
+        let index = match self {
+            Self::All => 0,
+            Self::Unviewed => 1,
+            Self::ModifiedSinceReview => 2,
+            Self::HasNotes => 3,
+        };
+        catalog.diff_filter_labels[index]
+    }
+
     pub fn cycle(self) -> Self {
         match self {
             Self::All => Self::Unviewed,
@@ -356,6 +385,14 @@ pub struct DiffState {
     pub cursor: usize,
     pub scroll: usize,
     pub filter: DiffFilter,
+    /// `\` path filter. Runtime only; it is not serialized or exposed on the API.
+    pub list_query: crate::search::DockTextQuery,
+    /// `/` path search within the rows that survive `filter` and `list_query`.
+    pub list_search: crate::search::DockTextQuery,
+    pub search_origin: Option<DiffKey>,
+    /// Set when the selected file disappeared. Enter/a must not use the new occupant.
+    pub activation_blocked: bool,
+    pub list_search_miss: bool,
     pub selected_key: Option<DiffKey>,
     pub rows: Vec<DiffListRow>,
     pub status_generation: u64,
@@ -379,6 +416,11 @@ impl Default for DiffState {
             cursor: 0,
             scroll: 0,
             filter: DiffFilter::All,
+            list_query: crate::search::DockTextQuery::default(),
+            list_search: crate::search::DockTextQuery::default(),
+            search_origin: None,
+            activation_blocked: false,
+            list_search_miss: false,
             selected_key: None,
             rows: Vec::new(),
             status_generation: 0,
@@ -438,10 +480,37 @@ pub struct DiffAgentPicker {
     pub scope: DiffSendScope,
 }
 
+pub(crate) fn diff_path_matches(file: &DiffFile, query: &crate::search::FuzzyQuery) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let mut fields = Vec::new();
+    if let Some(path) = &file.key.new_path {
+        fields.push(crate::search::PreparedText::new(&path.display));
+    }
+    if let Some(path) = &file.key.old_path {
+        let same = file
+            .key
+            .new_path
+            .as_ref()
+            .is_some_and(|new_path| new_path.display == path.display);
+        if !same {
+            fields.push(crate::search::PreparedText::new(&path.display));
+        }
+    }
+    if fields.is_empty() {
+        fields.push(crate::search::PreparedText::new(file.key.display_path()));
+    }
+    crate::search::prepared_hit(query, &fields)
+}
+
 impl DiffState {
     pub fn rebuild_rows(&mut self) {
         let old_cursor = self.cursor;
         let old_selected = self.selected_key.clone().or_else(|| {
+            if self.activation_blocked {
+                return None;
+            }
             let index = match self.rows.get(self.cursor)? {
                 DiffListRow::File(index) => *index,
                 DiffListRow::Group(_) => return None,
@@ -458,6 +527,7 @@ impl DiffState {
             self.scroll_detached = false;
             return;
         };
+        let query = self.list_query.fuzzy();
         for layer in [
             DiffLayer::Staged,
             DiffLayer::Worktree,
@@ -469,13 +539,13 @@ impl DiffState {
                 if file.key.layer != layer {
                     continue;
                 }
-                let visible = match self.filter {
+                let state_visible = match self.filter {
                     DiffFilter::All => true,
                     DiffFilter::Unviewed => !file.viewed(),
                     DiffFilter::ModifiedSinceReview => file.modified_since_review(),
                     DiffFilter::HasNotes => file.unresolved_notes > 0,
                 };
-                if visible {
+                if state_visible && diff_path_matches(file, &query) {
                     group.push(index);
                 }
             }
@@ -497,6 +567,13 @@ impl DiffState {
         });
         if let Some(position) = restored {
             self.cursor = position;
+            self.activation_blocked = false;
+        } else if old_selected.is_some() {
+            // The file left the projection. Keep the numeric cursor for display
+            // but do not remember the row that now occupies it.
+            self.selected_key = None;
+            self.activation_blocked = true;
+            self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         } else {
             self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
             if matches!(self.rows.get(self.cursor), Some(DiffListRow::Group(_))) {
@@ -505,6 +582,9 @@ impl DiffState {
         }
         if self.cursor != old_cursor || old_selected.is_some() && restored.is_none() {
             self.scroll_detached = false;
+        }
+        if !self.activation_blocked {
+            self.selected_key = self.selected_file().map(|file| file.key.clone());
         }
         self.ensure_cursor_visible();
     }
@@ -661,6 +741,18 @@ pub struct FileDiff {
     pub truncated: bool,
     pub omitted_lines: usize,
     pub hunks: Vec<DiffHunk>,
+    /// Presentation is separate from the canonical Git patch and its counts.
+    #[serde(skip)]
+    pub presentation: Option<super::provider::Presentation>,
+}
+
+impl FileDiff {
+    pub fn source_lines(&self) -> impl Iterator<Item = &DiffLine> {
+        self.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .chain(self.presentation.iter().flat_map(|p| p.source_lines()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -675,8 +767,16 @@ pub struct LoadedDiff {
 
 impl LoadedDiff {
     pub fn prepare(diff: Arc<FileDiff>, reconciled_notes: Vec<crate::diff::ReviewNote>) -> Self {
-        let stack_rows = crate::diff::rows::stack_rows(&diff);
-        let split_rows = crate::diff::rows::split_rows(&diff);
+        let (stack_rows, split_rows) = if let Some(presentation) =
+            diff.presentation.as_ref().filter(|p| p.fallback.is_none())
+        {
+            (presentation.stack_rows(), presentation.split_rows())
+        } else {
+            (
+                crate::diff::rows::stack_rows(&diff),
+                crate::diff::rows::split_rows(&diff),
+            )
+        };
         let (stack_indices, split_indices) = build_row_indices(&stack_rows, &split_rows);
         Self {
             diff,
@@ -697,7 +797,9 @@ pub enum DiffLoad {
     Error(String),
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffSide {
     Old,
@@ -981,6 +1083,13 @@ fn build_row_indices(
     }
 
     let mut header = 0;
+    // No-newline markers have no source number. Their occurrence order is
+    // stable across both projections, so preserve that order independently
+    // of source-numbered rows.
+    let mut no_newline = stack_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| (line.kind == DiffLineKind::NoNewline).then_some(index));
     let split_indices = split_rows
         .iter()
         .map(|row| {
@@ -992,6 +1101,15 @@ fn build_row_indices(
             {
                 let index = headers.get(header).copied();
                 header += 1;
+                return (index, index);
+            }
+            if row
+                .old
+                .as_ref()
+                .or(row.new.as_ref())
+                .is_some_and(|line| line.kind == DiffLineKind::NoNewline)
+            {
+                let index = no_newline.next();
                 return (index, index);
             }
             let old = row
@@ -1039,6 +1157,7 @@ mod tests {
     fn parsed_cache_never_reuses_a_stale_file_fingerprint() {
         let key = test_key();
         let diff = FileDiff {
+            presentation: None,
             key: key.clone(),
             status: DiffFileStatus::Modified,
             additions: 0,
@@ -1066,6 +1185,7 @@ mod tests {
             text: "shared source text".into(),
         };
         let diff = Arc::new(FileDiff {
+            presentation: None,
             key: test_key(),
             status: DiffFileStatus::Modified,
             additions: 1,
@@ -1185,6 +1305,93 @@ mod tests {
         assert_eq!(view.stack_row_for_split(1), Some(1));
         assert_eq!(view.stack_row_for_split(2), Some(2));
         assert_eq!(view.split_row_for_stack(3), 1);
+    }
+
+    #[test]
+    fn no_newline_markers_keep_their_split_and_stack_positions() {
+        let mut view = DiffView::new(
+            PathBuf::from("/repo"),
+            test_key(),
+            DiffLayoutPreference::Split,
+            3,
+            false,
+            false,
+        );
+        view.stack_rows = vec![
+            DiffLine {
+                kind: DiffLineKind::Header,
+                old_line: None,
+                new_line: None,
+                text: "@@ -1 +1 @@".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Deletion,
+                old_line: Some(1),
+                new_line: None,
+                text: "old".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::NoNewline,
+                old_line: None,
+                new_line: None,
+                text: "\\ No newline at end of file".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Header,
+                old_line: None,
+                new_line: None,
+                text: "@@ -8 +8 @@".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Addition,
+                old_line: None,
+                new_line: Some(8),
+                text: "new".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::NoNewline,
+                old_line: None,
+                new_line: None,
+                text: "\\ No newline at end of file".into(),
+            },
+        ];
+        view.split_rows = vec![
+            crate::diff::rows::SplitRow {
+                old: Some(view.stack_rows[0].clone()),
+                new: Some(view.stack_rows[0].clone()),
+            },
+            crate::diff::rows::SplitRow {
+                old: Some(view.stack_rows[1].clone()),
+                new: None,
+            },
+            crate::diff::rows::SplitRow {
+                old: Some(view.stack_rows[2].clone()),
+                new: None,
+            },
+            crate::diff::rows::SplitRow {
+                old: Some(view.stack_rows[3].clone()),
+                new: Some(view.stack_rows[3].clone()),
+            },
+            crate::diff::rows::SplitRow {
+                old: None,
+                new: Some(view.stack_rows[4].clone()),
+            },
+            crate::diff::rows::SplitRow {
+                old: None,
+                new: Some(view.stack_rows[5].clone()),
+            },
+        ];
+        view.rebuild_row_indices();
+
+        assert_eq!(view.split_indices[2], (Some(2), Some(2)));
+        assert_eq!(view.split_indices[5], (Some(5), Some(5)));
+        assert_eq!(view.split_row_for_stack(2), 2);
+        assert_eq!(view.split_row_for_stack(5), 5);
+        for side in [DiffSide::Old, DiffSide::New] {
+            view.selected_side = side;
+            assert_eq!(view.stack_row_for_split(2), Some(2));
+            assert_eq!(view.stack_row_for_split(5), Some(5));
+        }
     }
 
     #[test]
