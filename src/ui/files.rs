@@ -950,6 +950,7 @@ pub(super) fn draw_named_delete_confirm(
 ) -> (Option<Rect>, Option<Rect>) {
     use ratatui::layout::Alignment;
     use ratatui::widgets::{Block, Borders};
+    f.cover_graphics(area);
     f.dim_overlay_background(area, None, t.crust);
     let modal = delete_confirm_rect(area);
     f.clear_overlay(modal);

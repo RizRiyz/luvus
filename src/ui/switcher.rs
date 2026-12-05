@@ -17,6 +17,8 @@ const ITEM_H: u16 = 2;
 pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
     app.switcher_rects.clear();
     app.switcher_scope_rects.clear();
+    // Dim the whole screen.
+    f.cover_graphics(area);
     f.dim_overlay_background(area, None, t.crust);
     let w = area.width.saturating_sub(2).min(60);
     let h = area.height.saturating_sub(2);
