@@ -41,7 +41,8 @@ pub(crate) fn append(command: &mut Command, binary: &str, args: &[&str]) -> anyh
 /// the line uses only words that POSIX shells and Nushell both read literally:
 /// the script travels as one single-quoted word with no single quote inside,
 /// and `sh` restores it with its `printf %b` builtin before running it. The
-/// remote host needs nothing but `sh`.
+/// word holds no `\\` or `\'` either, the only escapes fish reads inside
+/// single quotes. The remote host needs nothing but `sh`.
 pub(crate) fn posix_script(script: &str, args: &[&str]) -> anyhow::Result<String> {
     if args.iter().any(|arg| {
         arg.is_empty()
@@ -51,8 +52,9 @@ pub(crate) fn posix_script(script: &str, args: &[&str]) -> anyhow::Result<String
     }) {
         anyhow::bail!("invalid remote machine command argument");
     }
-    // `printf %b` turns `\\` back into `\` and `\0047` into `'`.
-    let encoded = script.replace('\\', "\\\\").replace('\'', "\\0047");
+    // `printf %b` turns `\0134` back into `\` and `\0047` into `'`. Encode
+    // backslashes first, so the quote escapes are not encoded twice.
+    let encoded = script.replace('\\', "\\0134").replace('\'', "\\0047");
     let mut line = format!("sh -c 'eval \"$(printf %b \"$0\")\"' '{encoded}'");
     for arg in args {
         line.push(' ');
@@ -115,6 +117,21 @@ x='a\\b'; printf '%s\n' "$x"
         let line = posix_script(AWKWARD, &["0.14.3", "ab+1"]).unwrap();
         assert_eq!(line.matches('\'').count(), 4, "{line}");
         assert!(line.ends_with("' 0.14.3 ab+1"), "{line}");
+    }
+
+    /// Inside single quotes fish still unescapes `\\` and `\'`, so the encoded
+    /// script must contain neither or fish would alter it before `sh` runs.
+    #[test]
+    fn posix_script_survives_fish_single_quote_escapes() {
+        let line = posix_script(AWKWARD, &["0.14.3", "ab+1"]).unwrap();
+        assert!(!line.contains("\\\\"), "{line}");
+        assert!(!line.contains("\\'"), "{line}");
+        let script = r"a\\b \0047 \01341";
+        let line = posix_script(script, &[]).unwrap();
+        assert!(
+            line.ends_with(r"'a\0134\0134b \01340047 \013401341'"),
+            "{line}"
+        );
     }
 
     #[test]
