@@ -33,6 +33,7 @@ fn host_placement_inventory_deletes_only_displayed_ids_and_retries_io_failure() 
 
 #[test]
 fn machine_selector_does_not_consume_host_graphics() {
+    let _env = crate::persist::test_env("machine-selector-host-graphics");
     let mut h = ClientHarness::new();
     h.open_selector();
     assert!(!h
