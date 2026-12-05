@@ -95,12 +95,14 @@ pub enum Cmd {
     FocusBack,
     FocusForward,
     NextAttention,
+    NextWorkingAgent,
     NextDoneAgent,
     SplitRight,
     SplitDown,
     SplitAuto,
     TransposePane,
     ForkSession,
+    ForkSessionDown,
     ClosePane,
     ZoomPane,
     ResizeMode,
@@ -148,12 +150,14 @@ impl Cmd {
         Cmd::FocusBack,
         Cmd::FocusForward,
         Cmd::NextAttention,
+        Cmd::NextWorkingAgent,
         Cmd::NextDoneAgent,
         Cmd::SplitRight,
         Cmd::SplitDown,
         Cmd::SplitAuto,
         Cmd::TransposePane,
         Cmd::ForkSession,
+        Cmd::ForkSessionDown,
         Cmd::ClosePane,
         Cmd::ZoomPane,
         Cmd::ResizeMode,
@@ -205,12 +209,14 @@ impl Cmd {
             Cmd::FocusBack => "focus_back",
             Cmd::FocusForward => "focus_forward",
             Cmd::NextAttention => "next_attention",
+            Cmd::NextWorkingAgent => "next_working_agent",
             Cmd::NextDoneAgent => "next_done_agent",
             Cmd::SplitRight => "split_right",
             Cmd::SplitDown => "split_down",
             Cmd::SplitAuto => "split_auto",
             Cmd::TransposePane => "transpose_pane",
             Cmd::ForkSession => "fork_session",
+            Cmd::ForkSessionDown => "fork_session_down",
             Cmd::ClosePane => "close_pane",
             Cmd::ZoomPane => "zoom_pane",
             Cmd::ResizeMode => "resize_mode",
@@ -267,12 +273,14 @@ impl Cmd {
             Cmd::FocusBack => cat.cmd_focus_back,
             Cmd::FocusForward => cat.cmd_focus_forward,
             Cmd::NextAttention => cat.cmd_next_attention,
+            Cmd::NextWorkingAgent => cat.cmd_next_working_agent,
             Cmd::NextDoneAgent => cat.cmd_next_done_agent,
             Cmd::SplitRight => cat.cmd_split_right,
             Cmd::SplitDown => cat.cmd_split_down,
             Cmd::SplitAuto => cat.cmd_split_auto,
             Cmd::TransposePane => cat.menu_transpose,
             Cmd::ForkSession => cat.cmd_fork_session,
+            Cmd::ForkSessionDown => cat.cmd_fork_session_down,
             Cmd::ClosePane => cat.cmd_close_pane,
             Cmd::ZoomPane => cat.cmd_zoom_pane,
             Cmd::ResizeMode => cat.cmd_resize_mode,
@@ -318,12 +326,14 @@ impl Cmd {
             | Cmd::FocusBack
             | Cmd::FocusForward
             | Cmd::NextAttention
+            | Cmd::NextWorkingAgent
             | Cmd::NextDoneAgent
             | Cmd::SplitRight
             | Cmd::SplitDown
             | Cmd::SplitAuto
             | Cmd::TransposePane
             | Cmd::ForkSession
+            | Cmd::ForkSessionDown
             | Cmd::ClosePane
             | Cmd::ZoomPane
             | Cmd::ResizeMode
@@ -364,13 +374,17 @@ impl Cmd {
             Cmd::NextPane => ";",
             Cmd::FocusBack => "[",
             Cmd::FocusForward => "]",
+            // Right-hand cluster on the period key: `.` is Blocked, `'` is
+            // Working and needs no Shift, and `>` is Shift+. for Done.
             Cmd::NextAttention => ".",
+            Cmd::NextWorkingAgent => "'",
             Cmd::NextDoneAgent => ">",
             Cmd::SplitRight => "v",
             Cmd::SplitDown => "s",
             Cmd::SplitAuto => "+",
             Cmd::TransposePane => "T",
             Cmd::ForkSession => "f",
+            Cmd::ForkSessionDown => "F",
             Cmd::ClosePane => "x",
             Cmd::ZoomPane => "z",
             Cmd::ResizeMode => "r",
@@ -971,6 +985,7 @@ impl App {
             Cmd::FocusBack => self.focus_history_back(),
             Cmd::FocusForward => self.focus_history_forward(),
             Cmd::NextAttention => self.focus_next_attention(),
+            Cmd::NextWorkingAgent => self.focus_next_working_agent(),
             Cmd::NextDoneAgent => self.focus_next_done_agent(),
             Cmd::SplitRight => self.split(Axis::Col),
             Cmd::SplitDown => self.split(Axis::Row),
@@ -989,6 +1004,9 @@ impl App {
             // isn't a fork-capable agent).
             Cmd::ForkSession => {
                 self.fork_pane(self.layout().focus);
+            }
+            Cmd::ForkSessionDown => {
+                self.fork_pane_toward(self.layout().focus, Axis::Row);
             }
             Cmd::ClosePane => {
                 // A git tab / orchestration board has no real pane — close the
@@ -1098,6 +1116,14 @@ impl App {
         );
     }
 
+    /// Jump to the next agent that is currently working.
+    pub fn focus_next_working_agent(&mut self) {
+        self.focus_next_agent_in_state(
+            crate::ui::theme::State::Working,
+            self.catalog.no_agents_working,
+        );
+    }
+
     /// Jump to the next agent that finished while unfocused.
     pub fn focus_next_done_agent(&mut self) {
         self.focus_next_agent_in_state(crate::ui::theme::State::Done, self.catalog.no_agents_done);
@@ -1126,6 +1152,7 @@ mod tests {
         assert_eq!(m.get("["), Some(&Cmd::FocusBack));
         assert_eq!(m.get("]"), Some(&Cmd::FocusForward));
         assert_eq!(m.get("."), Some(&Cmd::NextAttention));
+        assert_eq!(m.get("'"), Some(&Cmd::NextWorkingAgent));
         assert_eq!(m.get(">"), Some(&Cmd::NextDoneAgent));
         assert_eq!(m.get("M"), Some(&Cmd::Switcher));
         assert_eq!(m.get("w"), Some(&Cmd::FocusWorkspaces));
@@ -1827,6 +1854,8 @@ mod tests {
         assert_eq!(app.sidebar_focus, Some(SidebarListFocus::Agents));
         assert!(!app.agents_active_only, "focus does not change the filter");
 
+        app.handle_agents_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE));
+        assert!(!app.agents_active_only, "Shift+F is not the state filter");
         app.handle_agents_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
         assert!(app.agents_active_only);
         assert_eq!(app.agents_scroll, 0);
@@ -1842,11 +1871,338 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_text_filter_keeps_identity_and_swallows_editing_keys() {
+        let _env = crate::persist::test_env("sidebar-text-filter");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        app.config
+            .direct_keybindings
+            .insert("j".into(), "next_pane".into());
+        app.direct_keymap = build_direct_keymap(&app.config.direct_keybindings);
+        let cwd = std::env::current_dir().unwrap();
+        for name in ["one", "two", "three"] {
+            app.workspaces.push(Workspace {
+                id: crate::ids::public_id("workspace"),
+                name: name.into(),
+                cwd: cwd.clone(),
+                branch: Some(format!("{name}-branch")),
+                git_ahead_behind: None,
+                worktree: None,
+                tabs: vec![Tab::panes(TileLayout::new(app.layout().focus))],
+                active_tab: 0,
+                pinned: false,
+            });
+        }
+        let focused = app.layout().focus;
+        app.run_cmd(Cmd::FocusWorkspaces);
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            !app.workspace_query.editing(),
+            "f is not the workspace text filter"
+        );
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.workspace_query.editing());
+        assert!(!app.workspace_search.editing());
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.workspace_query.text(), "j");
+        assert_eq!(
+            app.layout().focus,
+            focused,
+            "editing does not leak to the pane"
+        );
+        app.handle_event(crate::event::AppEvent::Paste("t\u{0001}hree".into()));
+        assert_eq!(app.workspace_query.text(), "jthree");
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.workspace_query.text(), "");
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('你'),
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        )));
+        for ch in ['t', 'h', 'r', 'e', 'e'] {
+            app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(!app.workspace_query.editing());
+        assert_eq!(app.active_ws, 0, "committing the query does not switch");
+        app.handle_workspaces_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.workspaces[0].name = "tent".into();
+        app.handle_workspaces_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_workspaces_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.workspaces[app.active_ws].name, "three");
+
+        app.run_cmd(Cmd::ToggleAgents);
+        let mut repeat = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+        repeat.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+        app.handle_agents_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(app.agents_active_only);
+        app.handle_agents_key(repeat);
+        assert!(app.agents_active_only, "a repeated f does not toggle again");
+        app.handle_agents_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::NONE));
+        app.handle_event(crate::event::AppEvent::Paste("f/s".into()));
+        assert_eq!(app.agent_query.text(), "f/s");
+        assert!(!app.agent_search.editing());
+        assert!(app.sidebar_focus.is_some());
+        app.handle_agents_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            app.agent_query.text(),
+            "",
+            "editing Esc restores the checkpoint"
+        );
+        assert!(app.sidebar_focus.is_some());
+    }
+
+    #[test]
+    fn slash_text_filter_does_not_capture_pty_scroll_or_prefix_search() {
+        let _env = crate::persist::test_env("slash-filter-priority");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_input_sender_for_test(input_tx);
+        let key = |code| crate::event::AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        app.handle_event(key(KeyCode::Char('/')));
+        let crate::terminal::pty::InputAction::Bytes(bytes) = input_rx.try_recv().unwrap() else {
+            panic!("normal / must reach the pty");
+        };
+        assert_eq!(bytes, b"/");
+        app.handle_event(key(KeyCode::Char('\\')));
+        let crate::terminal::pty::InputAction::Bytes(bytes) = input_rx.try_recv().unwrap() else {
+            panic!("normal \\ must reach the pty");
+        };
+        assert_eq!(bytes, b"\\");
+        assert!(!app.workspace_query.editing());
+        assert!(!app.workspace_search.editing());
+        assert!(app.file_tree.filter.is_none());
+
+        app.run_cmd(Cmd::FocusWorkspaces);
+        let before_rows = app.filtered_workspace_rows().len();
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.workspace_search.editing());
+        assert!(!app.workspace_query.editing());
+        assert!(input_rx.try_recv().is_err());
+        app.workspace_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.workspace_query.editing());
+        assert_eq!(app.filtered_workspace_rows().len(), before_rows);
+        app.workspace_query.cancel_edit();
+        app.sidebar_focus = None;
+
+        app.run_cmd(Cmd::ToggleAgents);
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.agent_search.editing());
+        assert!(!app.agents_active_only, "/ does not toggle All/Active");
+        app.agent_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.agent_query.editing());
+        app.agent_query.cancel_edit();
+        app.sidebar_focus = None;
+
+        app.files_focused = true;
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(
+            app.file_search.editing(),
+            "FILES / searches and does not hide"
+        );
+        assert!(app.file_tree.filter.is_none());
+        app.file_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.file_tree.filter.is_some());
+        app.file_tree.clear_filter();
+        app.files_mode = crate::diff::FilesMode::Diff;
+        let before = app.diff.filter;
+        app.handle_event(key(KeyCode::Char('f')));
+        assert_ne!(app.diff.filter, before, "DIFF f still cycles state");
+        let cycled = app.diff.filter;
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.diff.list_search.editing());
+        assert_eq!(app.diff.filter, cycled, "DIFF / does not cycle state");
+        app.diff.list_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.diff.list_query.editing());
+        assert_eq!(app.diff.filter, cycled);
+        app.diff.list_query.cancel_edit();
+        assert!(app.file_tree.filter.is_none());
+        app.files_focused = false;
+
+        app.scroll_pane = Some(pane);
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(
+            app.pane_search.is_some(),
+            "scroll / stays pane history search"
+        );
+        assert!(app.search.is_none());
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(
+            app.pane_search.is_some(),
+            "scroll \\ does not leave history search"
+        );
+        assert!(!app.workspace_query.editing());
+        app.scroll_pane = None;
+        app.pane_search = None;
+
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::CONTROL,
+        )));
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.search.is_some(), "prefix / stays the global finder");
+        assert!(!app.workspace_query.editing());
+        assert!(!app.workspace_search.editing());
+        assert!(app.file_tree.filter.is_none());
+    }
+
+    #[test]
+    fn slash_searches_without_hiding_and_backslash_filters_inside_scope() {
+        let _env = crate::persist::test_env("slash-search-vs-filter");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        app.workspaces[0].worktree = None;
+        app.workspaces[0].name = "root".into();
+        let pane = app.layout().focus;
+        for name in ["beta-one", "beta-two", "gamma"] {
+            app.workspaces.push(Workspace {
+                id: crate::ids::public_id("workspace"),
+                name: name.into(),
+                cwd: std::path::PathBuf::from(format!("/{name}")),
+                branch: None,
+                git_ahead_behind: None,
+                worktree: None,
+                tabs: vec![Tab::panes(TileLayout::new(pane))],
+                active_tab: 0,
+                pinned: false,
+            });
+        }
+        let total = app.filtered_workspace_rows().len();
+        app.run_cmd(Cmd::FocusWorkspaces);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_workspaces_key(key(KeyCode::Char('\\')));
+        for ch in ['b', 'e', 't', 'a'] {
+            app.handle_workspaces_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.workspace_query.text(),
+            "betan",
+            "n is text while editing"
+        );
+        app.handle_workspaces_key(key(KeyCode::Backspace));
+        app.handle_workspaces_key(key(KeyCode::Enter));
+        let filtered = app.filtered_workspace_rows();
+        assert!(filtered.len() < total);
+        assert!(filtered
+            .iter()
+            .all(|(index, _)| app.workspaces[*index].name.contains("beta")));
+        app.handle_workspaces_key(key(KeyCode::Esc));
+        assert!(!app.workspace_query.active());
+        assert_eq!(app.filtered_workspace_rows().len(), total);
+
+        app.handle_workspaces_key(key(KeyCode::Char('/')));
+        for ch in ['b', 'e', 't', 'a'] {
+            app.handle_workspaces_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_workspaces_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.filtered_workspace_rows().len(),
+            total,
+            "search keeps every row"
+        );
+        let selected = app.workspace_selected_id.clone().unwrap();
+        let selected_name = app
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == selected)
+            .unwrap()
+            .name
+            .clone();
+        assert!(selected_name.contains("beta"), "{selected_name}");
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        let next = app.workspace_selected_id.clone().unwrap();
+        assert_ne!(next, selected);
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.workspace_selected_id.as_deref(),
+            Some(selected.as_str())
+        );
+        app.handle_workspaces_key(key(KeyCode::Char('N')));
+        assert_eq!(app.workspace_selected_id.as_deref(), Some(next.as_str()));
+        let stayed = app.workspace_selected_id.clone();
+        app.handle_workspaces_key(key(KeyCode::Char('/')));
+        for ch in ['z', 'z', 'z'] {
+            app.handle_workspaces_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.workspace_search_miss);
+        assert_eq!(
+            app.workspace_selected_id, stayed,
+            "a miss does not retarget"
+        );
+        app.handle_workspaces_key(key(KeyCode::Esc));
+        assert_eq!(app.workspace_search.text(), "beta");
+
+        app.workspace_query.begin();
+        app.workspace_query.append("gamma");
+        app.workspace_query.commit();
+        let hidden = app.filtered_workspace_rows();
+        assert!(hidden
+            .iter()
+            .all(|(index, _)| app.workspaces[*index].name.contains("gamma")));
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        assert!(
+            app.workspace_search_miss,
+            "beta search cannot select hidden beta rows"
+        );
+        app.handle_workspaces_key(key(KeyCode::Home));
+        let remove = app
+            .workspaces
+            .iter()
+            .position(|workspace| {
+                app.workspace_selected_id
+                    .as_ref()
+                    .is_some_and(|id| workspace.id == *id)
+            })
+            .unwrap();
+        app.workspaces.remove(remove);
+        app.handle_workspaces_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.active_ws, 0,
+            "search must not activate the row that slid in"
+        );
+    }
+
+    #[test]
     fn workspace_focus_navigates_without_switching_until_enter() {
         let _env = crate::persist::test_env("focus-workspaces-command");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         let pane = app.layout().focus;
+        // This checkout may itself be a linked worktree. The test is about
+        // creation order, so clear that grouping before adding the next row.
+        app.workspaces[0].worktree = None;
         app.workspaces.push(Workspace {
             id: crate::ids::public_id("workspace"),
             name: "second".into(),
@@ -2041,6 +2397,75 @@ mod tests {
             app.layout().focus,
             first,
             "new navigation clears forward history"
+        );
+    }
+
+    #[test]
+    fn next_working_agent_cycles_only_running_agents() {
+        let _env = crate::persist::test_env("next-working-agent");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.run_cmd(Cmd::SplitRight);
+        app.run_cmd(Cmd::SplitDown);
+        let ids = app.layout().leaves();
+        assert_eq!(ids.len(), 3, "splits gave three panes");
+        for (index, id) in ids.iter().enumerate() {
+            let mut status = PaneStatus::new("claude".to_string());
+            status.state = if index == 1 {
+                crate::ui::theme::State::Done
+            } else {
+                crate::ui::theme::State::Working
+            };
+            app.status.insert(*id, status);
+        }
+
+        let origin = app.layout().focus;
+        app.run_cmd(Cmd::NextWorkingAgent);
+        let running = app.layout().focus;
+        assert_ne!(running, origin);
+        assert_ne!(running, ids[1], "done agents are not running panes");
+        app.run_cmd(Cmd::FocusBack);
+        assert_eq!(app.layout().focus, origin);
+
+        for id in ids {
+            app.status.get_mut(&id).unwrap().state = crate::ui::theme::State::Blocked;
+        }
+        let before = app.layout().focus;
+        app.focus_next_working_agent();
+        assert_eq!(app.layout().focus, before, "blocked agents are not running");
+    }
+
+    #[test]
+    fn next_working_agent_includes_program_status_but_skips_plain_panes() {
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+
+        let _env = crate::persist::test_env("next-working-program-status");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let plain = app.layout().focus;
+        app.run_cmd(Cmd::SplitRight);
+        let reporter = app.layout().focus;
+        for id in [plain, reporter] {
+            let mut status = PaneStatus::new("sh".to_string());
+            status.state = crate::ui::theme::State::Working;
+            app.status.insert(id, status);
+            assert!(!app.is_agent_pane(id));
+        }
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=working:app=build").unwrap());
+        app.status.get_mut(&reporter).unwrap().program_status = Some(store);
+        assert!(app.is_status_reporter_pane(reporter));
+        assert!(app.status[&plain].program_status.is_none());
+        assert!(!app.is_status_reporter_pane(plain));
+        app.focus_pane_global(plain);
+
+        app.run_cmd(Cmd::NextWorkingAgent);
+        assert_eq!(app.layout().focus, reporter, "working program is included");
+        app.run_cmd(Cmd::NextWorkingAgent);
+        assert_eq!(
+            app.layout().focus,
+            reporter,
+            "plain pane is skipped on wrap"
         );
     }
 

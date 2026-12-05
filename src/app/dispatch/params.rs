@@ -45,6 +45,10 @@ pub(in crate::app::dispatch) fn pane_move_error(err: PaneMoveError) -> (String, 
         PaneMoveError::SameTab => "source and destination tabs must differ",
         PaneMoveError::TargetNotPaneTab => "destination must be a normal pane tab",
         PaneMoveError::NoChange => "moving the only pane to a new tab would not change the layout",
+        PaneMoveError::TargetPaneNotFound => {
+            "target_pane must be another pane in a normal pane tab of the same workspace"
+        }
+        PaneMoveError::SamePane => "a pane cannot be moved next to itself",
     };
     let code = if err == PaneMoveError::PaneNotFound {
         "not_found"

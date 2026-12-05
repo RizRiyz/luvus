@@ -103,11 +103,24 @@ pub enum AppEvent {
         cols: u16,
         rows: u16,
         terminal_colors: Option<TerminalColors>,
+        /// `false` means the probe has not finished. `true` with `None` is an
+        /// explicit report that this display has no host colors.
+        colors_known: bool,
+        interest: crate::ipc::protocol::SurfaceInterest,
     },
     /// A binary client detached.
     ClientDetach {
         id: u64,
     },
+    /// A later host-color report from one attached display.
+    ClientTerminalColors {
+        id: u64,
+        colors: Option<TerminalColors>,
+    },
+    /// Host colors observed by a monolithic local client. Windows keeps the
+    /// variant for one event enum, but its host-input reader does not emit it.
+    #[cfg_attr(windows, allow(dead_code))]
+    HostTerminalColors(TerminalColors),
     /// Change one client's frame/input ownership without closing its transport.
     ClientSurfaceInterest {
         id: u64,
@@ -183,9 +196,10 @@ pub enum AppEvent {
     },
     /// A FILES-dock directory read finished (docs/38): its sorted entries, run
     /// on a worker thread so the tree never blocks a frame on `read_dir`.
+    /// `entries` is `None` when the directory could not be read.
     DirRead {
         path: std::path::PathBuf,
-        entries: Vec<crate::files::Entry>,
+        entries: Option<Vec<crate::files::Entry>>,
     },
     /// A bounded global-finder file-path catalog completed off the app loop.
     SearchFilesIndexed {

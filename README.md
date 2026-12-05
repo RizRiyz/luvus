@@ -1,10 +1,13 @@
-# Luvus
-
 <div align="center">
 
-<img src="assets/logo.png" alt="Luvus logo" width="220" />
+<img src="assets/logo.png" alt="Luvus logo" width="200" />
+
+# Luvus
 
 **Mission control for your AI coding agents.**
+
+Run every agent and shell side by side in one terminal, see at a glance which
+one needs you, and close the window without stopping any of them.
 
 [![crates.io](https://img.shields.io/crates/v/luvus.svg)](https://crates.io/crates/luvus)
 [![ci](https://github.com/RizRiyz/luvus/actions/workflows/ci.yml/badge.svg)](https://github.com/RizRiyz/luvus/actions/workflows/ci.yml)
@@ -12,63 +15,37 @@
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![platforms](https://img.shields.io/badge/platforms-macOS%20·%20Linux%20·%20FreeBSD%20·%20Windows-lightgrey.svg)
 
-**[Website](https://luvus.dev)** · **[Documentation](https://luvus.dev/docs/)** · **[Releases](https://github.com/RizRiyz/luvus/releases)**
+**[Website](https://luvus.dev)** · **[Documentation](https://luvus.dev/docs/)** · **[Your first session](https://luvus.dev/docs/getting-started/first-session/)** · **[Releases](https://github.com/RizRiyz/luvus/releases)**
 
 <br />
 
-<a href="assets/video.mp4"><img src="assets/video.gif" alt="Luvus with split panes, a live agent sidebar, and a built-in Git dashboard" width="820" /></a>
+<sub>Sponsored by</sub>
+
+<a href="https://layerbeat.com">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/layerbeat-white.svg" />
+    <img src="assets/sponsors/layerbeat-black.svg" alt="Layerbeat" width="160" />
+  </picture>
+</a>
 
 </div>
 
-## Features
+## Why Luvus
 
-- **Persistent workspaces:** Open, rename, pin, and switch projects. A background
-  server keeps tabs, panes, layouts, terminal state, and named sessions alive.
-  Disable saved pane screens when terminal content should not be written to the
-  session snapshot.
-- **Complete pane and tab control:** Split, resize, zoom, move, name, focus, run,
-  inspect, close, reorder, and swap with the mouse, TUI, or CLI.
-- **Agent awareness:** Detect supported agents automatically and show blocked,
-  working, done, or idle state with session titles, tokens, cost, context use,
-  and optional sound alerts.
-- **Agent workflows:** Start, name, message, inspect, wait for, resume, and send
-  keys to agents. Fork Claude, Grok, Codex, Pi, and OMP sessions with their
-  context intact.
-- **Commander:** Send prompts to exact agent panes or commands to exact
-  shell panes from a bottom pane-style composer. Send to several explicit
-  targets at once without changing your current pane.
-- **Files and code:** Browse a Git-aware file tree, inspect files and changes,
-  fuzzy-find files, create or rename them from the FILES dock, reveal paths,
-  and open files in a pane, tab, preview, or external editor.
-- **Git and GitHub:** View status, branches, commits, contributors, pull
-  requests, issues, and repository activity without leaving Luvus.
-- **Worktrees and orchestration:** Create worktrees, coordinate dependent tasks,
-  keep task queues and path leases scoped to their projects, assign agents,
-  schedule timezone-aware recurring work, run quality gates, and merge completed
-  work. Modules can provide worktree creation and removal.
-- **Luvus Web:** An optional, read-only-by-default browser client for live
-  workspaces, terminals, and agent session titles. Pair multiple devices by
-  link or QR code and switch named sessions; control is opt-in. The loopback
-  bridge needs a trusted TLS tunnel for phone access, and stopping it leaves
-  the TUI, server, and panes running.
-- **Remote machines:** Save SSH machine profiles and switch between local and
-  remote workspaces in one TUI, or attach directly with `--remote`. Each machine
-  targets a remote named session whose panes stay alive when you switch away;
-  these SSH connections are separate from Luvus Web pairing.
-- **Terminal tools:** Configure per-pane Scrollback Memory, search across pane
-  history, jump through pane focus history, use copy mode, follow terminal
-  hyperlinks, paste clipboard images, and run full-screen terminal apps.
-- **Extensible surfaces:** Install modules with actions, events, settings,
-  startup hooks, panes, sidebar docks, and Top or Bottom Luvus Bar widgets.
-- **Universal Harness Protocol:** Build harnesses and orchestrators on the
-  single versioned UHP 1.0 method registry, with owner-only local IPC,
-  snapshots, event streams, exact input, and semantic waits.
-- **Custom interface:** Move and resize two sidebars, remap keys and the prefix,
-  use presets and a help view of effective shortcuts, select from 8 languages,
-  and install composable local or community themes.
-- **Cross-platform delivery:** Install on macOS, Linux, FreeBSD (amd64), or
-  Windows, migrate from previous releases, update with `luvus update`, and
-  inspect the environment with `luvus doctor`.
+- **Know which agent needs you.** Supported agents are detected automatically,
+  with no plugin or hook required. The AGENTS sidebar shows each one as
+  working, blocked, done, or idle, with its session title, tokens, cost, and
+  context use. Optional sounds tell you when one blocks or finishes.
+- **Nothing stops when you leave.** A background server keeps your workspaces,
+  tabs, panes, shells, and agents running after you detach or close the
+  terminal. After a reboot, Luvus restores your layouts and resumes each
+  supported agent's own conversation.
+- **Review without leaving the terminal.** Browse a Git-aware file tree, review
+  staged and unstaged changes in the native DIFF view, leave review notes, and
+  send focused feedback straight to a live agent.
+- **One keyboard and mouse model.** Click, drag, and scroll everything, or use
+  the `Ctrl+Space` prefix. Panes, tabs, and agents are also scriptable from
+  the CLI.
 
 ## Install
 
@@ -78,6 +55,9 @@ curl -fsSL https://luvus.dev/install.sh | sh
 
 # Homebrew
 brew install RizRiyz/luvus/luvus
+
+# Nix
+nix profile install github:RizRiyz/luvus
 ```
 
 ```powershell
@@ -85,19 +65,100 @@ brew install RizRiyz/luvus/luvus
 irm https://luvus.dev/install.ps1 | iex
 ```
 
+Every release also ships `.deb` and `.rpm` packages. See
+[Installation](https://luvus.dev/docs/getting-started/installation/) for all
+options.
+
 ## Quick start
 
-```bash
-luvus          # launch or reattach to your session
-luvus doctor   # check your setup: git, gh, ssh
-luvus update   # check for and install a newer release
+```sh
+cd ~/code/my-project
+luvus          # start, or reattach to your session
 ```
 
-Run Luvus in a project, split a pane, and start an agent. Luvus detects supported
-agents automatically.
+Split a pane and start an agent in it (`claude`, `codex`, `copilot`,
+`opencode`, …). It appears in the AGENTS sidebar with its live state.
 
-**macOS:** Disable *Select the previous input source* under **System Settings →
-Keyboard → Keyboard Shortcuts → Input Sources** to free `Ctrl+Space`.
+| Keys | Action |
+|---|---|
+| `Ctrl+Space` `v` / `s` | Split side by side / stacked |
+| `Ctrl+Space` arrows or `hjkl` | Move focus between panes |
+| `Ctrl+Space` `c` | New tab |
+| `Ctrl+Space` `z` | Zoom the focused pane |
+| `Ctrl+Space` `m` | Mission Control |
+| `Ctrl+Space` `t` | Switch named sessions |
+| `Ctrl+Space` `q` | Detach (everything keeps running) |
+| `Ctrl+Space` `?` | All shortcuts |
+
+```sh
+luvus doctor   # check your setup: git, gh, ssh
+luvus update   # install the newest release
+```
+
+**macOS:** turn off *Select the previous input source* in **System Settings →
+Keyboard → Keyboard Shortcuts → Input Sources** so `Ctrl+Space` reaches Luvus.
+
+## Features
+
+### Agents
+
+- **Live status** for every supported agent, plus Mission Control for usage
+  across all of them. Jump straight to the next blocked or working agent.
+- **Agent workflows:** start, name, message, inspect, wait for, resume, and
+  send keys to agents. Fork Claude, Grok, Codex, Pi, and OMP sessions with
+  their context intact.
+- **Commander:** send prompts to exact agent panes, or commands to exact shell
+  panes, from one composer, to several targets at once, without leaving your
+  current pane.
+
+### Workspace
+
+- **Persistent workspaces and named sessions:** open, rename, pin, and switch
+  projects. Optionally keep pane screens out of the saved snapshot.
+- **Panes and tabs:** split, resize, zoom, move, rename, swap, and transpose
+  with the mouse, the keyboard, or the CLI. Optionally focus the pane under
+  the mouse.
+- **Terminal tools:** per-pane scrollback memory, search across pane history,
+  copy mode, terminal hyperlinks, clipboard image paste, and full-screen
+  terminal apps.
+
+### Code and Git
+
+- **Files:** a Git-aware tree with fuzzy find, search and filter, create and
+  rename, and open in a pane, tab, preview, or your editor.
+- **DIFF review:** staged, worktree, untracked, and conflicted changes kept
+  separate, with review notes you can send to an agent.
+- **Git and GitHub:** status, branches, commits, contributors, pull requests,
+  issues, and repository activity.
+
+### Automation
+
+- **Worktrees and orchestration:** create worktrees, coordinate dependent
+  tasks with project-scoped queues and path leases, assign agents, schedule
+  timezone-aware recurring work, run quality gates, and merge finished work.
+- **Universal Harness Protocol:** build harnesses and orchestrators on the
+  versioned UHP 1.0 method registry, with owner-only local IPC, snapshots,
+  event streams, exact input, and semantic waits.
+
+### Anywhere
+
+- **Remote machines:** save SSH machine profiles and switch between local and
+  remote workspaces in one window, or attach directly with `--remote`. Remote
+  sessions keep running when you switch away.
+- **Luvus Web:** an optional browser client for your live workspaces and
+  terminals. It is read-only by default; control is opt-in. Pair devices by
+  link or QR code. Phone access needs a trusted TLS tunnel.
+
+### Make it yours
+
+- **Themes:** composable local and community themes, or follow your terminal's
+  own colors and its light or dark appearance.
+- **Layout and keys:** two movable sidebars, Top and Bottom Luvus Bar widgets,
+  remappable keys and prefix, and presets.
+- **Modules:** add actions, events, settings, startup hooks, panes, sidebar
+  docks, and bar widgets.
+- **9 languages:** English, Español, Português, Français, Deutsch, Bahasa
+  Indonesia, 中文, 日本語, and 한국어.
 
 ## Supported agents
 
@@ -106,33 +167,43 @@ Keyboard → Keyboard Shortcuts → Input Sources** to free `Ctrl+Space`.
 | Claude Code | ✓ | ✓ | ✓ |
 | GitHub Copilot CLI | ✓ | ✓ | ✓ |
 | Codex | ✓ | ✓ | ✓ |
-| Arc Studio CLI | ✓ | No | No |
-| Antigravity CLI | ✓ | ✓ | session only |
-| Letta Code | ✓ | ✓ with integration | session only |
 | opencode | ✓ | ✓ | ✓ |
 | Kimi | ✓ | ✓ | ✓ |
 | Grok | ✓ | ✓ | ✓ |
-| Hermes CLI | ✓ | ✓ with integration | session only |
-| Pi | ✓ | ✓ | No |
 | Oh My Pi (omp) | ✓ | ✓ | ✓ |
+| Antigravity CLI | ✓ | ✓ | session only |
+| Letta Code | ✓ | ✓ with integration | session only |
+| Hermes CLI | ✓ | ✓ with integration | session only |
+| Devin | ✓ | ✓ with integration | session only |
+| Pi | ✓ | ✓ | No |
 | Muse Code | ✓ | ✓ | No |
 | Fx | ✓ | ✓ | No |
 | Cursor | ✓ | resume command | No |
 | Kilo Code | ✓ | exact-ID resume | No |
-| Devin | ✓ | ✓ with integration | session only |
+| Arc Studio CLI | ✓ | No | No |
 | Gemini · Aider · Amp · Droid · Qwen · Kiro | ✓ | No | No |
 
-Live status needs no agent integration. See the
-[documentation](https://luvus.dev/docs/) for setup, keybindings, modules, and
-the complete CLI and API reference.
+Live status works without any agent integration. Hooks make state changes
+exact instead of inferred. See [Agents](https://luvus.dev/docs/guides/agents/)
+for setup.
 
-## Development
+## Documentation
+
+| Start here | Go further |
+|---|---|
+| [Installation](https://luvus.dev/docs/getting-started/installation/) | [Orchestration](https://luvus.dev/docs/guides/orchestration/) |
+| [Your first session](https://luvus.dev/docs/getting-started/first-session/) | [Remote machines](https://luvus.dev/docs/guides/machines/) |
+| [Concepts](https://luvus.dev/docs/getting-started/concepts/) | [Luvus Web](https://luvus.dev/docs/guides/web/) |
+| [Agents](https://luvus.dev/docs/guides/agents/) | [Writing modules](https://luvus.dev/docs/extend/writing-modules/) |
+| [DIFF review](https://luvus.dev/docs/guides/diff/) | [Security model](https://luvus.dev/docs/explanation/security/) |
+
+## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, and pull request
-requirements. Native agent contributors should also read
+requirements. To add a native agent, start with
 [Adding Agent Support](https://luvus.dev/docs/extend/adding-agent-support/).
-Report vulnerabilities through [SECURITY.md](SECURITY.md).
+Report vulnerabilities privately through [SECURITY.md](SECURITY.md).
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](LICENSE)

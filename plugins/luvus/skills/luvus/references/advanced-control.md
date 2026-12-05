@@ -70,10 +70,12 @@ remains compatible with older Luvus releases.
   indices and returned `display_position` values are 0-based; pinning changes
   only display order.
 - Resolve a live agent with `luvus agent get <target>` before `luvus agent fork
-  <target> [--name <alias>] [--no-focus]`; the fork creates a new independent
-  session and may change focus unless `--no-focus` is passed.
+  <target> [--right|--down] [--name <alias>] [--no-focus]`; the fork creates a
+  new independent session to the right (default) or below, and may change focus
+  unless `--no-focus` is passed.
 - Resolve a pane and list its workspace's tabs before `luvus pane move <id>
-  --tab <n>` or `--new-tab`. List the active workspace's tabs before `luvus tab
+  --tab <n>` or `--new-tab`; resolve both panes before `--beside <pane>` or
+  `--below <pane>`, which place it next to another pane in the same workspace. List the active workspace's tabs before `luvus tab
   move <from> <to>`; tab positions are 1-based.
 - Named servers are selected directly with `luvus --session <name> ...`.
   `session list` is discovery only, `session attach <name>` opens the TUI,

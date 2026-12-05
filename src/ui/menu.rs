@@ -7,7 +7,7 @@ use crate::app::{
     PaneMenuItem, PopupId, TabMenuItem, WsMenuItem,
 };
 use crate::i18n::Catalog;
-use ratatui::widgets::{Borders, Clear};
+use ratatui::widgets::Borders;
 
 /// One row of a context-menu popup.
 struct MenuRow {
@@ -86,7 +86,7 @@ fn render_popup(
     };
     let popup = Rect::new(x, y, w, h);
 
-    f.render_widget(Clear, popup);
+    f.clear_overlay(popup);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.border_focus).bg(t.surface0))
@@ -676,6 +676,7 @@ fn pane_label(it: PaneMenuItem, cat: &Catalog, extras: &[ModuleMenuAction]) -> S
         PaneMenuItem::SplitHorizontal => cat.menu_split_horizontal.to_string(),
         PaneMenuItem::Transpose => cat.menu_transpose.to_string(),
         PaneMenuItem::ForkPane => cat.menu_fork_pane.to_string(),
+        PaneMenuItem::ForkPaneDown => cat.menu_fork_pane_down.to_string(),
         PaneMenuItem::OpenLink => cat.menu_open_link.to_string(),
         PaneMenuItem::OpenFile => cat.menu_open_file.to_string(),
         PaneMenuItem::RunningCmd => cat.menu_running_cmd.to_string(),
