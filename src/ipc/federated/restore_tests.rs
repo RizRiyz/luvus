@@ -3,6 +3,14 @@ use super::test_support::ClientHarness;
 use super::*;
 use ratatui::layout::Size;
 
+fn assert_activated(h: &mut ClientHarness) {
+    assert!(matches!(h.wire(), ClientMessage::TerminalColors(None)));
+    assert!(matches!(
+        h.wire(),
+        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
+    ));
+}
+
 fn frame(cols: u16, rows: u16) -> protocol::FrameData {
     let mut f = protocol::frame_from_buffer(
         &ratatui::buffer::Buffer::empty(Rect::new(0, 0, cols, rows)),
@@ -132,10 +140,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     assert!(!h.dock.modal_restore.blocked());
     assert_eq!(h.active, Endpoint::Local);
     assert_eq!(h.cursor, Some((3, 4)));
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
-    ));
+    assert_activated(&mut h);
     // Same-endpoint restore timeout reclaims Active, not Suspended; queued
     // ordinary frames and old tickets remain visually fenced afterward.
     h.restore((50, 18)).unwrap();
@@ -191,10 +196,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     .unwrap();
     assert!(!h.dock.modal_restore.blocked());
     assert!(h.candidate.is_none());
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
-    ));
+    assert_activated(&mut h);
     // A normal switch toward Local times out while Remote remains h.active:
     // only the failed Local h.candidate is suspended, never activated or painted.
     let active_remote = Endpoint::Remote {
