@@ -6831,7 +6831,7 @@ mod tests {
                     &mut writer,
                     (80, 24),
                     0,
-                    || crate::terminal::theme_probe::ProbeResult::default(),
+                    crate::terminal::theme_probe::ProbeResult::default,
                     || {
                         graphics_probe_flag.store(true, std::sync::atomic::Ordering::Release);
                         (None, Vec::new())
