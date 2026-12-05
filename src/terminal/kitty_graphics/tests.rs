@@ -560,6 +560,49 @@ fn unsupported_animation_preserves_base_image_for_a_later_client() {
 }
 
 #[test]
+fn canceled_image_payload_releases_following_text() {
+    let mut parser = GraphicsParser::default();
+    let mut input = b"\x1b_Ga=t;AAAA".to_vec();
+    input.push(0x18);
+    input.extend_from_slice(b"prompt");
+    let plain = plain_events(&parser.drain(&input));
+    assert!(
+        plain.windows(6).any(|window| window == b"prompt"),
+        "{plain:?}"
+    );
+    assert!(parser.is_idle());
+
+    let plain = plain_events(&parser.drain(b"\x1b_Ga=t;AAAA\x1b[0mready"));
+    assert!(
+        plain.windows(9).any(|window| window == b"\x1b[0mready"),
+        "{plain:?}"
+    );
+    assert!(parser.is_idle());
+
+    let mut overflow = b"\x1b_G".to_vec();
+    overflow.resize(overflow.len() + MAX_APC_BYTES + 4, b'A');
+    overflow.extend_from_slice(b"\x1b[0mready");
+    let plain = plain_events(&parser.drain(&overflow));
+    assert!(
+        plain.windows(9).any(|window| window == b"\x1b[0mready"),
+        "overflow kept the parser inside the image"
+    );
+    assert!(parser.is_idle());
+}
+
+fn plain_events(events: &[StreamEvent]) -> Vec<u8> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Plain(bytes) => Some(bytes.as_slice()),
+            StreamEvent::Command(_) => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+#[test]
 fn interrupted_or_oversized_chunks_are_not_placed() {
     let mut graphics = PaneGraphics::default();
     let mut plain = Vec::new();

@@ -141,7 +141,10 @@ fn natural_explicit_crop_cursor_and_lookback_share_bounded_spans() {
         let visible = graphics.visible(&[(1, 0)], 1, 1, 0);
         let v = visible.last().unwrap();
         assert_eq!((v.grid_cols, v.grid_rows), cursor);
-        assert_eq!(graphics.lookback_rows(1), i32::try_from(cursor.1).unwrap());
+        assert_eq!(
+            graphics.lookback_rows(1, 1),
+            i32::try_from(cursor.1).unwrap()
+        );
         assert!(cursor.0 <= MAX_PLACEMENT_CELLS && cursor.1 <= MAX_PLACEMENT_CELLS);
     }
     // Maximum natural dimension at minimum cell size is accepted consistently,
@@ -173,7 +176,7 @@ fn natural_explicit_crop_cursor_and_lookback_share_bounded_spans() {
         .unwrap();
     assert_eq!(graphics.cursor_span(&placement, 1, 1), Some((1, 4096)));
     graphics.record(3, 0, placement);
-    assert_eq!(graphics.lookback_rows(1), 4096);
+    assert_eq!(graphics.lookback_rows(1, 1), 4096);
     assert_eq!(graphics.visible(&[(3, 0)], 1, 1, 0)[0].grid_rows, 4096);
     assert!(!bounded_image_size(u32::MAX, u32::MAX));
     assert!(graphics
@@ -218,4 +221,32 @@ fn chunk_overflow_preserves_original_identity_quiet_and_recovers() {
         assert!(matches!(recovered.as_slice(), [GraphicsAction::Place(_)]));
         assert!(graphics.images.contains_key(&38));
     }
+}
+
+#[test]
+fn one_axis_preserves_aspect_for_cursor_display_and_lookback() {
+    let mut graphics = PaneGraphics::default();
+    let placement = graphics
+        .apply(command("a=T,f=100,i=7,c=5", png(100, 100)))
+        .into_iter()
+        .find_map(|action| match action {
+            GraphicsAction::Place(placement) => Some(placement),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(graphics.cursor_span(&placement, 10, 10), Some((5, 5)));
+    graphics.record(1, 0, placement);
+    let visible = &graphics.visible(&[(1, 0)], 10, 10, 0)[0];
+    assert_eq!((visible.grid_cols, visible.grid_rows), (5, 5));
+    assert_eq!(graphics.lookback_rows(10, 10), 5);
+
+    let placement = graphics
+        .apply(command("a=T,f=100,i=8,r=4", png(100, 50)))
+        .into_iter()
+        .find_map(|action| match action {
+            GraphicsAction::Place(placement) => Some(placement),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(graphics.cursor_span(&placement, 10, 10), Some((8, 4)));
 }

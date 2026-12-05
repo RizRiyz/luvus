@@ -2372,7 +2372,12 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
 ) -> Result<bool> {
     // Host colors belong to the active endpoint, even while a form, selector,
     // or popup owns ordinary keys and mouse input.
-    if matches!(message, ClientMessage::TerminalColors(_)) {
+    // Host colors and a late graphics reply belong to the active endpoint,
+    // even while a form, selector, or popup owns ordinary keys and mouse input.
+    if matches!(
+        message,
+        ClientMessage::TerminalColors(_) | ClientMessage::HostGraphics { .. }
+    ) {
         return Ok(false);
     }
     if let ClientMessage::Resize {

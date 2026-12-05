@@ -32,6 +32,15 @@ fn host_placement_inventory_deletes_only_displayed_ids_and_retries_io_failure() 
 }
 
 #[test]
+fn machine_selector_does_not_consume_host_graphics() {
+    let mut h = ClientHarness::new();
+    h.open_selector();
+    assert!(!h
+        .input(&ClientMessage::HostGraphics { supported: true })
+        .unwrap());
+}
+
+#[test]
 fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
     let _env = crate::persist::test_env("federated-graphics-output");
     let mut h = ClientHarness::new();

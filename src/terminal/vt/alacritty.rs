@@ -1830,7 +1830,7 @@ impl VtEngine for AlacrittyEngine {
         // above the viewport than that, while its lower rows are still visible.
         let lookback = self
             .graphics
-            .lookback_rows(u32::from(cell_height_px))
+            .lookback_rows(u32::from(cell_width_px), u32::from(cell_height_px))
             .max(256);
         let (start, end) = crate::terminal::kitty_graphics::anchor_scan_range(
             grid.topmost_line().0,
@@ -2084,7 +2084,7 @@ impl AlacrittyEngine {
                 let start = grid
                     .topmost_line()
                     .0
-                    .max(-self.graphics.lookback_rows(u32::from(ch)));
+                    .max(-self.graphics.lookback_rows(u32::from(cw), u32::from(ch)));
                 let mut anchors = Vec::new();
                 for line in start..grid.screen_lines() as i32 {
                     let anchor = grid[Line(line)].graphics_anchor();
@@ -2110,7 +2110,10 @@ impl AlacrittyEngine {
             GraphicsAction::DeleteCursor { free_image } => {
                 let point = self.term.grid().cursor.point;
                 let cell_h = u32::from(runtime_height);
-                let lookback = self.graphics.lookback_rows(cell_h).max(1);
+                let lookback = self
+                    .graphics
+                    .lookback_rows(u32::from(runtime_width), cell_h)
+                    .max(1);
                 let top = self.term.grid().topmost_line().0;
                 let start = point.line.0.saturating_sub(lookback).max(top);
                 let mut anchors = Vec::new();

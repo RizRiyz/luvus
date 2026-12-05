@@ -257,6 +257,9 @@ struct ClientState {
     graphics_supported: bool,
     /// More image bytes were left for a later frame after the last send.
     graphics_pending: bool,
+    /// A delivered frame uploaded only part of the visible images. The next
+    /// rejected frame must continue that upload, not clear the host and restart.
+    graphics_partial: bool,
 }
 
 #[derive(Default)]
@@ -314,6 +317,7 @@ impl ClientState {
             graphics: crate::terminal::kitty_graphics::HostGraphicsCache::default(),
             graphics_supported: false,
             graphics_pending: false,
+            graphics_partial: false,
         }
     }
 
@@ -2050,6 +2054,12 @@ fn render_client(
         cache: staged_cache,
         remainder,
     } = stage_kitty_frame(app, client, full || upgrade_full);
+    // A continuation is not a screen clear. Keep its baseline until the bytes
+    // are accepted so a full queue cannot turn the next attempt into a replay.
+    let preserve_graphics = client.graphics_partial && !full && !upgrade_full;
+    let graphics_baseline = preserve_graphics
+        .then(|| client.last_frame.clone())
+        .flatten();
     let message = if full {
         let mut frame = protocol::frame_from_buffer(
             &client.render_buf,
@@ -2116,6 +2126,7 @@ fn render_client(
             client.force_full = false;
             client.graphics = staged_cache;
             client.graphics_pending = remainder;
+            client.graphics_partial = remainder;
             RenderClientOutcome {
                 enqueued: true,
                 disconnected: false,
@@ -2123,9 +2134,15 @@ fn render_client(
         }
         Err(FrameSendError::Full) => {
             FRAMES_BACKPRESSURED.fetch_add(1, Ordering::Relaxed);
-            client.behind = true;
-            client.graphics_pending = false;
-            client.retained_ready = false;
+            if preserve_graphics {
+                client.last_frame = graphics_baseline;
+                client.graphics_pending = true;
+            } else {
+                client.behind = true;
+                client.graphics_pending = false;
+                client.graphics_partial = false;
+                client.retained_ready = false;
+            }
             RenderClientOutcome::default()
         }
         Err(FrameSendError::Disconnected) => RenderClientOutcome {
@@ -3457,6 +3474,118 @@ mod tests {
             assert!(!request.needs_render());
             clients.get_mut(&7).unwrap().interest = SurfaceInterest::Active;
         }
+    }
+
+    #[test]
+    fn partial_image_upload_survives_a_full_frame_queue() {
+        let _env = crate::persist::test_env("graphics-backpressure-continue");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.server_mode = true;
+        let pane = app.layout().focus;
+        let (mut client, rx) = display_client(80, 24, 1);
+        client.graphics_supported = true;
+        client.cell_width_px = 10;
+        client.cell_height_px = 10;
+        client.graphics.set_budget_for_test(1);
+        let mut clients = HashMap::from([(1, client)]);
+        let mut foreground = Some(1);
+        let mut size = (80, 24);
+        let mut scratch = super::RenderScratch::default();
+        assert!(super::render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            false,
+            &mut scratch,
+        ));
+        let _ = rx.recv().unwrap();
+        let engine = app.panes.get(&pane).unwrap().engine.clone();
+        for id in [8, 9] {
+            let command = format!("\x1b_Ga=T,f=24,s=1,v=1,i={id},c=1,r=1,C=1,q=2;AAAA\x1b\\");
+            engine.lock().unwrap().advance(command.as_bytes());
+        }
+        clients
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .frame_pending
+            .store(false, Ordering::Release);
+        assert!(super::render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            false,
+            &mut scratch,
+        ));
+        let first = match rx.recv().unwrap() {
+            ServerMessage::Frame(frame) => frame.graphics,
+            ServerMessage::FrameDiff(diff) => diff.graphics,
+            _ => panic!("expected a frame"),
+        };
+        let first = String::from_utf8_lossy(&first);
+        assert_eq!(first.matches("a=t").count(), 1, "{first}");
+        assert!(clients[&1].graphics_partial);
+        assert_eq!(clients[&1].graphics.uploaded_count(), 1);
+
+        clients
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .frame_pending
+            .store(true, Ordering::Release);
+        let outcome = super::render_client(
+            &mut app,
+            clients.get_mut(&1).unwrap(),
+            true,
+            false,
+            false,
+            &HashMap::new(),
+        );
+        assert!(!outcome.enqueued);
+        assert!(
+            !clients[&1].behind,
+            "a queued continuation must not clear the host"
+        );
+        assert!(clients[&1].graphics_partial);
+        assert_eq!(clients[&1].graphics.uploaded_count(), 1);
+
+        clients
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .frame_pending
+            .store(false, Ordering::Release);
+        let outcome = super::render_client(
+            &mut app,
+            clients.get_mut(&1).unwrap(),
+            true,
+            false,
+            false,
+            &HashMap::new(),
+        );
+        assert!(outcome.enqueued);
+        let second = match rx.recv().unwrap() {
+            ServerMessage::FrameDiff(diff) => diff.graphics,
+            ServerMessage::Frame(frame) => {
+                panic!(
+                    "backpressure restarted a full replay: {}",
+                    String::from_utf8_lossy(&frame.graphics)
+                )
+            }
+            _ => panic!("expected a diff"),
+        };
+        let second = String::from_utf8_lossy(&second);
+        assert!(
+            second.contains("a=t") && second.contains("i=10001"),
+            "{second}"
+        );
+        assert_eq!(clients[&1].graphics.uploaded_count(), 2);
+        assert!(!clients[&1].graphics_partial);
     }
 
     #[test]

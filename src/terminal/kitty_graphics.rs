@@ -350,11 +350,11 @@ impl PaneGraphics {
             .collect()
     }
 
-    pub(crate) fn lookback_rows(&self, cell_height_px: u32) -> i32 {
+    pub(crate) fn lookback_rows(&self, cell_width_px: u32, cell_height_px: u32) -> i32 {
         let rows = self
             .placements
             .iter()
-            .map(|placement| self.placement_rows(placement, cell_height_px))
+            .map(|placement| self.placement_rows(placement, cell_width_px, cell_height_px))
             .max()
             .unwrap_or(0);
         i32::try_from(rows).unwrap_or(i32::MAX)
@@ -370,11 +370,17 @@ impl PaneGraphics {
             return None;
         }
         let image = self.images.get(&placement.image_id)?;
-        let width = source_extent(image.width, placement.source_x, placement.source_width);
-        let height = source_extent(image.height, placement.source_y, placement.source_height);
-        let cols = placement_axis_span(placement.columns, width, cell_width_px);
-        let rows = placement_axis_span(placement.rows, height, cell_height_px);
-        Some((cols, rows))
+        Some(placement_cells(
+            (placement.columns, placement.rows),
+            (image.width, image.height),
+            (
+                placement.source_x,
+                placement.source_y,
+                placement.source_width,
+                placement.source_height,
+            ),
+            (cell_width_px, cell_height_px),
+        ))
     }
 
     pub(crate) fn delete_covering(
@@ -533,11 +539,16 @@ impl PaneGraphics {
         }
     }
 
-    fn placement_rows(&self, placement: &Placement, cell_height_px: u32) -> u32 {
+    fn placement_rows(
+        &self,
+        placement: &Placement,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> u32 {
         let Some(image) = self.images.get(&placement.image_id) else {
             return 1;
         };
-        grid_span(placement, image, 0, cell_height_px).1
+        grid_span(placement, image, cell_width_px, cell_height_px).1
     }
 
     fn allocate_local_placement(&mut self, explicit: u32) -> u32 {
@@ -975,30 +986,67 @@ fn grid_span(
     cell_width_px: u32,
     cell_height_px: u32,
 ) -> (u32, u32) {
-    (
-        placement_axis_span(
-            placement.columns,
-            source_extent(image.width, placement.source_x, placement.source_width),
-            cell_width_px,
+    placement_cells(
+        (placement.columns, placement.rows),
+        (image.width, image.height),
+        (
+            placement.source_x,
+            placement.source_y,
+            placement.source_width,
+            placement.source_height,
         ),
-        placement_axis_span(
-            placement.rows,
-            source_extent(image.height, placement.source_y, placement.source_height),
-            cell_height_px,
-        ),
+        (cell_width_px, cell_height_px),
     )
 }
 
 /// One span calculation for rendering, cursor movement and anchor lookback.
-/// Accepted images and explicit spans are bounded before reaching this helper.
-fn placement_axis_span(explicit: u32, source: u32, cell_pixels: u32) -> u32 {
-    if explicit > 0 {
-        explicit
-    } else if cell_pixels > 0 {
-        source.div_ceil(cell_pixels).max(1)
-    } else {
-        1
+/// A single explicit axis preserves aspect ratio; both zero uses the source
+/// rectangle. Accepted images and explicit spans are bounded before this.
+fn placement_cells(
+    explicit: (u32, u32),
+    image: (u32, u32),
+    crop: (u32, u32, u32, u32),
+    cells: (u32, u32),
+) -> (u32, u32) {
+    let (columns, rows) = explicit;
+    let (image_width, image_height) = image;
+    let (source_x, source_y, source_width, source_height) = crop;
+    let (cell_width_px, cell_height_px) = cells;
+    let source_w = source_extent(image_width, source_x, source_width);
+    let source_h = source_extent(image_height, source_y, source_height);
+    let cap = |span: u32| span.clamp(1, MAX_PLACEMENT_CELLS);
+    if cell_width_px == 0 || cell_height_px == 0 {
+        return (cap(columns.max(1)), cap(rows.max(1)));
     }
+    if columns == 0 && rows == 0 {
+        return (
+            cap(source_w.div_ceil(cell_width_px)),
+            cap(source_h.div_ceil(cell_height_px)),
+        );
+    }
+    if columns > 0 && rows > 0 {
+        return (cap(columns), cap(rows));
+    }
+    if source_w == 0 || source_h == 0 {
+        return (cap(columns.max(1)), cap(rows.max(1)));
+    }
+    let (pixel_w, pixel_h) = if columns > 0 {
+        let width = u64::from(columns) * u64::from(cell_width_px);
+        let height = width * u64::from(source_h) / u64::from(source_w);
+        (width, height.max(1))
+    } else {
+        let height = u64::from(rows) * u64::from(cell_height_px);
+        let width = height * u64::from(source_w) / u64::from(source_h);
+        (width.max(1), height)
+    };
+    let derived_cols =
+        u32::try_from(pixel_w.div_ceil(u64::from(cell_width_px))).unwrap_or(u32::MAX);
+    let derived_rows =
+        u32::try_from(pixel_h.div_ceil(u64::from(cell_height_px))).unwrap_or(u32::MAX);
+    (
+        cap(if columns > 0 { columns } else { derived_cols }),
+        cap(if rows > 0 { rows } else { derived_rows }),
+    )
 }
 
 /// Resolve a crop against the remaining pixels, including omitted w/h.
@@ -1186,6 +1234,16 @@ pub(crate) struct HostGraphicsCache {
 impl HostGraphicsCache {
     pub(crate) fn request_replay(&mut self) {
         self.replay = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_budget_for_test(&mut self, budget: usize) {
+        self.budget_override = budget;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uploaded_count(&self) -> usize {
+        self.images.len()
     }
 
     pub(crate) fn remainder(&self) -> bool {

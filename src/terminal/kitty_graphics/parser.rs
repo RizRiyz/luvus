@@ -112,7 +112,14 @@ impl GraphicsParser {
                     }
                 }
                 ParseState::Kitty => {
-                    if input[index] == 0x1b {
+                    // CAN/SUB and a new escape abandon the image, matching VTE.
+                    // Otherwise an interrupted upload consumes later shell output.
+                    if matches!(input[index], 0x18 | 0x1A) {
+                        self.pending.clear();
+                        plain.push(input[index]);
+                        self.state = ParseState::Ground;
+                        index += 1;
+                    } else if input[index] == 0x1b {
                         self.state = ParseState::KittyEsc;
                         index += 1;
                     } else if self.pending.len() >= MAX_APC_BYTES {
@@ -133,26 +140,41 @@ impl GraphicsParser {
                         self.pending.clear();
                         self.state = ParseState::Ground;
                         index += 1;
+                    } else if matches!(input[index], 0x18 | 0x1A) {
+                        self.pending.clear();
+                        plain.push(input[index]);
+                        self.state = ParseState::Ground;
+                        index += 1;
                     } else {
-                        if self.pending.len() < MAX_APC_BYTES {
-                            self.pending.push(0x1b);
-                        }
-                        self.state = ParseState::Kitty;
+                        self.pending.clear();
+                        plain.push(0x1b);
+                        self.state = ParseState::Ground;
                     }
                 }
                 ParseState::Overflow => {
-                    if input[index] == 0x1b {
+                    if matches!(input[index], 0x18 | 0x1A) {
+                        plain.push(input[index]);
+                        self.state = ParseState::Ground;
+                        index += 1;
+                    } else if input[index] == 0x1b {
                         self.state = ParseState::OverflowEsc;
+                        index += 1;
+                    } else {
+                        index += 1;
                     }
-                    index += 1;
                 }
                 ParseState::OverflowEsc => {
-                    self.state = if input[index] == b'\\' {
-                        ParseState::Ground
+                    if input[index] == b'\\' {
+                        self.state = ParseState::Ground;
+                        index += 1;
+                    } else if matches!(input[index], 0x18 | 0x1A) {
+                        plain.push(input[index]);
+                        self.state = ParseState::Ground;
+                        index += 1;
                     } else {
-                        ParseState::Overflow
-                    };
-                    index += 1;
+                        plain.push(0x1b);
+                        self.state = ParseState::Ground;
+                    }
                 }
             }
         }
