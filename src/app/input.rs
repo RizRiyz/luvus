@@ -760,6 +760,19 @@ impl App {
                 );
                 return true;
             }
+            AppEvent::DiffProgressSaved { result } => {
+                self.diff.progress_save_worker.take();
+                self.diff.progress_save_inflight = false;
+                self.schedule_diff_progress_save();
+                if let Err(error) = result {
+                    log_worker_failed(crate::logging::Worker::Diff, "progress_save");
+                    self.show_toast(format!("review progress not saved: {error}"));
+                }
+                return true;
+            }
+            AppEvent::HostTerminalColors(colors) => {
+                return self.apply_terminal_colors(&colors);
+            }
             other => other,
         };
         // Control-API requests and parked `wait.output` replies must be answered
@@ -1277,7 +1290,21 @@ impl App {
                     .as_mut()
                     .filter(|f| f.instance == instance && f.generation == generation)
                 {
+                    let selected = filter.selected_path.clone();
                     filter.rows = rows;
+                    if let Some(selected) = selected {
+                        if let Some(index) = filter.rows.iter().position(|row| row.path == selected)
+                        {
+                            self.file_tree.cursor = index;
+                            filter.activation_blocked = false;
+                        } else {
+                            filter.activation_blocked = true;
+                        }
+                    } else {
+                        self.file_tree.cursor = 0;
+                        filter.selected_path = filter.rows.first().map(|row| row.path.clone());
+                        filter.activation_blocked = filter.selected_path.is_none();
+                    }
                     filter.partial = partial;
                     filter.loading = false;
                     true
@@ -1311,11 +1338,15 @@ impl App {
                 }
                 self.apply_diff_loaded(id, token, result)
             }
-            AppEvent::DiffNotesLoaded { review_id, result } => {
+            AppEvent::DiffNotesLoaded {
+                review_id,
+                generation,
+                result,
+            } => {
                 if result.is_err() {
                     log_worker_failed(crate::logging::Worker::Diff, "notes");
                 }
-                self.apply_diff_notes_loaded(review_id, result)
+                self.apply_diff_notes_loaded(review_id, generation, result)
             }
             AppEvent::DiffNoteSaved { note, result } => {
                 if result.is_err() {
@@ -1328,13 +1359,6 @@ impl App {
                     log_worker_failed(crate::logging::Worker::Diff, "note_remove");
                 }
                 self.apply_diff_note_removed(id, result)
-            }
-            AppEvent::DiffProgressSaved { result } => {
-                if let Err(error) = result {
-                    log_worker_failed(crate::logging::Worker::Diff, "progress_save");
-                    self.show_toast(format!("review progress not saved: {error}"));
-                }
-                true
             }
             AppEvent::FileChanges {
                 id,
@@ -1398,8 +1422,8 @@ impl App {
                 self.git_data(view, payload);
                 true
             }
-            AppEvent::TaskGateFinished { .. } => {
-                unreachable!("task gate completions are handled before workspace routing")
+            AppEvent::TaskGateFinished { .. } | AppEvent::DiffProgressSaved { .. } => {
+                unreachable!("ledger completions are handled before workspace routing")
             }
             AppEvent::TaskMergeFinished {
                 task,
@@ -1435,8 +1459,10 @@ impl App {
                 }
                 true
             }
-            // Handled by the server loop; never reaches here at runtime.
-            AppEvent::ClientConnected { .. }
+            // Handled before the empty-workspace guard, or by the server loop.
+            AppEvent::HostTerminalColors(_)
+            | AppEvent::ClientConnected { .. }
+            | AppEvent::ClientTerminalColors { .. }
             | AppEvent::ClientDetach { .. }
             | AppEvent::ClientSurfaceInterest { .. }
             | AppEvent::ClientPrepareSurface { .. }
@@ -1567,7 +1593,12 @@ impl App {
             Self::handle_pane_rename_key
         } else {
             if self.files_focused && self.files_mode == crate::diff::FilesMode::Files {
-                if let Some(filter) = self.file_tree.filter.as_mut() {
+                if let Some(filter) = self
+                    .file_tree
+                    .filter
+                    .as_mut()
+                    .filter(|filter| filter.editing)
+                {
                     if self.file_menu.is_none() {
                         filter.append(s);
                         self.file_tree.cursor = 0;
@@ -1575,8 +1606,30 @@ impl App {
                     }
                     return true;
                 }
+                if self.file_search.editing() {
+                    self.file_search.append(s);
+                    self.locate_file_search(true, true);
+                    return true;
+                }
             }
-            return false;
+            if self.files_focused && self.files_mode == crate::diff::FilesMode::Diff {
+                if self.diff.list_search.editing() {
+                    self.diff.list_search.append(s);
+                    self.locate_diff_search(true, true);
+                    return true;
+                }
+                if self.diff.list_query.editing() {
+                    self.diff.list_query.append(s);
+                    self.diff.rebuild_rows();
+                    return true;
+                }
+            }
+            if self.sidebar_query_paste(s) {
+                return true;
+            }
+            // A focused FILES or DIFF list owns paste even after its query is
+            // committed. Falling through would type into the pane underneath.
+            return self.files_focused || self.sidebar_focus.is_some();
         };
         for c in s.chars().filter(|c| !c.is_control()) {
             handler(self, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -1791,6 +1844,7 @@ impl App {
             .map(|d| (d.path.clone(), d.axis, d.line, d.span));
         let sidebar_before = self.hover_sidebar;
         let link_before = self.hover_link.clone();
+        let focus_before = self.layout().focus;
 
         self.apply_mouse(m);
 
@@ -1806,6 +1860,7 @@ impl App {
             || divider_before != divider_after
             || sidebar_before != self.hover_sidebar
             || link_before != self.hover_link
+            || focus_before != self.layout().focus
     }
 
     /// The hover-highlighted rectangle containing `at`, if any. Moving within
@@ -2567,7 +2622,13 @@ impl App {
             if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
                 self.open_tab_menu(*i, c, r);
             } else if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_ws_menu(*i, c, r);
+                if self
+                    .workspaces
+                    .get(*i)
+                    .is_some_and(|ws| self.workspace_hit_ids.get(i) == Some(&ws.id))
+                {
+                    self.open_ws_menu(*i, c, r);
+                }
             } else if let Some((id, _)) = self.agent_rects.iter().find(|(_, rect)| hit(*rect)) {
                 self.open_agent_menu(AgentTarget::Live(*id), c, r); // live agent → Close
             } else if let Some((id, _)) = self.automation_rects.iter().find(|(_, rect)| hit(*rect))
@@ -2579,11 +2640,22 @@ impl App {
                     self.open_agent_menu(AgentTarget::Automation(id), c, r);
                 }
             } else if let Some((i, _)) = self.session_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_agent_menu(AgentTarget::Session(*i), c, r); // session → Resume/Close
+                if self
+                    .resumable
+                    .get(*i)
+                    .is_some_and(|session| self.session_hit_ids.get(i) == Some(&session.session_id))
+                {
+                    self.open_agent_menu(AgentTarget::Session(*i), c, r);
+                } // session → Resume/Close
             } else if let Some((row, _)) = self.diff_row_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_diff_menu(*row, c, r);
+                if self.diff_hit_is_current(*row) {
+                    self.open_diff_menu(*row, c, r);
+                }
             } else if let Some((i, _)) = self.file_tree_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_file_menu(*i, c, r); // FILES-dock row → new/rename/delete (docs/38)
+                let i = *i;
+                if self.file_hit_is_current(i) {
+                    self.open_file_menu(i, c, r);
+                }
             } else if let Some(automation) =
                 self.orch_hits
                     .iter()
@@ -2909,6 +2981,45 @@ impl App {
                         }
                     }
                 }
+                if self.config.layout.focus_follows_mouse
+                    && self.mode == Mode::Normal
+                    && !self
+                        .commander
+                        .as_ref()
+                        .is_some_and(|commander| commander.focused)
+                    && !self.views.get(&self.layout().focus).is_some_and(|view| {
+                        let search = match view {
+                            ViewKind::File(view) => &view.search,
+                            ViewKind::Preview(view) => &view.search,
+                            ViewKind::Diff(view) => &view.search,
+                        };
+                        // A DIFF note owns text input the same way a search box
+                        // does: a focus change would send the next characters —
+                        // and the Enter that saves the note — to another pane.
+                        search.as_ref().is_some_and(|search| search.editing)
+                            || matches!(view, ViewKind::Diff(view) if view.note_draft.is_some())
+                    })
+                    && self.pane_search.is_none()
+                    && self.copy_mode.is_none()
+                    && !self
+                        .diff_agent_picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.view == self.layout().focus)
+                    && self.selection.is_none()
+                    && self.mouse_grab.is_none()
+                    && self.suppressed_mouse_buttons == 0
+                    && self.resize_drag.is_none()
+                    && self.sidebar_resize.is_none()
+                    && self.dock_resize.is_none()
+                    && self.diff_note_drag.is_none()
+                    && self.link_press.is_none()
+                {
+                    if let Some((id, _)) = self.pane_content_at(m.column, m.row) {
+                        if id != self.layout().focus {
+                            self.focus_pane_global(id);
+                        }
+                    }
+                }
                 return;
             }
             _ => {}
@@ -3010,7 +3121,11 @@ impl App {
                                 let split = if scroll < 0 {
                                     current.saturating_sub(3)
                                 } else {
-                                    current.saturating_add(3).min(rows.saturating_sub(viewport))
+                                    current.saturating_add(3).min(
+                                        rows.saturating_sub(viewport)
+                                            .max(current.saturating_add(1))
+                                            .min(rows.saturating_sub(1)),
+                                    )
                                 };
                                 if let Some(stack) = v.stack_row_for_split(split) {
                                     v.scroll = stack;
@@ -3020,10 +3135,7 @@ impl App {
                                 v.scroll = v.scroll.saturating_sub(3);
                                 v.selected = v.scroll;
                             } else {
-                                v.scroll = v
-                                    .scroll
-                                    .saturating_add(3)
-                                    .min(rows.saturating_sub(viewport));
+                                v.scroll = v.scroll.saturating_add(3).min(rows.saturating_sub(1));
                                 v.selected = v.scroll;
                             }
                         }
@@ -3187,6 +3299,32 @@ impl App {
                 return;
             }
         }
+        if self.workspace_clear_rect.is_some_and(hit) {
+            if self.workspace_clear_is_search {
+                self.workspace_search.clear_committed();
+                self.workspace_search_miss = false;
+            } else {
+                self.workspace_query.clear_committed();
+            }
+            self.sidebar_focus = Some(SidebarListFocus::Workspaces);
+            self.files_focused = false;
+            let rows = self.filtered_workspace_rows();
+            self.align_workspace_cursor(&rows);
+            return;
+        }
+        if self.agent_clear_rect.is_some_and(hit) {
+            if self.agent_clear_is_search {
+                self.agent_search.clear_committed();
+                self.agent_search_miss = false;
+            } else {
+                self.agent_query.clear_committed();
+            }
+            self.sidebar_focus = Some(SidebarListFocus::Agents);
+            self.files_focused = false;
+            let rows = self.filtered_agent_targets();
+            self.align_agent_cursor(&rows);
+            return;
+        }
         if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
             if i >= self.ws().tabs.len() {
@@ -3224,6 +3362,13 @@ impl App {
         // Clicking a resumable session row reopens it into a pane.
         if let Some((i, _)) = self.session_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
+            if !self
+                .resumable
+                .get(i)
+                .is_some_and(|session| self.session_hit_ids.get(&i) == Some(&session.session_id))
+            {
+                return;
+            }
             self.sidebar_focus = None;
             self.resume_session(i);
             return;
@@ -3232,8 +3377,34 @@ impl App {
             self.set_files_mode(*mode);
             return;
         }
+        if self.file_search_clear_rect.is_some_and(hit) {
+            self.file_search.clear_committed();
+            self.file_search_miss = false;
+            self.file_located = None;
+            self.files_focused = true;
+            return;
+        }
+        if self.file_filter_clear_rect.is_some_and(hit) {
+            self.file_tree.clear_filter();
+            self.files_focused = true;
+            return;
+        }
+        if self.diff_clear_rect.is_some_and(hit) {
+            if self.diff_clear_is_search {
+                self.diff.list_search.clear_committed();
+                self.diff.list_search_miss = false;
+            } else {
+                self.diff.list_query.clear_committed();
+                self.diff.rebuild_rows();
+            }
+            self.files_focused = true;
+            return;
+        }
         if let Some((row, _)) = self.diff_row_rects.iter().find(|(_, rect)| hit(*rect)) {
             let row = *row;
+            if !self.diff_hit_is_current(row) {
+                return;
+            }
             let target = if m.modifiers.contains(KeyModifiers::SHIFT) {
                 crate::app::files::OpenTarget::Pane
             } else {
@@ -3249,6 +3420,9 @@ impl App {
         // read-only pane beside the focus, and never configurable.
         if let Some((i, _)) = self.file_tree_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
+            if !self.file_hit_is_current(i) {
+                return;
+            }
             let target = if m.modifiers.contains(KeyModifiers::SHIFT) {
                 crate::app::files::OpenTarget::Pane
             } else {
@@ -3289,7 +3463,14 @@ impl App {
             return;
         }
         if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let i = (*i).min(self.workspaces.len().saturating_sub(1));
+            let i = *i;
+            if !self
+                .workspaces
+                .get(i)
+                .is_some_and(|ws| self.workspace_hit_ids.get(&i) == Some(&ws.id))
+            {
+                return;
+            }
             self.sidebar_focus = None;
             let tab = self.workspaces[i].active_tab;
             let pane = self.workspaces[i].tabs[tab].layout.focus;
@@ -5000,7 +5181,12 @@ impl App {
                     C::FileView(focus)
                 }
             }
-            Some(ViewKind::Diff(_)) if self.diff_agent_picker.is_some() => {
+            Some(ViewKind::Diff(_))
+                if self
+                    .diff_agent_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.view == focus) =>
+            {
                 C::DiffAgentPicker(focus)
             }
             Some(ViewKind::Diff(view)) => {
@@ -5286,10 +5472,41 @@ impl App {
         // Editing a FILES query has the same precedence as other text inputs.
         if self.files_focused
             && self.files_mode == crate::diff::FilesMode::Files
-            && self.file_tree.filter.is_some()
+            && (self
+                .file_tree
+                .filter
+                .as_ref()
+                .is_some_and(|filter| filter.editing)
+                || self.file_search.editing())
             && !self.prefix.matches(&key)
         {
             return self.handle_file_tree_key(key);
+        }
+        if self.files_focused
+            && self.files_mode == crate::diff::FilesMode::Diff
+            && (self.diff.list_query.editing() || self.diff.list_search.editing())
+            && !self.prefix.matches(&key)
+        {
+            return self.handle_diff_list_key(key);
+        }
+        // Editing a dock query owns ordinary characters before direct
+        // shortcuts, matching the FILES filter. The prefix still wins.
+        if let Some(focus) = self.sidebar_focus {
+            let editing = match focus {
+                SidebarListFocus::Workspaces => {
+                    self.workspace_query.editing() || self.workspace_search.editing()
+                }
+                SidebarListFocus::Agents => {
+                    self.agent_query.editing() || self.agent_search.editing()
+                }
+            };
+            if editing && !self.prefix.matches(&key) {
+                match focus {
+                    SidebarListFocus::Workspaces => self.handle_workspaces_key(key),
+                    SidebarListFocus::Agents => self.handle_agents_key(key),
+                };
+                return true;
+            }
         }
         // Explicit direct shortcuts are the only normal-mode keys Luvus takes
         // before pane/dashboard dispatch. The configured prefix retains
@@ -5307,6 +5524,10 @@ impl App {
         // WORKSPACES/AGENTS dock focus is explicit and separate from pane focus.
         if let Some(focus) = self.sidebar_focus {
             if self.prefix.matches(&key) {
+                self.workspace_query.commit();
+                self.agent_query.commit();
+                self.workspace_search.commit();
+                self.agent_search.commit();
                 self.sidebar_focus = None;
                 self.mode = Mode::Prefix;
             } else {
@@ -5322,6 +5543,9 @@ impl App {
         // keys never leak into the pane until Esc/q returns control to it.
         if self.files_focused {
             if self.prefix.matches(&key) {
+                self.file_search.commit();
+                self.diff.list_query.commit();
+                self.diff.list_search.commit();
                 self.files_focused = false;
                 self.mode = Mode::Prefix;
             } else {
@@ -6160,16 +6384,36 @@ mod tests {
         app.files_focused = true;
         app.files_mode = crate::diff::FilesMode::Files;
         app.handle_event(phase_event(
-            KeyCode::Char('f'),
+            KeyCode::Char('\\'),
             KeyModifiers::NONE,
             KeyEventKind::Press,
         ));
         app.handle_event(phase_event(
-            KeyCode::Char('f'),
+            KeyCode::Char('\\'),
             KeyModifiers::NONE,
             KeyEventKind::Release,
         ));
-        assert!(app.file_tree.filter.is_some(), "f opens the FILES filter");
+        assert!(
+            app.file_tree.filter.is_some(),
+            "backslash opens the FILES filter"
+        );
+        let pane = app.layout().focus;
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_input_sender_for_test(input_tx);
+        app.file_tree.filter.as_mut().unwrap().editing = false;
+        assert!(app.handle_event(crate::event::AppEvent::Paste("secret".into())));
+        assert!(
+            input_rx.try_recv().is_err(),
+            "committed FILES focus consumes paste"
+        );
+        app.file_tree.filter = Some(crate::files::filter::FileFilter::start(
+            app.file_tree.root().to_path_buf(),
+            std::sync::mpsc::channel().0,
+            (0, 0),
+        ));
         app.handle_event(phase_event(
             KeyCode::Char('r'),
             KeyModifiers::NONE,
@@ -7687,6 +7931,20 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         let pane = app.layout().focus;
+        let (response_tx, _response_rx) = std::sync::mpsc::channel();
+        let shell_engine = std::mem::replace(
+            &mut app.panes.get_mut(&pane).unwrap().engine,
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::terminal::vt::alacritty::AlacrittyEngine::new(
+                    80,
+                    24,
+                    response_tx,
+                    crate::config::SCROLLBACK_BYTES_DEFAULT,
+                ),
+            )),
+        );
+        // Shell output must not reach the fixture's terminal grid.
+        shell_engine.lock().unwrap().advance(b"shell prompt needle");
         add_scrollback(&app, pane, &["hello Needle world"]);
         app.pane_content_rects = vec![(pane, ratatui::layout::Rect::new(0, 0, 80, 24))];
         app.scroll_pane = Some(pane);
@@ -7771,6 +8029,7 @@ mod tests {
         let _env = crate::persist::test_env("prefix-shifted-workspace-jump");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = crate::app::App::new(80, 24, tx).unwrap();
+        app.workspaces[0].worktree = None;
         let focus = app.layout().focus;
         for position in 2..=9 {
             app.workspaces[0]
@@ -9041,6 +9300,430 @@ mod link_click_tests {
             row: at.1,
             modifiers: mods,
         })
+    }
+
+    fn split_hover_fixture() -> (App, crate::ids::PaneId, crate::ids::PaneId, (u16, u16)) {
+        let Fixture {
+            mut app,
+            mut term,
+            pane,
+            ..
+        } = fixture();
+        let other = app
+            .split_pane(pane, crate::layout::Axis::Col, false)
+            .expect("second pane");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let rect = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == other)
+            .unwrap()
+            .1;
+        (app, pane, other, (rect.x, rect.y))
+    }
+
+    #[test]
+    fn hover_focus_is_opt_in_and_requests_a_frame_only_on_transition() {
+        let _env = crate::persist::test_env("hover-focus-opt-in");
+        let (mut app, first, second, at) = split_hover_fixture();
+        assert!(!app.config.layout.focus_follows_mouse);
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+
+        app.config.layout.focus_follows_mouse = true;
+        assert!(app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE)));
+        assert_eq!(app.layout().focus, second);
+        assert!(!app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE)));
+        assert_eq!(app.focus_history_back.last(), Some(&first));
+    }
+
+    #[test]
+    fn hover_focus_preserves_commander_input() {
+        let _env = crate::persist::test_env("hover-focus-commander");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        app.open_commander();
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.commander.as_mut().unwrap().focused = false;
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    #[test]
+    fn hover_focus_preserves_native_search_input() {
+        let _env = crate::persist::test_env("hover-focus-native-search");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let path = std::path::PathBuf::from("sample.txt");
+        let diff_path = crate::diff::RepoPath::from_path(&path).unwrap();
+        let mut views = vec![
+            ViewKind::File(crate::files::FileView::new(path.clone())),
+            ViewKind::Preview(crate::files::preview::DocumentView::new(
+                path,
+                crate::files::preview::PreviewKind::Markdown,
+            )),
+            ViewKind::Diff(Box::new(crate::diff::DiffView::new(
+                std::path::PathBuf::from("/repo"),
+                crate::diff::DiffKey {
+                    repo_id: "repo".into(),
+                    worktree_id: "tree".into(),
+                    layer: crate::diff::DiffLayer::Worktree,
+                    old_path: Some(diff_path.clone()),
+                    new_path: Some(diff_path),
+                },
+                crate::diff::DiffLayoutPreference::Stack,
+                3,
+                false,
+                false,
+            ))),
+        ];
+        app.panes.remove(&first);
+        for mut view in views.drain(..) {
+            let search = match &mut view {
+                ViewKind::File(view) => &mut view.search,
+                ViewKind::Preview(view) => &mut view.search,
+                ViewKind::Diff(view) => &mut view.search,
+            };
+            *search = Some(crate::search::local::LocalSearch::editing());
+            app.views.insert(first, view);
+            app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+            assert_eq!(app.layout().focus, first);
+            app.handle_event(crate::event::AppEvent::Paste("needle".into()));
+            let search = match app.views.get(&first).unwrap() {
+                ViewKind::File(view) => &view.search,
+                ViewKind::Preview(view) => &view.search,
+                ViewKind::Diff(view) => &view.search,
+            };
+            assert_eq!(search.as_ref().unwrap().query, "needle");
+        }
+        app.views.remove(&first);
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    #[test]
+    fn hover_focus_preserves_the_diff_agent_picker() {
+        let _env = crate::persist::test_env("hover-focus-diff-picker");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let path = crate::diff::RepoPath::from_path(std::path::Path::new("sample.txt")).unwrap();
+        let view = crate::diff::DiffView::new(
+            std::path::PathBuf::from("/repo"),
+            crate::diff::DiffKey {
+                repo_id: "repo".into(),
+                worktree_id: "tree".into(),
+                layer: crate::diff::DiffLayer::Worktree,
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+            },
+            crate::diff::DiffLayoutPreference::Stack,
+            3,
+            false,
+            false,
+        );
+        app.panes.remove(&first);
+        app.views.insert(first, ViewKind::Diff(Box::new(view)));
+        app.diff_agent_picker = Some(crate::diff::DiffAgentPicker {
+            view: first,
+            choices: Vec::new(),
+            cursor: 0,
+            scope: crate::diff::DiffSendScope::CurrentFile,
+        });
+
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+
+        app.diff_agent_picker = None;
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    fn sample_diff_view() -> crate::diff::DiffView {
+        let path = crate::diff::RepoPath::from_path(std::path::Path::new("sample.txt")).unwrap();
+        crate::diff::DiffView::new(
+            std::path::PathBuf::from("/repo"),
+            crate::diff::DiffKey {
+                repo_id: "repo".into(),
+                worktree_id: "tree".into(),
+                layer: crate::diff::DiffLayer::Worktree,
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+            },
+            crate::diff::DiffLayoutPreference::Stack,
+            3,
+            false,
+            false,
+        )
+    }
+
+    fn attach_diff_view(app: &mut App, id: crate::ids::PaneId) {
+        app.panes.remove(&id);
+        app.views
+            .insert(id, ViewKind::Diff(Box::new(sample_diff_view())));
+    }
+
+    fn agent_picker(view: crate::ids::PaneId) -> crate::diff::DiffAgentPicker {
+        crate::diff::DiffAgentPicker {
+            view,
+            choices: Vec::new(),
+            cursor: 0,
+            scope: crate::diff::DiffSendScope::CurrentFile,
+        }
+    }
+
+    #[test]
+    fn closing_a_diff_view_clears_its_agent_picker() {
+        let _env = crate::persist::test_env("hover-focus-picker-close");
+        let Fixture {
+            mut app,
+            mut term,
+            pane,
+            ..
+        } = fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let second = app
+            .split_pane(pane, crate::layout::Axis::Col, false)
+            .expect("second pane");
+        let third = app
+            .split_pane(second, crate::layout::Axis::Col, false)
+            .expect("third pane");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        attach_diff_view(&mut app, pane);
+        app.diff_agent_picker = Some(agent_picker(pane));
+
+        app.close_pane(pane);
+        assert!(
+            app.diff_agent_picker.is_none(),
+            "the picker does not outlive its view"
+        );
+
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let focus = app.layout().focus;
+        let target = [second, third]
+            .into_iter()
+            .find(|id| *id != focus)
+            .expect("a pane that is not focused");
+        let at = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, rect)| *rect)
+            .expect("the remaining pane is on screen");
+        app.handle_event(mouse(
+            MouseEventKind::Moved,
+            (at.x, at.y),
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.layout().focus, target, "hover focus works again");
+    }
+
+    #[test]
+    fn diff_agent_picker_ignores_keys_from_another_view() {
+        let _env = crate::persist::test_env("hover-focus-picker-owner");
+        let Fixture {
+            mut app,
+            mut term,
+            pane,
+            ..
+        } = fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let other = app
+            .split_pane(pane, crate::layout::Axis::Col, false)
+            .expect("second view");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        attach_diff_view(&mut app, pane);
+        attach_diff_view(&mut app, other);
+        let (workspace, tab) = app
+            .pane_location(other)
+            .expect("the second view is in a tab");
+        app.focus_location(workspace, tab, other);
+        assert_eq!(app.layout().focus, other, "the non-owner view holds focus");
+        let mut picker = agent_picker(pane);
+        picker.choices = vec![
+            crate::diff::DiffAgentChoice {
+                pane,
+                label: "first".into(),
+            },
+            crate::diff::DiffAgentChoice {
+                pane: other,
+                label: "second".into(),
+            },
+        ];
+        app.diff_agent_picker = Some(picker);
+
+        // A key the picker consumes itself: without owner scoping this moves its
+        // cursor, so a surviving cursor proves the key went to the view instead.
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        let picker = app
+            .diff_agent_picker
+            .as_ref()
+            .expect("another view's keys must not take the picker");
+        assert_eq!(picker.cursor, 0, "another view's keys must not move it");
+        assert_eq!(
+            app.layout().focus,
+            other,
+            "the key stays with the focused view"
+        );
+
+        let at = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, rect)| *rect)
+            .expect("the owning view is on screen");
+        app.handle_event(mouse(
+            MouseEventKind::Moved,
+            (at.x, at.y),
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            app.layout().focus,
+            pane,
+            "hover leaves a view that does not own the picker"
+        );
+    }
+
+    #[test]
+    fn hover_focus_preserves_a_diff_note_draft() {
+        let _env = crate::persist::test_env("hover-focus-diff-note");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let path = crate::diff::RepoPath::from_path(std::path::Path::new("sample.txt")).unwrap();
+        let mut view = crate::diff::DiffView::new(
+            std::path::PathBuf::from("/repo"),
+            crate::diff::DiffKey {
+                repo_id: "repo".into(),
+                worktree_id: "tree".into(),
+                layer: crate::diff::DiffLayer::Worktree,
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+            },
+            crate::diff::DiffLayoutPreference::Stack,
+            3,
+            false,
+            false,
+        );
+        view.note_draft = Some(String::new());
+        app.panes.remove(&first);
+        app.views.insert(first, ViewKind::Diff(Box::new(view)));
+
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        let ViewKind::Diff(view) = app.views.get(&first).unwrap() else {
+            panic!("the DIFF view stays attached");
+        };
+        assert_eq!(view.note_draft.as_deref(), Some("x"));
+
+        app.views.remove(&first);
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    #[test]
+    fn hover_focus_respects_modal_selection_and_drag_ownership() {
+        let _env = crate::persist::test_env("hover-focus-ownership");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        app.help_open = true;
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.help_open = false;
+        app.mode = Mode::PaneNavigate;
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.mode = Mode::Normal;
+
+        let first_rect = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == first)
+            .unwrap()
+            .1;
+        let start = (first_rect.x, first_rect.y);
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            start,
+            KeyModifiers::NONE,
+        ));
+        app.handle_event(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            at,
+            KeyModifiers::NONE,
+        ));
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.clear_selection();
+        app.sidebar_resize = Some(crate::app::Side::Left);
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.sidebar_resize = None;
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    #[test]
+    fn hover_focus_waits_for_a_forwarded_mouse_grab() {
+        let _env = crate::persist::test_env("hover-focus-grab");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        enable_mouse_tracking(&app, first);
+        let rect = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == first)
+            .unwrap()
+            .1;
+        let start = (rect.x, rect.y);
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            start,
+            KeyModifiers::NONE,
+        ));
+        assert!(app.mouse_grab.is_some());
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.handle_event(mouse(
+            MouseEventKind::Up(MouseButton::Middle),
+            at,
+            KeyModifiers::NONE,
+        ));
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    #[test]
+    fn hover_reports_1003_before_focusing_without_marking_input() {
+        let _env = crate::persist::test_env("hover-focus-1003");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pane = app.panes.get_mut(&second).unwrap();
+        pane.replace_input_sender_for_test(tx);
+        pane.engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b[?1003h\x1b[?1006h");
+        let before = app.status.get(&second).unwrap().last_input;
+        assert!(app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE)));
+        assert_eq!(app.layout().focus, second);
+        assert_eq!(app.focus_history_back.last(), Some(&first));
+        assert_eq!(app.status.get(&second).unwrap().last_input, before);
+        match rx.try_recv().expect("1003 hover report") {
+            crate::terminal::pty::InputAction::Bytes(bytes) => assert_eq!(bytes, b"\x1b[<35;1;1M"),
+            _ => panic!("expected mouse bytes"),
+        }
     }
 
     /// The feature: `Ctrl`+click a URL in a pane and it goes to the client to be

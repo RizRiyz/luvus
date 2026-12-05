@@ -234,13 +234,43 @@ impl App {
                 }
             };
             let tab = param_usize(p, "tab");
-            if new_tab == tab.is_some() {
+            let target_pane = match p.get("target_pane") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(PaneId(parse_u32_value(value, "target_pane")?)),
+            };
+            // Count a present `tab` even when it is malformed, so a bad value is
+            // rejected below instead of being ignored beside `target_pane`.
+            let tab_given = tab.is_some() || p.get("tab").is_some_and(|value| !value.is_null());
+            let destinations =
+                usize::from(new_tab) + usize::from(tab_given) + usize::from(target_pane.is_some());
+            if destinations != 1 {
                 return Err((
                     "invalid_request".to_string(),
-                    "pass exactly one destination: tab (1-based) or new_tab=true".to_string(),
+                    "pass exactly one destination: tab (1-based), new_tab=true, or target_pane"
+                        .to_string(),
                 ));
             }
-            let target = if new_tab {
+            let direction = p.get("direction").filter(|value| !value.is_null());
+            if direction.is_some() && target_pane.is_none() {
+                return Err((
+                    "invalid_request".to_string(),
+                    "direction applies only with target_pane".to_string(),
+                ));
+            }
+            let target = if let Some(anchor) = target_pane {
+                let axis = match direction {
+                    None => Axis::Col,
+                    Some(Value::String(dir)) if dir == "right" => Axis::Col,
+                    Some(Value::String(dir)) if dir == "down" || dir == "stack" => Axis::Row,
+                    Some(_) => {
+                        return Err((
+                            "invalid_request".to_string(),
+                            "direction must be right or down".to_string(),
+                        ))
+                    }
+                };
+                MoveTarget::NextTo { pane: anchor, axis }
+            } else if new_tab {
                 MoveTarget::NewTab
             } else {
                 MoveTarget::Tab(required_one_based_param(p, "tab")?)

@@ -19,13 +19,19 @@ like, and luvus tiles them automatically.
 | Split top / bottom | right-click a pane → **Split down** | `Ctrl+Space s` |
 | Focus a pane | click it | `Ctrl+Space` then an arrow to preview; more arrows move, `Enter` focuses, `Esc` cancels; `hjkl` focuses immediately |
 | Transpose a split | right-click → **Transpose Split** | `Ctrl+Space T` |
-| Move a pane to another tab | right-click → **Move to Tab** | n/a |
+| Move a pane to another tab | right-click → **Move Pane** → a tab or **New Tab** | n/a |
+| Move a pane beside or below another pane | right-click → **Move Pane** → **Right of …** or **Below …** | n/a |
 | Zoom (fullscreen) a pane | n/a | `Ctrl+Space z` |
 | Close a pane | the `×` on its title, or right-click → **Close** | `Ctrl+Space x` |
 
 Right-click opens the pane menu anywhere in a pane, including one running a
 mouse-aware application such as an agent. Plain clicks and drags inside such an
 application go to it; hold `Shift` to select text with Luvus.
+
+Enable **Settings → General → Focus pane on mouse hover** to focus a pane by
+moving the pointer over it. This setting is off by default.
+Hover does not change pane focus while you edit Commander or a file, preview,
+or DIFF search.
 
 Each split pane shows a title bar with a **status dot** and its working
 directory. The focused pane's frame is brighter.
@@ -87,6 +93,8 @@ The CLI exposes the same pane move plus tab reordering for scripts and agents:
 ```sh
 luvus pane move 7 --tab 2       # existing tab in pane 7's workspace
 luvus pane move 7 --new-tab     # append a fresh tab for pane 7
+luvus pane move 7 --beside 3    # place pane 7 to the right of pane 3
+luvus pane move 7 --below 3     # place pane 7 below pane 3
 luvus tab focus 4               # focus exact tab 4
 luvus tab move left             # move the active tab one position left
 luvus tab move right --tab 4    # move exact tab 4 one position right
@@ -96,7 +104,9 @@ luvus tab swap 1 4              # exchange the tabs in positions 1 and 4
 
 All tab numbers are 1-based and validated; missing, zero, or out-of-range
 positions fail instead of silently selecting a different tab. A pane move keeps
-its process running and follows it with focus. Tab reordering uses the requested
+its process running and follows it with focus. `--beside` and `--below` split
+the target pane in half and accept any pane in the same workspace, including
+one in another tab; a source tab left empty is removed. Tab reordering uses the requested
 final position and preserves whichever tab was active.
 
 ## Workspaces
@@ -219,13 +229,34 @@ and your project list on the other. If you hide the left sidebar entirely, the
 **Menu** button moves to the right sidebar so Settings is always reachable.
 
 :::tip
-The **Agents** dock has two independent filters. **All / Active** controls
-lifecycle: *Active* shows only running agents, while *All* also lists resumable
-sessions found on disk (click one to reopen it). Workspace scope filters both
-live agents and resumable sessions to the active workspace. Both choices are
-remembered across restarts; use prefix `a` for All/Active and prefix `A` for All
+The **Agents** dock has two remembered filters plus a temporary text filter.
+**All / Active** controls lifecycle: *Active* shows only running agents, while
+*All* also lists resumable sessions found on disk (click one to reopen it).
+Workspace scope filters both live agents and resumable sessions to the active
+workspace. Both choices are remembered across restarts; use `f` while AGENTS is
+focused for All/Active and prefix `A` (or `s` while the dock is focused) for All
 workspaces/this workspace. You can also right-click any agent or resumable
 session row and choose **Show Workspace Only** or **Show All Workspaces**.
+
+Focus **Workspaces**, **Agents**, **Files**, or the **DIFF** file list and press
+`/` to search the rows that are already visible. Search moves the selection and
+does not hide other rows. `n` and `N` wrap through matches after `Enter` commits
+the search. Press `\` to hide non-matching rows. `\` is not an alias of `/`.
+Neither key is taken from a normal terminal pane, from scroll-history search, or
+from the prefix global finder. The queries are not saved and do not affect
+another dock or the public API. FILES keeps its index worker and Enter action
+menu: `Tab` retains filter results for navigation and `/` search, while `Esc`
+clears that filter and restores its saved tree position. `Enter` commits and returns to the list; `Esc`
+while editing restores the text and, for search, the previous selection; the next
+`Esc` clears a committed search, then a committed `\` filter, then leaves the
+dock. While editing, `/`, `\`, `f`, `s`, and `n` are query text. `Backspace`
+deletes one character and `Ctrl+U` clears the text being edited. Search only sees
+rows that remain after workspace scope, All/Active or DIFF review state, and the
+`\` filter. A workspace match can be its name, path, or branch. Name and branch keep short acronym matches, but a path match must be contiguous or dense, so letters gathered across an absolute path do not count. A matching
+worktree keeps the parent it is grouped under. An agent match can be its name,
+agent, session title, workspace, or path, and that path uses the same contiguous or dense rule. The blocked-elsewhere overflow line
+stays while a text filter is active: it is global attention, not a row search
+can select.
 
 Attention stays global while workspace scope is selected. If another workspace
 has a blocked agent, one overflow line reports the count; click it to jump to
