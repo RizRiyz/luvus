@@ -739,11 +739,14 @@ mod tests {
                     sent = true;
                     writer.write_all(BYTES).unwrap();
                     writer.flush().unwrap();
+                    // Separate writes fragment the reply without sleeping. A
+                    // 2ms sleep is often longer than the 40ms prefix hold on a
+                    // busy macOS runner, and that releases ESC as a real key.
+                    // Timed gaps belong to the in-process filter tests.
                     std::thread::sleep(Duration::from_millis(20));
                     for byte in BYTES {
                         writer.write_all(&[*byte]).unwrap();
                         writer.flush().unwrap();
-                        std::thread::sleep(Duration::from_millis(2));
                     }
                     writer.write_all(b"!").unwrap();
                     writer.flush().unwrap();
