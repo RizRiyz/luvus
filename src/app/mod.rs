@@ -18218,6 +18218,7 @@ fi
             .find(|(index, _)| *index == empty)
             .map(|(_, rect)| *rect)
             .expect("the empty workspace row is visible");
+        app.sidebar_focus = Some(SidebarListFocus::Workspaces);
         app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: row.x + 1,
@@ -18225,6 +18226,11 @@ fi
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(app.active_ws, 0, "clicking the empty row keeps focus");
+        assert_eq!(
+            app.sidebar_focus,
+            Some(SidebarListFocus::Workspaces),
+            "the ignored click leaves keyboard focus in the sidebar"
+        );
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
 
@@ -18235,9 +18241,37 @@ fi
         assert_eq!(app.active_ws, 1, "previous workspace skips the empty one");
 
         let id = app.workspaces[empty].id.clone();
-        app.dispatch("workspace.focus", &serde_json::json!({"workspace_id": id}))
+        let err = app
+            .dispatch("workspace.focus", &serde_json::json!({"workspace_id": id}))
+            .unwrap_err();
+        assert_eq!(
+            err.0, "invalid_request",
+            "workspace.focus reports the empty one"
+        );
+        assert_eq!(app.active_ws, 1, "workspace.focus leaves focus unchanged");
+
+        let cwd = app.workspaces[empty].cwd.clone();
+        let err = app
+            .dispatch("workspace.open", &serde_json::json!({"path": cwd}))
+            .unwrap_err();
+        assert_eq!(
+            err.0, "invalid_request",
+            "workspace.open reports the empty one"
+        );
+        assert_eq!(app.active_ws, 1, "workspace.open leaves focus unchanged");
+        // The automatic attach-open does not focus, so it still succeeds.
+        let reply = app
+            .dispatch(
+                "workspace.open",
+                &serde_json::json!({"path": cwd, "focus": false}),
+            )
             .unwrap();
-        assert_eq!(app.active_ws, 1, "workspace.focus ignores the empty one");
+        assert_eq!(reply["workspace"], "1");
+        assert_eq!(
+            app.workspaces.iter().filter(|ws| ws.cwd == cwd).count(),
+            1,
+            "no duplicate workspace"
+        );
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
     }

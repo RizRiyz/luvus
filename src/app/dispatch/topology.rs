@@ -962,10 +962,13 @@ impl App {
                 .position(|w| crate::platform::same_path(&w.cwd, &path))
             {
                 Some(i) => {
-                    self.forget_closed_workspace_path(&path);
-                    if focus && !self.workspaces[i].tabs.is_empty() {
+                    if focus {
+                        // A workspace without tabs has no layout to render, so
+                        // report it instead of answering with another workspace.
+                        self.ensure_workspace_has_tabs(i)?;
                         self.active_ws = i;
                     }
+                    self.forget_closed_workspace_path(&path);
                 }
                 None if !focus && self.automatic_workspace_open_is_suppressed(&path) => {}
                 // Report a failed open instead of answering with the
@@ -993,8 +996,8 @@ impl App {
         let _ = (method, p);
         {
             if let Some(i) = self.optional_socket_workspace(p)? {
-                // A workspace without tabs has no layout to render.
-                if self.workspaces.get(i).is_some_and(|ws| !ws.tabs.is_empty()) {
+                if i < self.workspaces.len() {
+                    self.ensure_workspace_has_tabs(i)?;
                     self.active_ws = i;
                 }
             }
@@ -1611,6 +1614,18 @@ impl App {
             .get(&id)
             .and_then(|pane| pane.engine.lock().ok().map(|e| e.detection_text(200)))
             .unwrap_or_default()
+    }
+
+    /// A workspace without tabs has no layout to render, so it cannot become
+    /// the active one. Callers report that instead of silently staying put.
+    fn ensure_workspace_has_tabs(&self, i: usize) -> Result<(), (String, String)> {
+        if self.workspaces[i].tabs.is_empty() {
+            return Err((
+                "invalid_request".to_string(),
+                format!("workspace id {} has no tabs", self.workspaces[i].id),
+            ));
+        }
+        Ok(())
     }
 
     pub(in crate::app::dispatch) fn optional_socket_workspace(
