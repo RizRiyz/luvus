@@ -73,6 +73,10 @@ pub(super) fn directory_identity(path: &Path) -> Option<super::DirectoryIdentity
     })
 }
 
+pub(super) fn copy_clipboard_text(text: &str) -> std::io::Result<()> {
+    clipboard::copy_text(text)
+}
+
 pub(super) fn clipboard_image() -> Option<Vec<u8>> {
     clipboard::clipboard_image()
 }
