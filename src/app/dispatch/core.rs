@@ -291,6 +291,7 @@ impl App {
             pane.set_history_budget(history_budget);
         }
         self.config = next;
+        self.refresh_host_draw();
         if let Some(colors) = self.host_terminal_colors.clone() {
             self.apply_terminal_colors(&colors);
         }

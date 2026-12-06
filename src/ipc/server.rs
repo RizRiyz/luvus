@@ -1104,8 +1104,7 @@ fn apply(
             // agreed to draw is what lets the next frame place images.
             if *foreground == Some(id) {
                 app.set_client_cell_pixels(cell_width_px, cell_height_px);
-                app.host_draw
-                    .store(client.graphics_usable(), Ordering::Release);
+                app.set_host_graphics_ready(client.graphics_usable());
             }
             client.graphics_usable()
         }
@@ -1115,10 +1114,7 @@ fn apply(
             };
             client.graphics_supported = supported;
             if *foreground == Some(id) {
-                app.host_draw.store(
-                    client.graphics_usable(),
-                    std::sync::atomic::Ordering::Release,
-                );
+                app.set_host_graphics_ready(client.graphics_usable());
             }
             supported && client.cell_width_px > 0 && client.cell_height_px > 0
         }
@@ -1187,8 +1183,7 @@ fn apply(
                 client.cell_height_px = cell_height_px;
                 if *foreground == Some(id) {
                     app.set_client_cell_pixels(cell_width_px, cell_height_px);
-                    app.host_draw
-                        .store(client.graphics_usable(), Ordering::Release);
+                    app.set_host_graphics_ready(client.graphics_usable());
                 }
                 // Resize/focus repair is local to this terminal. Its next frame
                 // must be complete, but other clients keep their diff baselines.
@@ -1390,14 +1385,10 @@ fn latest_client(clients: &Clients) -> Option<u64> {
 /// split geometry; host colors can update the UI theme and pane appearance.
 fn apply_foreground_client(app: &mut App, clients: &Clients, foreground: Option<u64>) {
     let Some(client) = foreground.and_then(|id| clients.get(&id)) else {
-        app.host_draw
-            .store(false, std::sync::atomic::Ordering::Release);
+        app.set_host_graphics_ready(false);
         return;
     };
-    app.host_draw.store(
-        client.graphics_usable(),
-        std::sync::atomic::Ordering::Release,
-    );
+    app.set_host_graphics_ready(client.graphics_usable());
     app.set_client_cell_pixels(client.cell_width_px, client.cell_height_px);
     if !client.colors_known {
         return;
@@ -2166,6 +2157,13 @@ struct StagedGraphics {
 
 fn stage_kitty_frame(app: &App, client: &ClientState, replay: bool) -> StagedGraphics {
     let mut cache = client.graphics.clone();
+    if !app.config.kitty_graphics {
+        return StagedGraphics {
+            bytes: cache.take_uploaded_deletes(),
+            cache,
+            remainder: false,
+        };
+    }
     if !client.graphics_usable() {
         if client.graphics_supported && replay {
             cache.request_replay();
@@ -3482,6 +3480,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         app.server_mode = true;
+        app.config.kitty_graphics = true;
         let pane = app.layout().focus;
         let (mut client, rx) = display_client(80, 24, 1);
         client.graphics_supported = true;
@@ -3596,6 +3595,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(180, 50, tx).unwrap();
         app.server_mode = true;
+        app.config.kitty_graphics = true;
         app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
             .unwrap();
         let pane = app.layout().focus;
@@ -3853,6 +3853,7 @@ mod tests {
             let (tx, _rx) = mpsc::channel();
             let mut app = App::new(240, 80, tx).unwrap();
             app.server_mode = true;
+            app.config.kitty_graphics = true;
             for _ in 1..count {
                 app.dispatch("pane.split", &serde_json::json!({})).unwrap();
             }
@@ -3949,10 +3950,124 @@ mod tests {
     }
 
     #[test]
+    fn kitty_graphics_stay_hidden_until_the_setting_is_enabled() {
+        let _env = crate::persist::test_env("kitty-graphics-setting");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        assert!(!app.config.kitty_graphics);
+        app.server_mode = true;
+        let pane = app.layout().focus;
+        let (client, rx) = display_client(80, 24, 1);
+        let mut clients = HashMap::from([(1, client)]);
+        let mut foreground = Some(1);
+        let mut size = (80, 24);
+        let mut activity = 2;
+        let mut scratch = super::RenderScratch::default();
+        apply(
+            AppEvent::ClientHostGraphics {
+                id: 1,
+                supported: true,
+            },
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        );
+        apply(
+            AppEvent::ClientCellPixels {
+                id: 1,
+                cell_width_px: 10,
+                cell_height_px: 10,
+            },
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        );
+        assert!(!app.host_draw.load(Ordering::Acquire));
+        assert!(super::render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            false,
+            &mut scratch,
+        ));
+        let _ = rx.recv().unwrap();
+        let engine = app.panes.get(&pane).unwrap().engine.clone();
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b_Ga=T,f=24,s=1,v=1,i=8,c=1,r=1,C=1,q=2;AAAA\x1b\\");
+        clients
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .frame_pending
+            .store(false, Ordering::Release);
+        let _ = super::render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            false,
+            &mut scratch,
+        );
+        if let Ok(message) = rx.try_recv() {
+            let hidden = match message {
+                ServerMessage::Frame(frame) => frame.graphics,
+                ServerMessage::FrameDiff(diff) => diff.graphics,
+                _ => Vec::new(),
+            };
+            assert!(
+                !String::from_utf8_lossy(&hidden).contains("a=t"),
+                "disabled graphics must not upload"
+            );
+        }
+        assert!(!super::stage_kitty_frame(&app, &clients[&1], false)
+            .bytes
+            .windows(3)
+            .any(|window| window == b"a=t"));
+
+        app.config.kitty_graphics = true;
+        app.refresh_host_draw();
+        assert!(app.host_draw.load(Ordering::Acquire));
+        clients
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .frame_pending
+            .store(false, Ordering::Release);
+        assert!(super::render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            false,
+            &mut scratch,
+        ));
+        let shown = match rx.recv().unwrap() {
+            ServerMessage::Frame(frame) => frame.graphics,
+            ServerMessage::FrameDiff(diff) => diff.graphics,
+            _ => panic!("expected a frame"),
+        };
+        assert!(
+            String::from_utf8_lossy(&shown).contains("a=t"),
+            "enabling the setting uploads the retained image"
+        );
+    }
+
+    #[test]
     fn kitty_missing_geometry_fails_closed_even_after_host_agrees() {
         let _env = crate::persist::test_env("kitty-no-geometry");
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
+        app.config.kitty_graphics = true;
         let (client, _frames) = display_client(80, 24, 1);
         let mut clients = HashMap::from([(7, client)]);
         let mut foreground = Some(7);

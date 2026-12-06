@@ -1236,6 +1236,26 @@ impl HostGraphicsCache {
         self.replay = true;
     }
 
+    /// Drop every upload and delete those images from the host. Used when the
+    /// user turns Kitty graphics off after some pixels were already sent.
+    pub(crate) fn take_uploaded_deletes(&mut self) -> Vec<u8> {
+        if self.images.is_empty() && self.placements.is_empty() && self.sources.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.images.keys().copied().collect::<Vec<_>>() {
+            encode_delete_image(&mut out, id);
+        }
+        let budget_override = self.budget_override;
+        let placement_id_limit = self.placement_id_limit;
+        *self = Self {
+            budget_override,
+            placement_id_limit,
+            ..Self::default()
+        };
+        out
+    }
+
     #[cfg(test)]
     pub(crate) fn set_budget_for_test(&mut self, budget: usize) {
         self.budget_override = budget;

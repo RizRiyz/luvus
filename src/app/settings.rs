@@ -122,6 +122,8 @@ pub enum GeneralRow {
     /// focused pane's cwd.
     NewPaneToWorkspaceRoot,
     FocusFollowsMouse,
+    /// Draw direct Kitty graphics placements. Off until the user opts in.
+    KittyGraphics,
     /// Show each agent's live session title in the AGENTS sidebar.
     AgentTitle,
     SoundStyle,
@@ -156,6 +158,7 @@ impl App {
             GeneralRow::ResumeFlags,
             GeneralRow::NewPaneToWorkspaceRoot,
             GeneralRow::FocusFollowsMouse,
+            GeneralRow::KittyGraphics,
             GeneralRow::AgentTitle,
             GeneralRow::SoundStyle,
             GeneralRow::SoundDone,
@@ -168,10 +171,12 @@ impl App {
     /// Index of the first notification row (where the `── Notify ──` divider
     /// goes), mirroring `dock_section_start` in the Layout tab.
     ///
-    /// Preserve the existing divider above `AgentTitle`; adding a Commander
-    /// setting before it shifts that boundary by one.
+    /// The `── Notifications ──` divider sits above `AgentTitle`.
     pub fn general_section_start(&self) -> usize {
-        9
+        self.general_rows()
+            .iter()
+            .position(|row| *row == GeneralRow::AgentTitle)
+            .unwrap_or(0)
     }
 
     /// The Layout tab's ordered selectable rows (docs/29). The first index of the
@@ -1508,6 +1513,11 @@ impl App {
                 self.config.layout.focus_follows_mouse = !self.config.layout.focus_follows_mouse;
                 self.persist_config();
             }
+            Some(GeneralRow::KittyGraphics) => {
+                self.config.kitty_graphics = !self.config.kitty_graphics;
+                self.refresh_host_draw();
+                self.persist_config();
+            }
             Some(GeneralRow::AgentTitle) => {
                 self.config.layout.agent_title = !self.config.layout.agent_title;
                 self.persist_config();
@@ -2388,6 +2398,30 @@ accent = "{accent}"
     /// **Off by default** — a remembered option outlives the session it was set
     /// for, and some of them widen what the agent may do, so it is opt-in.
     #[test]
+    fn kitty_graphics_toggle_persists_and_defaults_off() {
+        let _env = crate::persist::test_env("kitty-graphics-toggle");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(80, 24, tx).unwrap();
+        assert!(!app.config.kitty_graphics);
+        app.open_settings();
+        if let Some(ui) = app.settings.as_mut() {
+            ui.tab = SettingsTab::General;
+        }
+        let row = app
+            .general_rows()
+            .iter()
+            .position(|r| *r == GeneralRow::KittyGraphics)
+            .expect("the row is on the General tab");
+        assert!(row < app.general_section_start());
+        app.adjust_general(row, 1);
+        assert!(app.config.kitty_graphics);
+        app.flush_config_for_test(&_rx);
+        assert!(crate::config::load().kitty_graphics);
+        app.adjust_general(row, 1);
+        assert!(!app.config.kitty_graphics);
+    }
+
+    #[test]
     fn resume_flags_toggle_persists() {
         let _env = crate::persist::test_env("resume-flags");
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2506,7 +2540,7 @@ accent = "{accent}"
         if let Some(ui) = app.settings.as_mut() {
             ui.tab = SettingsTab::General;
         }
-        assert_eq!(app.settings_rows(SettingsTab::General), 15);
+        assert_eq!(app.settings_rows(SettingsTab::General), 16);
         let rows = app.general_rows();
         assert_eq!(rows[0], GeneralRow::FileOpen, "file-open leads the tab");
         assert_eq!(

@@ -84,7 +84,12 @@ application-cursor pager), Luvus forwards those keys unchanged. `Shift+↑`,
 
 ## Kitty images in terminal panes
 
-On Unix, thin clients probe the host terminal before displaying Kitty graphics.
+Kitty graphics are off until `kitty_graphics` is `true` in **Settings → General**
+or `config.json`. On Unix, thin clients still probe the host terminal, but they
+do not display images or acknowledge child graphics queries while the option is
+off. Turning it on uses that probe; turning it off deletes images this client
+already placed.
+
 Images use direct placements clipped to the pane, not Unicode placeholder cells.
 They follow retained rows when scrolling. Menus, submenus, and toasts hide only
 the part of an image they cover; closing them restores the image without

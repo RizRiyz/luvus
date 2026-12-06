@@ -993,6 +993,16 @@ fn draw_content(
                         toggle(app.config.layout.focus_follows_mouse, t),
                         t,
                     )),
+                    GeneralRow::KittyGraphics => ctls.push(ctl_row(
+                        f,
+                        area,
+                        y,
+                        i,
+                        cursor,
+                        cat.set_kitty_graphics,
+                        toggle(app.config.kitty_graphics, t),
+                        t,
+                    )),
                     GeneralRow::AgentTitle => ctls.push(ctl_row(
                         f,
                         area,

@@ -3338,9 +3338,11 @@ pub struct App {
     /// host did not report it; auto-split then uses the documented 2:1 fallback.
     pub cell_width_px: u16,
     pub cell_height_px: u16,
-    /// Shared with pane engines. True only while the foreground display has
-    /// answered OK to the one-pixel Kitty graphics query.
+    /// Shared with pane engines. True only while Kitty graphics are enabled
+    /// and the foreground display has answered OK with a real cell size.
     pub(crate) host_draw: Arc<std::sync::atomic::AtomicBool>,
+    /// The foreground display can draw, independent of `config.kitty_graphics`.
+    host_graphics_ready: bool,
     /// Current foreground cell pair, shared before a worker starts its PTY.
     pub(crate) runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     // Hit-test geometry from the last render, for mouse clicks.
@@ -3900,6 +3902,7 @@ impl App {
             cell_width_px: 0,
             cell_height_px: 0,
             host_draw,
+            host_graphics_ready: false,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -4676,6 +4679,7 @@ impl App {
             cell_width_px: 0,
             cell_height_px: 0,
             host_draw,
+            host_graphics_ready: false,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -6109,6 +6113,18 @@ impl App {
         // In-flight workers and running engines share this current pair. No
         // engine lock or passive rendering projection participates in updates.
         self.runtime_cells.set(width, height);
+    }
+
+    pub(crate) fn set_host_graphics_ready(&mut self, ready: bool) {
+        self.host_graphics_ready = ready;
+        self.refresh_host_draw();
+    }
+
+    pub(crate) fn refresh_host_draw(&self) {
+        self.host_draw.store(
+            self.host_graphics_ready && self.config.kitty_graphics,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     fn painted_cell_aspect(&self) -> f32 {
