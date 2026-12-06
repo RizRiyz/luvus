@@ -2021,8 +2021,10 @@ fn render_client(
                 || previous.height != client.render_buf.area.height
         });
     // A hyperlink change replaces the diff with a full frame, which clears the
-    // host screen. Graphics have to be uploaded again, not merely placed.
+    // host screen. Only a client that already has images needs that replay.
     let upgrade_full = !full
+        && app.config.kitty_graphics
+        && client.graphics.host_has_pixels()
         && client.last_frame.as_ref().is_some_and(|previous| {
             let current_hyperlinks =
                 protocol::frame_hyperlinks(previous, &client.retained_hyperlinks);
@@ -3481,6 +3483,7 @@ mod tests {
         let mut app = App::new(80, 24, tx).unwrap();
         app.server_mode = true;
         app.config.kitty_graphics = true;
+        app.refresh_host_draw();
         let pane = app.layout().focus;
         let (mut client, rx) = display_client(80, 24, 1);
         client.graphics_supported = true;
@@ -3596,6 +3599,7 @@ mod tests {
         let mut app = App::new(180, 50, tx).unwrap();
         app.server_mode = true;
         app.config.kitty_graphics = true;
+        app.refresh_host_draw();
         app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
             .unwrap();
         let pane = app.layout().focus;
@@ -3854,6 +3858,7 @@ mod tests {
             let mut app = App::new(240, 80, tx).unwrap();
             app.server_mode = true;
             app.config.kitty_graphics = true;
+            app.refresh_host_draw();
             for _ in 1..count {
                 app.dispatch("pane.split", &serde_json::json!({})).unwrap();
             }
@@ -3998,10 +4003,9 @@ mod tests {
         ));
         let _ = rx.recv().unwrap();
         let engine = app.panes.get(&pane).unwrap().engine.clone();
-        engine
-            .lock()
-            .unwrap()
-            .advance(b"\x1b_Ga=T,f=24,s=1,v=1,i=8,c=1,r=1,C=1,q=2;AAAA\x1b\\");
+        let image = b"\x1b_Ga=T,f=24,s=1,v=1,i=8,c=1,r=1,C=1,q=2;AAAA\x1b\\";
+        engine.lock().unwrap().advance(image);
+        assert!(!engine.lock().unwrap().has_kitty_graphics());
         clients
             .get_mut(&1)
             .unwrap()
@@ -4036,6 +4040,8 @@ mod tests {
         app.config.kitty_graphics = true;
         app.refresh_host_draw();
         assert!(app.host_draw.load(Ordering::Acquire));
+        engine.lock().unwrap().advance(image);
+        assert!(engine.lock().unwrap().has_kitty_graphics());
         clients
             .get_mut(&1)
             .unwrap()
@@ -4068,6 +4074,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         app.config.kitty_graphics = true;
+        app.refresh_host_draw();
         let (client, _frames) = display_client(80, 24, 1);
         let mut clients = HashMap::from([(7, client)]);
         let mut foreground = Some(7);

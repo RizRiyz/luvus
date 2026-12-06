@@ -560,6 +560,18 @@ fn unsupported_animation_preserves_base_image_for_a_later_client() {
 }
 
 #[test]
+fn ordinary_escapes_do_not_enter_the_graphics_path() {
+    let text = b"\x1b[31mred\x1b[0m plain";
+    assert!(!chunk_needs_graphics_path(text));
+    assert!(chunk_needs_graphics_path(b"\x1b_Ga=q"));
+    assert!(chunk_needs_graphics_path(b"\x1b[?2026h"));
+    assert!(chunk_needs_graphics_path(b"\xF4\x8E\xBB\xAE"));
+    assert_eq!(trailing_graphics_prefix(b"ready\x1b"), 1);
+    assert_eq!(trailing_graphics_prefix(b"ready\x1b[?20"), 5);
+    assert_eq!(trailing_graphics_prefix(b"\x1b_G"), 0);
+}
+
+#[test]
 fn canceled_image_payload_releases_following_text() {
     let mut parser = GraphicsParser::default();
     let mut input = b"\x1b_Ga=t;AAAA".to_vec();

@@ -3341,6 +3341,8 @@ pub struct App {
     /// Shared with pane engines. True only while Kitty graphics are enabled
     /// and the foreground display has answered OK with a real cell size.
     pub(crate) host_draw: Arc<std::sync::atomic::AtomicBool>,
+    /// `config.kitty_graphics`. Off skips the graphics parser entirely.
+    kitty_pipeline: Arc<std::sync::atomic::AtomicBool>,
     /// The foreground display can draw, independent of `config.kitty_graphics`.
     host_graphics_ready: bool,
     /// Current foreground cell pair, shared before a worker starts its PTY.
@@ -3519,6 +3521,8 @@ impl App {
         let config = crate::config::load();
         let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
         crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
+        let kitty_pipeline = Arc::new(std::sync::atomic::AtomicBool::new(config.kitty_graphics));
+        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
         let config_baseline = config.clone();
@@ -3902,6 +3906,7 @@ impl App {
             cell_width_px: 0,
             cell_height_px: 0,
             host_draw,
+            kitty_pipeline,
             host_graphics_ready: false,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
@@ -3981,6 +3986,8 @@ impl App {
         let config = crate::config::load();
         let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
         crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
+        let kitty_pipeline = Arc::new(std::sync::atomic::AtomicBool::new(config.kitty_graphics));
+        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
         // Opting out must also reject content written by an older run. Mark the
@@ -4679,6 +4686,7 @@ impl App {
             cell_width_px: 0,
             cell_height_px: 0,
             host_draw,
+            kitty_pipeline,
             host_graphics_ready: false,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
@@ -6121,6 +6129,10 @@ impl App {
     }
 
     pub(crate) fn refresh_host_draw(&self) {
+        self.kitty_pipeline.store(
+            self.config.kitty_graphics,
+            std::sync::atomic::Ordering::Release,
+        );
         self.host_draw.store(
             self.host_graphics_ready && self.config.kitty_graphics,
             std::sync::atomic::Ordering::Release,

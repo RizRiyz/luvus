@@ -275,6 +275,7 @@ pub struct AlacrittyEngine {
     damage_rows: Vec<DamageRow>,
     graphics: crate::terminal::kitty_graphics::PaneGraphics,
     host_draw: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    kitty_pipeline: std::sync::Arc<std::sync::atomic::AtomicBool>,
     runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     /// Bytes and graphics commands held until CSI ?2026 l, in arrival order.
     sync_hold: Option<Vec<HeldPiece>>,
@@ -371,6 +372,7 @@ impl AlacrittyEngine {
             damage_rows: Vec::new(),
             graphics: crate::terminal::kitty_graphics::PaneGraphics::default(),
             host_draw: crate::terminal::kitty_graphics::current_host_draw(),
+            kitty_pipeline: crate::terminal::kitty_graphics::current_kitty_pipeline(),
             runtime_cells: crate::terminal::kitty_graphics::runtime_source(),
             sync_hold: None,
             sync_held_bytes: 0,
@@ -634,7 +636,14 @@ impl VtEngine for AlacrittyEngine {
         self.history_maintenance_cursors = [0; 2];
         self.history_maintenance_pending = true;
         self.history_metrics_cache.set(None);
-        self.ingest_child_output(bytes);
+        if self
+            .kitty_pipeline
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.ingest_child_output(bytes);
+        } else {
+            self.parser.advance(&mut self.term, bytes);
+        }
         self.output_generation = self.output_generation.wrapping_add(1);
     }
 
@@ -1859,20 +1868,31 @@ impl VtEngine for AlacrittyEngine {
 
 impl AlacrittyEngine {
     fn ingest_child_output(&mut self, bytes: &[u8]) {
+        // A later read can move rows. Drop an in-progress anchor scan first.
+        self.gc_active = false;
+        self.gc_live.clear();
+        if self
+            .output_deadline()
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            let _ = self.expire_output(std::time::Instant::now());
+        }
+        if self.sync_hold.is_none()
+            && self.plain_prefix.is_empty()
+            && !self.graphics.parser_holds_text()
+            && !crate::terminal::kitty_graphics::chunk_needs_graphics_path(bytes)
+        {
+            let tail = crate::terminal::kitty_graphics::trailing_graphics_prefix(bytes);
+            self.feed_terminal(&bytes[..bytes.len() - tail]);
+            self.plain_prefix
+                .extend_from_slice(&bytes[bytes.len() - tail..]);
+            return;
+        }
         // Output may move/reset rows. Never commit a mixed-generation scan.
         self.gc_active = false;
         self.gc_live.clear();
         self.graphics
             .set_queries_enabled(self.host_draw.load(std::sync::atomic::Ordering::Acquire));
-        if self.sync_hold.is_none()
-            && self.plain_prefix.is_empty()
-            && !self.graphics.parser_holds_text()
-            && !bytes.contains(&0x1b)
-            && !bytes.contains(&0xF4)
-        {
-            self.feed_terminal(bytes);
-            return;
-        }
         let events = self.graphics.drain(bytes);
         for event in events {
             match event {
@@ -2338,6 +2358,16 @@ mod tests {
     use crate::terminal::keyboard::{KeyboardProtocol, KittyKeyboardFlags};
     use crate::terminal::pty::KeyEncodingModes;
 
+    fn open_engine(
+        cols: u16,
+        rows: u16,
+        tx: std::sync::mpsc::Sender<crate::terminal::pty::InputAction>,
+        budget: usize,
+    ) -> AlacrittyEngine {
+        crate::terminal::kitty_graphics::set_kitty_pipeline(true);
+        AlacrittyEngine::new(cols, rows, tx, budget)
+    }
+
     fn feed_lines(e: &mut AlacrittyEngine, n: usize) {
         for i in 0..n {
             e.advance(format!("line{i}\r\n").as_bytes());
@@ -2351,7 +2381,7 @@ mod tests {
     #[test]
     fn history_metrics_cache_tracks_storage_changes_and_live_scroll() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         feed_lines(&mut engine, 800);
         let dense = engine.history_metrics();
         assert_eq!(engine.history_metrics_cache.get(), Some(dense));
@@ -2393,7 +2423,7 @@ mod tests {
         let max_rows = history_rows_for_budget(crate::config::SCROLLBACK_BYTES_MAX, 80);
         for rows in [1_000, 3_413, 10_000, 50_000, max_rows] {
             let (tx, _rx) = channel();
-            let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, rows));
+            let mut engine = open_engine(80, 24, tx, budget_for_rows(80, rows));
             let padding = "x".repeat(64);
             for row in 0..rows + 24 {
                 engine.advance(format!("line{row:05} {padding}\r\n").as_bytes());
@@ -2445,7 +2475,7 @@ mod tests {
             let mut engines = Vec::new();
             for _ in 0..count {
                 let (tx, _rx) = channel();
-                let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 10_000));
+                let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 10_000));
                 feed_lines(&mut engine, 10_024);
                 engine.finish_output_batch();
                 engines.push(engine);
@@ -2495,7 +2525,7 @@ mod tests {
             }
             for trial in 1..=3 {
                 let (tx, _rx) = channel();
-                let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 10_000));
+                let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 10_000));
                 engine.advance(&corpus);
                 let start = Instant::now();
                 let mut steps = Vec::new();
@@ -2523,7 +2553,7 @@ mod tests {
             rows
         }
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 10_000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 10_000));
         for i in 0..1024 {
             engine.advance(format!("row {i} cafe\u{301} 界\r\n").as_bytes());
         }
@@ -2573,7 +2603,7 @@ mod tests {
     #[test]
     fn title_changes_force_full_damage_until_matching_acknowledgement() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(24, 4, tx, budget_for_rows(24, 20));
+        let mut engine = open_engine(24, 4, tx, budget_for_rows(24, 20));
         assert!(engine.acknowledge_damage(engine.output_generation()));
         engine.advance(b"\x1b[22;0t\x1b]2;review\x07");
         let changed = engine.damage_snapshot();
@@ -2593,7 +2623,7 @@ mod tests {
     fn snapshot_replays_live_unicode_cells_independent_of_scroll() {
         for cols in [8, 24] {
             let (tx, _rx) = channel();
-            let mut source = AlacrittyEngine::new(cols, 4, tx, budget_for_rows(cols as usize, 40));
+            let mut source = open_engine(cols, 4, tx, budget_for_rows(cols as usize, 40));
             feed_lines(&mut source, 15);
             source.advance("\x1b[2J\x1b[H界Aé e\u{301}\r\n♥\u{fe0f}X\r\n👩\u{200d}💻Z\r\n\x1b[1;3;4;8;9;38;2;2;3;4;48;5;12m界B\x1b[0m".as_bytes());
             let snapshot = source.snapshot_ansi();
@@ -2607,7 +2637,7 @@ mod tests {
             assert!(!snapshot.contains("line"), "history must not be serialized");
 
             let (tx, _rx) = channel();
-            let mut replay = AlacrittyEngine::new(cols, 4, tx, budget_for_rows(cols as usize, 40));
+            let mut replay = open_engine(cols, 4, tx, budget_for_rows(cols as usize, 40));
             replay.advance(snapshot.as_bytes());
             for line in 0..4 {
                 for col in 0..cols {
@@ -2627,12 +2657,12 @@ mod tests {
     #[test]
     fn snapshot_preserves_right_edge_and_blank_rows_after_resize() {
         let (tx, _rx) = channel();
-        let mut source = AlacrittyEngine::new(8, 4, tx, budget_for_rows(8, 20));
+        let mut source = open_engine(8, 4, tx, budget_for_rows(8, 20));
         source.advance("123456界\r\n\r\nlast".as_bytes());
         source.resize(12, 4);
         let snapshot = source.snapshot_ansi();
         let (tx, _rx) = channel();
-        let mut replay = AlacrittyEngine::new(12, 4, tx, budget_for_rows(12, 20));
+        let mut replay = open_engine(12, 4, tx, budget_for_rows(12, 20));
         replay.advance(snapshot.as_bytes());
         assert_eq!(replay.snapshot_ansi(), snapshot);
         // ED2 retains the initial blank cursor row; replay adds no scrolling.
@@ -2642,7 +2672,7 @@ mod tests {
     #[test]
     fn visible_rows_retain_osc8_targets_and_spans() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(24, 2, tx, budget_for_rows(24, 20));
+        let mut engine = open_engine(24, 2, tx, budget_for_rows(24, 20));
         engine.advance(
             b"before \x1b]8;id=claude;file:///repo/src/main.rs\x1b\\main.rs\x1b]8;;\x1b\\ after",
         );
@@ -2670,7 +2700,7 @@ mod tests {
     #[test]
     fn partial_damage_carries_sparse_osc8_spans() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 2, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 2, tx, budget_for_rows(40, 20));
         let initial = engine.damage_snapshot();
         assert!(engine.acknowledge_damage(initial.generation));
         engine.recycle_damage_snapshot(initial);
@@ -2694,7 +2724,7 @@ mod tests {
     #[test]
     fn screen_rows_ignore_the_scrollback_viewport() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(24, 3, tx, budget_for_rows(24, 40));
+        let mut engine = open_engine(24, 3, tx, budget_for_rows(24, 40));
         engine.advance(b"old prompt\r\n");
         for i in 0..10 {
             engine.advance(format!("line {i}\r\n").as_bytes());
@@ -2718,7 +2748,7 @@ mod tests {
     #[test]
     fn damage_snapshot_is_owned_bounded_and_generation_safe() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(8, 3, tx, budget_for_rows(8, 20));
+        let mut engine = open_engine(8, 3, tx, budget_for_rows(8, 20));
 
         let initial = engine.damage_snapshot();
         assert_eq!(initial.kind, DamageKind::Full);
@@ -2760,7 +2790,7 @@ mod tests {
     #[test]
     fn partial_damage_reuses_row_and_cell_storage() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 20));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 20));
 
         let initial = engine.damage_snapshot();
         assert!(engine.acknowledge_damage(initial.generation));
@@ -2791,7 +2821,7 @@ mod tests {
     #[test]
     fn structural_terminal_changes_force_full_damage() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(8, 3, tx, budget_for_rows(8, 20));
+        let mut engine = open_engine(8, 3, tx, budget_for_rows(8, 20));
 
         let initial = engine.damage_snapshot();
         assert!(engine.acknowledge_damage(initial.generation));
@@ -2838,7 +2868,7 @@ mod tests {
     #[test]
     fn scrollback_limit_is_honored_and_shrinks_live() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 100));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 100));
         feed_lines(&mut e, 400);
         assert_eq!(
             e.history_len(),
@@ -2875,7 +2905,7 @@ mod tests {
         let (tx, _rx) = channel();
         // Size the budget for the wider post-reflow grid so width-dependent
         // history accounting does not intentionally evict the oldest rows.
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(80, 500));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(80, 500));
         e.advance(b"\x1b[38;2;12;200;155mCOLOR\x1b[0m cafe\xcc\x81 \x1b]8;;https://luvus.dev\x1b\\LINK\x1b]8;;\x1b\\\r\n");
         assert!(e.detection_text(100).contains("cafe\u{301}"));
         feed_lines(&mut e, 300);
@@ -2930,7 +2960,7 @@ mod tests {
     #[test]
     fn dense_history_width_reflow_preserves_oldest_feature_row() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 500));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 500));
         e.advance(b"OLDEST FEATURE\r\n");
         // Stay below the cold-packing threshold so this remains the dense
         // representation control for the packed-history test above.
@@ -2948,7 +2978,7 @@ mod tests {
     #[test]
     fn selection_and_capture_cross_packed_and_hot_history() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 1_000));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 1_000));
         e.advance(b"PACKED START\r\n");
         feed_lines(&mut e, 300);
         e.advance(b"HOT END\r\n");
@@ -2980,7 +3010,7 @@ mod tests {
     #[test]
     fn shrinking_history_releases_packed_blocks() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 1_000));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 1_000));
         feed_lines(&mut e, 300);
         e.finish_output_batch();
         assert!(e.history_metrics().packed_blocks.unwrap_or(0) > 0);
@@ -2995,7 +3025,7 @@ mod tests {
     #[test]
     fn output_generation_advances_only_with_parser_input() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 20));
         assert_eq!(e.output_generation(), 0);
         e.advance(b"hello");
         assert_eq!(e.output_generation(), 1);
@@ -3026,7 +3056,7 @@ mod tests {
 
         for sample in samples {
             let (tx, _rx) = channel();
-            let mut engine = AlacrittyEngine::new(80, 3, tx, budget_for_rows(80, 20));
+            let mut engine = open_engine(80, 3, tx, budget_for_rows(80, 20));
             engine.advance(format!("\x1b[H\x1b[2J{sample}").as_bytes());
             let row = (0..engine.retained_row_count())
                 .find(|row| engine.retained_row_text(*row).as_deref() == Some(sample))
@@ -3044,7 +3074,7 @@ mod tests {
     #[test]
     fn retained_selection_uses_visual_columns_for_mixed_cjk_text() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 4, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 4, tx, budget_for_rows(40, 20));
         engine.advance("\x1b[H\x1b[2J你好，hello.\r\nمرحبا world".as_bytes());
         let first = (0..engine.retained_row_count())
             .find(|row| engine.retained_row_text(*row).as_deref() == Some("你好，hello."))
@@ -3080,7 +3110,7 @@ mod tests {
     #[test]
     fn retained_selection_uses_linear_cells_across_hard_lines() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 5, tx, budget_for_rows(40, 20));
         engine.advance(b"\x1b[H\x1b[2J - first\r\n - second\r\n - third");
         let mut rows = Vec::new();
         engine.for_each_retained_row(&mut |row, text| {
@@ -3102,7 +3132,7 @@ mod tests {
     #[test]
     fn retained_selection_preserves_selected_indentation() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 6, tx, budget_for_rows(40, 20));
         engine.advance(
             b"\x1b[H\x1b[2J    first\r\n    second\r\n      nested\r\nprefix chosen\r\nstarts-left",
         );
@@ -3143,7 +3173,7 @@ mod tests {
     #[test]
     fn retained_selection_preserves_wide_whitespace_cells() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 4, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 4, tx, budget_for_rows(40, 20));
         engine.advance("\x1b[H\x1b[2J　first\r\n　second".as_bytes());
         let mut rows = Vec::new();
         engine.for_each_retained_row(&mut |row, text| {
@@ -3164,7 +3194,7 @@ mod tests {
     #[test]
     fn retained_selection_joins_soft_wraps_and_keeps_hard_breaks() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(5, 4, tx, budget_for_rows(5, 20));
+        let mut engine = open_engine(5, 4, tx, budget_for_rows(5, 20));
         engine.advance(b"abcdefghij\r\nnext");
 
         let mut rows = Vec::new();
@@ -3195,7 +3225,7 @@ mod tests {
     #[test]
     fn scrolled_back_still_renders_and_copies_history() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         e.advance(b"OLDEST\r\n");
         feed_lines(&mut e, 40);
 
@@ -3226,7 +3256,7 @@ mod tests {
     #[test]
     fn retained_row_visitor_stops_when_requested() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut engine = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         feed_lines(&mut engine, 40);
         let mut visited = 0usize;
 
@@ -3245,7 +3275,7 @@ mod tests {
     #[test]
     fn rows_text_dumps_full_history_oldest_first() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         feed_lines(&mut e, 40); // line0..line39; only ~6 fit the live screen
         let mut rows = Vec::new();
         e.for_each_retained_row(&mut |_index, line| rows.push(line.to_string()));
@@ -3269,7 +3299,7 @@ mod tests {
     #[test]
     fn scroll_to_lands_and_clamps() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         feed_lines(&mut e, 40);
         let hist = e.history_len();
         assert!(hist > 0, "there is history to land in");
@@ -3284,7 +3314,7 @@ mod tests {
     #[test]
     fn for_each_cell_emits_the_whole_grapheme_cluster() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 3, tx, budget_for_rows(40, 200));
+        let mut e = open_engine(40, 3, tx, budget_for_rows(40, 200));
         // 🖥️ = U+1F5A5 (desktop computer) + U+FE0F (VS16). Alacritty stores the
         // VS16 as a `zerowidth` attachment on the base cell; emitting only the
         // base char rendered a bare monochrome glyph or a tofu box.
@@ -3312,7 +3342,7 @@ mod tests {
     #[test]
     fn detection_text_ignores_scrollback_offset() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 2_000));
         // An old turn that was working, now scrolled far above the live screen.
         e.advance(b"\xE2\xA0\xB9 Thinking... (esc to interrupt)\r\n");
         feed_lines(&mut e, 40);
@@ -3352,7 +3382,7 @@ mod tests {
     #[test]
     fn non_empty_detection_reaches_prompts_above_blank_footer_rows() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(60, 8, tx, budget_for_rows(60, 2_000));
+        let mut engine = open_engine(60, 8, tx, budget_for_rows(60, 2_000));
         engine.advance(b"Hermes needs your approval\r\nEnter to confirm");
 
         assert!(
@@ -3368,7 +3398,7 @@ mod tests {
     #[test]
     fn scrollback_offset_moves_clamps_and_resets() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000)); // 5 visible rows
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000)); // 5 visible rows
         feed_lines(&mut e, 50); // 50 lines → ~45 in scrollback
 
         assert_eq!(e.scroll_offset(), 0, "starts live at the bottom");
@@ -3398,7 +3428,7 @@ mod tests {
     #[test]
     fn alt_screen_retains_bounded_capture_history_without_host_scrolling() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 20));
         e.advance(b"\x1b[?1049h"); // enter the alternate screen
         assert!(e.alt_screen());
         for i in 0..20 {
@@ -3433,7 +3463,7 @@ mod tests {
     #[test]
     fn packed_alternate_history_is_reclaimed_on_exit() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 500));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 500));
         e.advance(b"\x1b[?1049h");
         feed_lines(&mut e, 300);
         e.finish_output_batch();
@@ -3449,7 +3479,7 @@ mod tests {
     #[test]
     fn alternate_history_displaces_primary_rows_only_as_it_grows() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         feed_lines(&mut engine, 30);
         let primary_before = engine.history_len();
         assert_eq!(primary_before, 20);
@@ -3477,7 +3507,7 @@ mod tests {
     #[test]
     fn alternate_scroll_mode_is_reported() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
         // Alacritty follows the terminal default: alternate scrolling starts
         // enabled, and an application can explicitly turn it off.
         assert!(e.alternate_scroll());
@@ -3490,7 +3520,7 @@ mod tests {
     #[test]
     fn nested_keyboard_modes_are_tracked_across_config_updates() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
         assert_eq!(e.keyboard_protocol(), KeyboardProtocol::Legacy);
 
         e.advance(b"\x1b[=31u");
@@ -3539,7 +3569,7 @@ mod tests {
     #[test]
     fn mouse_tracking_modes_are_detected() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
         assert!(!e.mouse_report(), "no tracking by default");
         assert!(!e.sgr_mouse());
         // A TUI agent enabling normal + SGR mouse reporting (DECSET 1000, 1006).
@@ -3564,7 +3594,7 @@ mod tests {
     #[test]
     fn pi_fullscreen_mouse_modes_are_detected() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
 
         // Pi fullscreen enters the alternate screen, disables autowrap, and
         // enables normal, button-motion, focus, and SGR mouse reporting.
@@ -3578,7 +3608,7 @@ mod tests {
     #[test]
     fn codex_composer_region_finds_the_real_default_background_layout() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 8, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 8, tx, budget_for_rows(40, 2_000));
         // Codex leaves one blank padding row above and below its `›` prompt.
         e.advance("\x1b[2;1H› Write tests".as_bytes());
 
@@ -3596,7 +3626,7 @@ mod tests {
     #[test]
     fn claude_composer_requires_live_input_between_solid_rails() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 10, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
 
         // Claude Code 2.1.283 hides the terminal cursor while drawing its own.
@@ -3623,7 +3653,7 @@ mod tests {
     #[test]
     fn claude_composer_marks_a_typed_divider_as_ambiguous() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 10, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
         e.advance(format!("\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[4;1H{rail}\x1b[5;3Hmore input\x1b[8;1H{rail}\x1b[5;13H").as_bytes());
         assert_eq!(
@@ -3651,7 +3681,7 @@ mod tests {
     #[test]
     fn claude_composer_accepts_tall_multiline_input() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 40, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 40, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
         e.advance(format!("\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[38;1H{rail}").as_bytes());
         for cursor_row in [2, 18, 19, 35] {
@@ -3673,7 +3703,7 @@ mod tests {
     #[test]
     fn claude_composer_rejects_disconnected_stale_prompt_and_rail() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 40, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 40, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
 
         // Rows 1-3 are a completed old composer. The cursor and later rail
@@ -3694,7 +3724,7 @@ mod tests {
     #[test]
     fn opencode_composer_requires_live_cursor_and_complete_box() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 20, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 20, tx, budget_for_rows(40, 2_000));
         e.advance(b"\x1b[?1049h\x1b[2J\x1b[11;8H");
         assert!(!e.opencode_composer_ready(), "startup is blank");
 
@@ -3721,7 +3751,7 @@ mod tests {
     #[test]
     fn opencode_composer_rejects_a_short_border() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 20, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 20, tx, budget_for_rows(40, 2_000));
         e.advance("\x1b[10;5H┃\x1b[11;5H┃\x1b[12;5H┃\x1b[13;5H┃\x1b[14;5H╹▀▀\x1b[11;8H".as_bytes());
         assert!(!e.opencode_composer_ready());
     }
@@ -3729,7 +3759,7 @@ mod tests {
     #[test]
     fn opencode_composer_accepts_a_centered_box_in_a_wide_pty() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(120, 32, tx, budget_for_rows(120, 2_000));
+        let mut e = open_engine(120, 32, tx, budget_for_rows(120, 2_000));
         // Captured from OpenCode 2.0.3 at 120 columns. The prompt is centered,
         // not anchored to the first few columns of the terminal.
         for row in 18..=21 {
@@ -3745,7 +3775,7 @@ mod tests {
     #[test]
     fn opencode_composer_rejects_an_unproven_blank_edge() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 2_000));
+        let mut e = open_engine(80, 24, tx, budget_for_rows(80, 2_000));
         for row in 12..=15 {
             e.advance(format!("\x1b[{row};12H┃").as_bytes());
         }
@@ -3759,7 +3789,7 @@ mod tests {
     #[test]
     fn backend_capture_is_bounded_and_never_replays_unsafe_controls() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(30, 4, tx, budget_for_rows(30, 200));
+        let mut engine = open_engine(30, 4, tx, budget_for_rows(30, 200));
         engine.advance(b"\x1b[31mred\x1b[0m\r\n\x1b]52;c;SECRET\x1b\\safe\r\n");
 
         let ansi = engine.backend_capture(CaptureMode::Visible, 4, true, 512);
@@ -3780,7 +3810,7 @@ mod tests {
     #[test]
     fn recent_capture_joins_soft_wrapped_rows() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(5, 3, tx, budget_for_rows(5, 200));
+        let mut engine = open_engine(5, 3, tx, budget_for_rows(5, 200));
         engine.advance(b"abcdefghij\r\nnext\r\n");
         let capture = engine.backend_capture(CaptureMode::RecentUnwrapped, 3, false, 512);
         assert!(capture.text.contains("abcdefghij"), "{:?}", capture.text);
@@ -3791,7 +3821,7 @@ mod tests {
     #[test]
     fn backend_capture_cursor_tracks_normalized_visible_and_unwrapped_text() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(5, 3, tx, budget_for_rows(5, 200));
+        let mut engine = open_engine(5, 3, tx, budget_for_rows(5, 200));
         engine.advance(b"abcdefghij\r\nxy");
 
         let visible = engine.backend_capture(CaptureMode::Visible, 3, false, 512);
@@ -3816,7 +3846,7 @@ mod tests {
         );
 
         let (tx, _rx) = channel();
-        let mut wide = AlacrittyEngine::new(5, 3, tx, budget_for_rows(5, 200));
+        let mut wide = open_engine(5, 3, tx, budget_for_rows(5, 200));
         wide.advance("界".as_bytes());
         let capture = wide.backend_capture(CaptureMode::Visible, 3, false, 512);
         assert_eq!(capture.cursor_padding_cells, 0);
@@ -3826,7 +3856,7 @@ mod tests {
     #[test]
     fn recent_capture_drops_cleared_rows_below_the_live_cursor() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(20, 8, tx, budget_for_rows(20, 200));
+        let mut engine = open_engine(20, 8, tx, budget_for_rows(20, 200));
         engine.advance(b"old output\r\nmore output");
         engine.advance(b"\x1b[2J\x1b[H$ ");
 
@@ -3865,7 +3895,7 @@ mod tests {
             out
         }
         let (tx, rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 10, tx, 64 * 1024);
+        let mut e = open_engine(20, 10, tx, 64 * 1024);
         e.set_runtime_cell_pixels(1, 1);
         let mut bad = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         bad.extend(u32::MAX.to_be_bytes());
@@ -3887,7 +3917,7 @@ mod tests {
     #[test]
     fn kitty_tall_placement_scrolls_its_entire_height_before_text() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
         e.advance(&kitty_command("c=1,r=10"));
         e.advance(b"after");
         let p = e.kitty_visible_placements(10, 10);
@@ -3904,7 +3934,7 @@ mod tests {
     fn kitty_scroll_region_and_c1_preserve_cursor_policy() {
         for origin in [false, true] {
             let (tx, _rx) = channel();
-            let mut e = AlacrittyEngine::new(20, 6, tx, 64 * 1024);
+            let mut e = open_engine(20, 6, tx, 64 * 1024);
             e.advance(b"[2;5r");
             if origin {
                 e.advance(b"[?6h");
@@ -3923,7 +3953,7 @@ mod tests {
     fn kitty_nested_bsu_keeps_graphics_and_cursor_order_across_reads() {
         for split in 0..=BSU.len() {
             let (tx, _rx) = channel();
-            let mut e = AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+            let mut e = open_engine(20, 5, tx, 64 * 1024);
             e.advance(BSU);
             e.advance(&BSU[..split]);
             let mut rest = BSU[split..].to_vec();
@@ -3948,7 +3978,7 @@ mod tests {
     #[test]
     fn kitty_crop_and_sync_query_use_effective_state() {
         let (tx, rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 8, tx, 64 * 1024);
+        let mut e = open_engine(20, 8, tx, 64 * 1024);
         e.set_runtime_cell_pixels(10, 10);
         e.advance(BSU);
         e.advance(b"\x1b_Ga=q,i=3;AAAA\x1b\\");
@@ -3970,7 +4000,7 @@ mod tests {
     #[test]
     fn kitty_visible_delete_preserves_scrollback_and_retransmit_unplaces() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
         e.advance(&kitty_command("c=1,r=1,C=1"));
         e.advance(b"\n\n\n\n\n");
         e.advance(b"\x1b_Ga=p,i=4,c=1,r=1,C=1,q=2;\x1b\\");
@@ -3994,7 +4024,7 @@ mod tests {
         for old in [(0, 0), (20, 20)] {
             let cells = crate::terminal::kitty_graphics::current_runtime_cells();
             let (tx, _rx) = channel();
-            let mut e = AlacrittyEngine::new(20, 8, tx, 64 * 1024);
+            let mut e = open_engine(20, 8, tx, 64 * 1024);
             e.set_runtime_cell_pixels(old.0, old.1);
             // Simulate the worker waiting after creating an engine but before
             // the app accepts it. It already shares the foreground source.
@@ -4018,7 +4048,7 @@ mod tests {
     #[test]
     fn kitty_reflow_resolves_dependent_temporary_anchors() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(24, 8, tx, 64 * 1024);
+        let mut e = open_engine(24, 8, tx, 64 * 1024);
         e.advance(b"abcdefghijklmnopqrst");
         e.advance(&kitty_command("c=1,r=1,C=1"));
         e.advance(b"uvwx");
@@ -4035,7 +4065,7 @@ mod tests {
         // path as well as the newly allocated row path.
         for tail in ["", "Q"] {
             let (tx, _rx) = channel();
-            let mut e = AlacrittyEngine::new(12, 8, tx, 64 * 1024);
+            let mut e = open_engine(12, 8, tx, 64 * 1024);
             e.advance(b"abcdefg");
             e.advance(&kitty_command("c=1,r=1,C=1"));
             e.advance(format!("界xyz{tail}").as_bytes());
@@ -4052,7 +4082,7 @@ mod tests {
     #[test]
     fn kitty_grow_wide_boundary_keeps_unmoved_anchor_column() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(8, 8, tx, 64 * 1024);
+        let mut e = open_engine(8, 8, tx, 64 * 1024);
         e.advance(b"abcdefghX");
         e.advance(&kitty_command("c=1,r=1,C=1"));
         e.advance("界yz".as_bytes());
@@ -4065,7 +4095,7 @@ mod tests {
     #[test]
     fn kitty_unfinished_sync_uses_vte_deadline_without_more_output() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
         assert!(e.output_deadline().is_none());
         e.advance(b"\x1b[?2026h\x1b[3;4Hprompt");
         assert!(!e.screen_rows().join("").contains("prompt"));
@@ -4084,7 +4114,7 @@ mod tests {
     #[test]
     fn kitty_sync_hold_bounds_payload_and_zero_payload_commands() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
         e.advance(b"\x1b[?2026h\x1b[3;4H");
         for _ in 0..20_000 {
             e.advance(b"\x1b_Ga=d,q=2;\x1b\\");
@@ -4103,7 +4133,7 @@ mod tests {
     #[test]
     fn kitty_sync_hold_counts_payload_metadata_and_preserves_order() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
         e.advance(b"\x1b[?2026h\x1b[3;4H");
         let mut command = b"\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,C=1;".to_vec();
         command.extend(std::iter::repeat_n(b'A', SYNC_HOLD_LIMIT * 2));
@@ -4127,7 +4157,7 @@ mod tests {
     #[test]
     fn kitty_gc_never_commits_a_scan_across_scroll() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, 8 * 1024 * 1024);
+        let mut e = open_engine(20, 5, tx, 8 * 1024 * 1024);
         e.advance(&vec![b'\n'; 400]);
         // Put an anchor just past the first bounded scan step in retained history.
         let anchor_line = e.term.grid().topmost_line().0 + 130;
@@ -4160,7 +4190,7 @@ mod tests {
     #[test]
     fn pi_sync_frame_cursor_follows_final_cup_not_row_tail() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 4, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 4, tx, budget_for_rows(20, 20));
         // Row 0 full of x (last cell col 19). Row 1: "> " + reverse space + pad.
         // Then CUP to row 1 col 2 (1-based 2;3) and hide — Pi marker after prompt.
         e.advance(
@@ -4190,7 +4220,7 @@ mod tests {
     #[test]
     fn pi_sync_frame_without_closing_esu_does_not_apply_row_writes() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 4, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 4, tx, budget_for_rows(20, 20));
         e.advance(b"\x1b[2;3H\x1b[?25h");
         let before = e.cursor();
         e.advance(b"\x1b[?2026h\x1b[1;1H\x1b[2Kxxxxxxxxxxxxxxxxxxxx");
@@ -4205,7 +4235,7 @@ mod tests {
     #[test]
     fn pi_cursor_marker_apc_is_not_a_grid_cell() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 3, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 3, tx, budget_for_rows(20, 20));
         e.advance(b"> \x1b_pi:c\x07\x1b[7m \x1b[27mhi");
         let text = e.visible_rows().join("");
         assert!(
@@ -4223,7 +4253,7 @@ mod tests {
         assert_eq!(reversed[0].1, 2);
     }
 
-    fn appearance_engine(
+    fn appearance_open_engine(
         background: [u8; 3],
         scheme: ColorScheme,
     ) -> (AlacrittyEngine, std::sync::mpsc::Receiver<InputAction>) {
@@ -4249,7 +4279,7 @@ mod tests {
     #[test]
     fn osc11_query_replies_with_theme_background_for_bel_and_st() {
         let bg = [0x1e, 0x20, 0x30];
-        let (mut engine, rx) = appearance_engine(bg, ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine(bg, ColorScheme::Dark);
         engine.advance(b"\x1b]11;?\x07");
         let bel = recv_bytes(&rx);
         assert_eq!(bel, b"\x1b]11;rgb:1e1e/2020/3030\x07");
@@ -4264,7 +4294,7 @@ mod tests {
 
     #[test]
     fn osc11_set_color_does_not_reply_or_print_the_payload() {
-        let (mut engine, rx) = appearance_engine([0x11, 0x22, 0x33], ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine([0x11, 0x22, 0x33], ColorScheme::Dark);
         engine.advance(b"\x1b]11;rgb:aa/bb/cc\x07hello");
         assert!(
             rx.try_recv().is_err(),
@@ -4275,7 +4305,7 @@ mod tests {
 
     #[test]
     fn mode_2031_queries_and_notifications_follow_engine_appearance() {
-        let (mut engine, rx) = appearance_engine([0x1e, 0x20, 0x30], ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine([0x1e, 0x20, 0x30], ColorScheme::Dark);
 
         engine.advance(b"\x1b[?2031$p\x1b[?996n");
         assert_eq!(recv_bytes(&rx), b"\x1b[?2031;2$y");
@@ -4312,7 +4342,7 @@ mod tests {
             palette,
             palette_mask: 1 << 1,
         };
-        let (mut engine, rx) = appearance_engine(host.bg, ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine(host.bg, ColorScheme::Dark);
         engine.set_appearance(PaneAppearance::from_terminal_colors(&host));
         engine.advance(b"\x1b[?2031h");
         assert!(
@@ -4400,7 +4430,7 @@ mod tests {
             palette,
             palette_mask: 1 << 1,
         };
-        let (mut engine, rx) = appearance_engine(host.bg, ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine(host.bg, ColorScheme::Dark);
         engine.set_appearance(PaneAppearance::from_terminal_colors(&host));
 
         assert_eq!(parse_hash_rgb("#000000"), Some([0, 0, 0]));
@@ -4490,7 +4520,7 @@ mod tests {
 
     #[test]
     fn clearing_host_appearance_keeps_child_default_colors() {
-        let (mut engine, rx) = appearance_engine([0x11, 0x11, 0x11], ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine([0x11, 0x11, 0x11], ColorScheme::Dark);
         engine.advance(b"\x1b]10;rgb:aa/bb/cc\x07\x1b]11;rgb:01/02/03\x07");
         engine.set_appearance(PaneAppearance {
             background: [0x1e, 0x20, 0x30],
@@ -4506,7 +4536,7 @@ mod tests {
     #[test]
     fn osc7501_reports_are_coalesced_and_query_echoes_terminator() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(
             b"\x1b]7501;state=working:app=build:progress=40\x07\x1b]7501;state=done:app=build\x1b\\",
         );
@@ -4526,7 +4556,7 @@ mod tests {
     #[test]
     fn osc7501_prompt_and_invalid_control_clear_transient_state() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=working\x07");
         assert!(engine.take_pending_program_status().is_some());
         engine.advance(b"\x1b]133;A\x07");
@@ -4541,7 +4571,7 @@ mod tests {
     #[test]
     fn osc7501_snapshot_reduces_bursts_without_losing_clears() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         for i in 0..256 {
             engine.advance(format!("\x1b]7501;state=working:id=worker/{i}\x07").as_bytes());
         }
@@ -4563,7 +4593,7 @@ mod tests {
     #[test]
     fn osc7501_non_utf8_ids_cannot_clear_root() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=working\x07");
         engine.take_pending_program_status();
         engine.advance(b"\x1b]7501;state=clear:id=\xff\x07");
@@ -4582,7 +4612,7 @@ mod tests {
     fn osc7501_reset_prompt_alternate_and_exit_lifetimes() {
         use crate::terminal::program_status::ProgramState;
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=done:id=result\x07\x1b]7501;state=blocked:id=work\x07");
         engine.take_pending_program_status();
         engine.advance(b"\x1b[?1049h\x1b[?1049l\x1b[!p");
@@ -4608,7 +4638,7 @@ mod tests {
     fn osc7501_wire_limits_fragmentation_and_control_pairs() {
         use crate::terminal::program_status::ProgramState;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=done\x1b");
         assert!(engine.take_pending_program_status().is_none());
         engine.advance(b"\\");
@@ -4651,7 +4681,7 @@ mod tests {
     #[test]
     fn osc7501_command_start_discards_only_previous_command_results() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=done:id=old\x07\x1b]133;A\x07\x1b]7501;state=error:id=fresh\x07\x1b]133;C\x07");
         let store = engine.take_pending_program_status().unwrap();
         assert_eq!(store.records().count(), 1);
@@ -4663,7 +4693,7 @@ mod tests {
     #[test]
     fn osc52_large_clipboard_is_not_limited_by_osc7501() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         let text = "clipboard".repeat(1000);
         let sequence = format!("\x1b]52;c;{}\x07", crate::base64_encode(text.as_bytes()));
         engine.advance(sequence.as_bytes());
@@ -4676,7 +4706,7 @@ mod tests {
     #[test]
     fn osc52_store_forwards_clipboard_text() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]52;c;aGVsbG8tb3NjNTI=\x07");
         assert_eq!(
             engine.take_pending_clipboard().as_deref(),
@@ -4688,7 +4718,7 @@ mod tests {
     #[test]
     fn decscusr_and_osc12_reach_the_host_cursor_without_moving_it() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         engine.advance(b"hi");
         assert!(!engine.cursor().appearance.explicit);
         engine.advance(b"\x1b[5 q\x1b]12;#ffffff\x1b\\");
@@ -4704,7 +4734,7 @@ mod tests {
     #[test]
     fn explicit_steady_block_is_distinct_from_an_unset_cursor() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         let unset = engine.cursor();
         assert!(!unset.appearance.explicit);
         assert_eq!(unset.appearance.shape, super::CursorShape::Block);
@@ -4720,7 +4750,7 @@ mod tests {
     #[test]
     fn blinking_cursor_query_does_not_request_a_style() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         engine.advance(b"hi");
         let before = engine.cursor();
         engine.advance(b"\x1b[?12$p");

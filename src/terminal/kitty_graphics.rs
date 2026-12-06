@@ -32,6 +32,10 @@ pub(crate) const GRAPHICS_TEMP_ANCHOR: u64 = 1 << 62;
 thread_local! {
     static HOST_DRAW: RefCell<Arc<AtomicBool>> =
         RefCell::new(Arc::new(AtomicBool::new(false)));
+    // Unit tests parse graphics unless an app installs its own flag. An app
+    // flag follows `config.kitty_graphics`, which is off by default.
+    static KITTY_PIPELINE: RefCell<Arc<AtomicBool>> =
+        RefCell::new(Arc::new(AtomicBool::new(true)));
     static RUNTIME_CELLS: RefCell<Arc<RuntimeCells>> = RefCell::new(Arc::new(RuntimeCells::default()));
 }
 
@@ -80,6 +84,55 @@ pub(crate) fn current_runtime_cells() -> (u16, u16) {
 
 pub(crate) fn current_host_draw() -> Arc<AtomicBool> {
     HOST_DRAW.with(|slot| slot.borrow().clone())
+}
+
+/// Engines created on this thread share the server's Kitty-graphics switch.
+pub(crate) fn install_kitty_pipeline(flag: Arc<AtomicBool>) {
+    KITTY_PIPELINE.with(|slot| *slot.borrow_mut() = flag);
+}
+
+pub(crate) fn current_kitty_pipeline() -> Arc<AtomicBool> {
+    KITTY_PIPELINE.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn set_kitty_pipeline(enabled: bool) {
+    current_kitty_pipeline().store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// One scan. The slow path is only for a Kitty command, a synchronized-output
+/// marker, or the Kitty placeholder's UTF-8 lead byte.
+pub(crate) fn chunk_needs_graphics_path(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            let rest = &bytes[index + 1..];
+            if rest.starts_with(b"_G") || rest.starts_with(b"[?2026") {
+                return true;
+            }
+        } else if bytes[index] == 0xF4 {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Bytes at the end of a chunk that might be the start of a marker finished
+/// by the next read. The full markers themselves are handled above.
+pub(crate) fn trailing_graphics_prefix(bytes: &[u8]) -> usize {
+    const MARKERS: [&[u8]; 2] = [b"\x1b_G", b"\x1b[?2026"];
+    let max = bytes.len().min(6);
+    for len in (1..=max).rev() {
+        let suffix = &bytes[bytes.len() - len..];
+        if MARKERS
+            .iter()
+            .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
+        {
+            return len;
+        }
+    }
+    0
 }
 
 /// `CSI 16 t` measures cell pixels. It is not a graphics capability query and
@@ -1234,6 +1287,10 @@ pub(crate) struct HostGraphicsCache {
 impl HostGraphicsCache {
     pub(crate) fn request_replay(&mut self) {
         self.replay = true;
+    }
+
+    pub(crate) fn host_has_pixels(&self) -> bool {
+        !self.images.is_empty() || !self.placements.is_empty()
     }
 
     /// Drop every upload and delete those images from the host. Used when the
