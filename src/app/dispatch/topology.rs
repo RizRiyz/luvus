@@ -963,7 +963,7 @@ impl App {
             {
                 Some(i) => {
                     self.forget_closed_workspace_path(&path);
-                    if focus {
+                    if focus && !self.workspaces[i].tabs.is_empty() {
                         self.active_ws = i;
                     }
                 }
@@ -993,7 +993,8 @@ impl App {
         let _ = (method, p);
         {
             if let Some(i) = self.optional_socket_workspace(p)? {
-                if i < self.workspaces.len() {
+                // A workspace without tabs has no layout to render.
+                if self.workspaces.get(i).is_some_and(|ws| !ws.tabs.is_empty()) {
                     self.active_ws = i;
                 }
             }

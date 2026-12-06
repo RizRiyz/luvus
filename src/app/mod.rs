@@ -9756,11 +9756,16 @@ impl App {
 
     fn cycle_workspace(&mut self, delta: isize) {
         let n = self.workspaces.len() as isize;
-        if n > 0 {
-            let workspace = (((self.active_ws as isize + delta) % n + n) % n) as usize;
-            let tab = self.workspaces[workspace].active_tab;
-            let pane = self.workspaces[workspace].tabs[tab].layout.focus;
-            self.focus_pane_global(pane);
+        let mut workspace = self.active_ws as isize;
+        // Skip workspaces without tabs: they have no pane to focus.
+        for _ in 0..n {
+            workspace = ((workspace + delta) % n + n) % n;
+            let ws = &self.workspaces[workspace as usize];
+            if let Some(tab) = ws.tabs.get(ws.active_tab) {
+                let pane = tab.layout.focus;
+                self.focus_pane_global(pane);
+                return;
+            }
         }
     }
 
@@ -18175,6 +18180,66 @@ fi
         );
         assert_eq!(app.active_ws, opened, "focus lands on the existing node");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Selecting a workspace without tabs used to make the next frame index an
+    /// empty tab list and panic. Clicks, cycling and the API now skip it.
+    #[test]
+    fn workspace_without_tabs_cannot_be_selected() {
+        let _env = crate::persist::test_env("workspace-without-tabs");
+        use crate::event::AppEvent;
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        assert!(app.create_workspace_at(std::env::temp_dir()));
+        app.workspaces.push(Workspace {
+            id: crate::ids::public_id("workspace"),
+            name: "empty".into(),
+            cwd: std::env::current_dir().unwrap().join("src"),
+            branch: None,
+            git_ahead_behind: None,
+            pinned: false,
+            worktree: None,
+            tabs: vec![],
+            active_tab: 0,
+        });
+        let empty = app.workspaces.len() - 1;
+        app.active_ws = 0;
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let row = app
+            .ws_rects
+            .iter()
+            .find(|(index, _)| *index == empty)
+            .map(|(_, rect)| *rect)
+            .expect("the empty workspace row is visible");
+        app.handle_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 1,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.active_ws, 0, "clicking the empty row keeps focus");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        app.active_ws = 1;
+        app.cycle_workspace(1);
+        assert_eq!(app.active_ws, 0, "next workspace skips the empty one");
+        app.cycle_workspace(-1);
+        assert_eq!(app.active_ws, 1, "previous workspace skips the empty one");
+
+        let id = app.workspaces[empty].id.clone();
+        app.dispatch("workspace.focus", &serde_json::json!({"workspace_id": id}))
+            .unwrap();
+        assert_eq!(app.active_ws, 1, "workspace.focus ignores the empty one");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
     }
 
     /// The reported bug: a relocated WORKSPACES dock's rows opened files instead

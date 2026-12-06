@@ -3473,7 +3473,11 @@ impl App {
             }
             self.sidebar_focus = None;
             let tab = self.workspaces[i].active_tab;
-            let pane = self.workspaces[i].tabs[tab].layout.focus;
+            // A workspace without tabs has no pane to focus. Selecting it would
+            // leave the active layout empty, so the click does nothing.
+            let Some(pane) = self.workspaces[i].tabs.get(tab).map(|tab| tab.layout.focus) else {
+                return;
+            };
             self.focus_location(i, tab, pane);
             return;
         }
