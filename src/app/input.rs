@@ -583,6 +583,7 @@ impl App {
                 {
                     self.sync_program_status(id, store);
                 }
+                self.request_program_status_cleanup_scan(id);
                 return false; // detection decides which rendered consumers changed
             }
             AppEvent::IoCompleted(completion) => {
@@ -1024,19 +1025,7 @@ impl App {
                     self.runtime_cwd_dirty_panes.insert(id);
                 }
                 self.runtime_proc_dirty = true;
-                // Detached servers scan only on demand. An interrupted OSC 7501
-                // reporter never sends its clear, so its output (including the
-                // shell prompt that follows its exit) requests the same
-                // throttled scan that attached clients get from output.
-                if !self.runtime_clients_attached
-                    && self
-                        .status
-                        .get(&id)
-                        .and_then(|status| status.program_status.as_ref())
-                        .is_some_and(|store| store.has_current_reports())
-                {
-                    self.proc_scan_requested = true;
-                }
+                self.request_program_status_cleanup_scan(id);
                 // A parked `wait.output` for this pane just got new output to
                 // test against — resolve it on the same wake (docs/81).
                 self.check_output_waits(id);
