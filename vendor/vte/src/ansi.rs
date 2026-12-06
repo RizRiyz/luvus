@@ -291,6 +291,12 @@ impl<T: Timeout> Processor<T> {
         Self::default()
     }
 
+    /// Whether input can be handed to an external stream processor without
+    /// splitting an escape sequence, codepoint, or synchronized update.
+    pub fn is_ground(&self) -> bool {
+        !self.state.sync_state.timeout.pending_timeout() && self.parser.is_ground()
+    }
+
     /// Synchronized update timeout.
     pub fn sync_timeout(&self) -> &T {
         &self.state.sync_state.timeout

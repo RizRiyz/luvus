@@ -2061,11 +2061,8 @@ fn render_client(
             protocol::HostCursorStyle::from_appearance(cursor_style),
         );
         frame.hyperlinks = protocol::frame_hyperlinks(&frame, &client.retained_hyperlinks);
-        frame.graphics = graphics;
         client.last_frame = Some(frame.clone());
-        if let Some(stored) = client.last_frame.as_mut() {
-            stored.graphics.clear();
-        }
+        frame.graphics = graphics;
         Some(ServerMessage::Frame(frame))
     } else {
         let previous = client.last_frame.as_mut().expect("frame baseline exists");
@@ -4048,6 +4045,7 @@ mod tests {
             .sender
             .frame_pending
             .store(false, Ordering::Release);
+        clients.get_mut(&1).unwrap().force_full = true;
         assert!(super::render_clients(
             &mut app,
             &mut clients,
@@ -4059,9 +4057,13 @@ mod tests {
         ));
         let shown = match rx.recv().unwrap() {
             ServerMessage::Frame(frame) => frame.graphics,
-            ServerMessage::FrameDiff(diff) => diff.graphics,
-            _ => panic!("expected a frame"),
+            _ => panic!("expected a full frame"),
         };
+        assert_eq!(
+            clients[&1].last_frame.as_ref().unwrap().graphics.capacity(),
+            0,
+            "full-frame text baseline must not retain upload allocation"
+        );
         assert!(
             String::from_utf8_lossy(&shown).contains("a=t"),
             "enabling the setting uploads the retained image"

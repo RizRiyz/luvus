@@ -3342,7 +3342,7 @@ pub struct App {
     /// and the foreground display has answered OK with a real cell size.
     pub(crate) host_draw: Arc<std::sync::atomic::AtomicBool>,
     /// `config.kitty_graphics`. Off skips the graphics parser entirely.
-    kitty_pipeline: Arc<std::sync::atomic::AtomicBool>,
+    kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
     /// The foreground display can draw, independent of `config.kitty_graphics`.
     host_graphics_ready: bool,
     /// Current foreground cell pair, shared before a worker starts its PTY.
@@ -3521,7 +3521,9 @@ impl App {
         let config = crate::config::load();
         let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
         crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
-        let kitty_pipeline = Arc::new(std::sync::atomic::AtomicBool::new(config.kitty_graphics));
+        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
+            config.kitty_graphics,
+        ));
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
@@ -3986,7 +3988,9 @@ impl App {
         let config = crate::config::load();
         let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
         crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
-        let kitty_pipeline = Arc::new(std::sync::atomic::AtomicBool::new(config.kitty_graphics));
+        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
+            config.kitty_graphics,
+        ));
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
@@ -6129,10 +6133,7 @@ impl App {
     }
 
     pub(crate) fn refresh_host_draw(&self) {
-        self.kitty_pipeline.store(
-            self.config.kitty_graphics,
-            std::sync::atomic::Ordering::Release,
-        );
+        self.kitty_pipeline.set(self.config.kitty_graphics);
         self.host_draw.store(
             self.host_graphics_ready && self.config.kitty_graphics,
             std::sync::atomic::Ordering::Release,

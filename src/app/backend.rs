@@ -801,6 +801,7 @@ impl App {
         let history_budget = self.config.scrollback_bytes();
         let appearance = self.pane_appearance;
         let host_draw = self.host_draw.clone();
+        let kitty_pipeline = self.kitty_pipeline.clone();
         let runtime_cells = self.runtime_cells.clone();
         let app_tx = self.app_tx.clone();
         let event_tx = self.app_tx.clone();
@@ -811,6 +812,7 @@ impl App {
             .collect::<Vec<_>>();
         std::thread::spawn(move || {
             crate::terminal::kitty_graphics::install_host_draw(host_draw);
+            crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline);
             crate::terminal::kitty_graphics::install_runtime_source(runtime_cells);
             let canonical = std::fs::canonicalize(&cwd)
                 .map_err(|_| "cwd does not exist or cannot be resolved".to_string())
@@ -1771,16 +1773,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn backend_worker_uses_current_geometry_before_app_accept() {
+    fn backend_worker_uses_current_geometry_and_kitty_setting_before_app_accept() {
         let _env = crate::persist::test_env("backend-current-geometry");
-        for old in [(0, 0), (20, 20)] {
+        for (old, enabled) in [((0, 0), true), ((20, 20), true), ((0, 0), false)] {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut app = App::new(80, 24, tx).unwrap();
+            app.config.kitty_graphics = enabled;
+            app.refresh_host_draw();
             app.set_client_cell_pixels(old.0, old.1);
             let (reply, _response) = std::sync::mpsc::channel();
             let payload = format!("{}=", "A".repeat(1067));
-            let script =
-                format!("printf '\\033_Ga=T,f=32,s=20,v=10,i=5,q=2;{payload}\\033\\\\'; sleep 10");
+            // A second upload is gated by input so the live worker can observe
+            // a setting flip without ever being inserted into app.panes.
+            let script = format!(
+                "printf '\\033_Ga=T,f=32,s=20,v=10,i=5,q=2;{payload}\\033\\\\A'; read -r line; printf '\\033[H\\033_Ga=T,f=32,s=20,v=10,i=6,q=2;{payload}\\033\\\\B'; sleep 10"
+            );
             app.start_backend_create(ApiRequest {
                 id: "geometry-race".into(),
                 method: "terminal.backend.create".into(),
@@ -1811,17 +1818,31 @@ mod tests {
                 }
             };
             // Do not accept Ready: the PTY is live while absent from app.panes.
-            loop {
-                if pane.engine.lock().unwrap().cursor().x == 2 {
-                    break;
+            for (marker, graphics_enabled) in [('A', enabled), ('B', !enabled)] {
+                loop {
+                    let engine = pane.engine.lock().unwrap();
+                    if engine.screen_rows().join("").contains(marker) {
+                        let cursor = engine.cursor();
+                        assert_eq!(
+                            (cursor.x, cursor.y),
+                            if graphics_enabled { (3, 1) } else { (1, 0) }
+                        );
+                        assert_eq!(
+                            engine.retained_kitty_images().len(),
+                            usize::from(marker == 'B' || enabled)
+                        );
+                        break;
+                    }
+                    drop(engine);
+                    assert!(Instant::now() < deadline, "pre-accept PTY output timed out");
+                    let _ = rx.recv_timeout(Duration::from_millis(10));
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "pre-accept PTY used stale geometry"
-                );
-                let _ = rx.recv_timeout(Duration::from_millis(10));
+                if marker == 'A' {
+                    app.config.kitty_graphics = !enabled;
+                    app.refresh_host_draw();
+                    pane.send(b"\n");
+                }
             }
-            assert_eq!(pane.engine.lock().unwrap().cursor().y, 1);
             drop(pane);
         }
     }

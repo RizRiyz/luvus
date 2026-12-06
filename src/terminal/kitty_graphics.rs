@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const PLACEHOLDER: &[u8] = &[0xF4, 0x8E, 0xBB, 0xAE];
@@ -34,8 +34,8 @@ thread_local! {
         RefCell::new(Arc::new(AtomicBool::new(false)));
     // Unit tests parse graphics unless an app installs its own flag. An app
     // flag follows `config.kitty_graphics`, which is off by default.
-    static KITTY_PIPELINE: RefCell<Arc<AtomicBool>> =
-        RefCell::new(Arc::new(AtomicBool::new(true)));
+    static KITTY_PIPELINE: RefCell<Arc<KittyPipeline>> =
+        RefCell::new(Arc::new(KittyPipeline::new(cfg!(test))));
     static RUNTIME_CELLS: RefCell<Arc<RuntimeCells>> = RefCell::new(Arc::new(RuntimeCells::default()));
 }
 
@@ -86,18 +86,40 @@ pub(crate) fn current_host_draw() -> Arc<AtomicBool> {
     HOST_DRAW.with(|slot| slot.borrow().clone())
 }
 
+/// The low bit is the setting; the remaining bits fence partial transfers even
+/// when the setting flips twice between reads. Unchanged refreshes are free.
+pub(crate) struct KittyPipeline(AtomicU64);
+
+impl KittyPipeline {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(AtomicU64::new(u64::from(enabled)))
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, enabled: bool) {
+        // Only the app event loop writes the shared setting.
+        let previous = self.0.load(Ordering::Relaxed);
+        if (previous & 1 != 0) != enabled {
+            self.0.store(previous.wrapping_add(1), Ordering::Release);
+        }
+    }
+}
+
 /// Engines created on this thread share the server's Kitty-graphics switch.
-pub(crate) fn install_kitty_pipeline(flag: Arc<AtomicBool>) {
+pub(crate) fn install_kitty_pipeline(flag: Arc<KittyPipeline>) {
     KITTY_PIPELINE.with(|slot| *slot.borrow_mut() = flag);
 }
 
-pub(crate) fn current_kitty_pipeline() -> Arc<AtomicBool> {
+pub(crate) fn current_kitty_pipeline() -> Arc<KittyPipeline> {
     KITTY_PIPELINE.with(|slot| slot.borrow().clone())
 }
 
 #[cfg(test)]
 pub(crate) fn set_kitty_pipeline(enabled: bool) {
-    current_kitty_pipeline().store(enabled, std::sync::atomic::Ordering::Release);
+    current_kitty_pipeline().set(enabled);
 }
 
 /// One scan. The slow path is only for a Kitty command, a synchronized-output
@@ -394,6 +416,13 @@ impl PaneGraphics {
 
     pub(crate) fn parser_holds_text(&self) -> bool {
         self.parser.holds_text()
+    }
+
+    /// Drop unfinished uploads and return only plain bytes and escape framing
+    /// needed to resume VTE, never the captured image payload.
+    pub(crate) fn abandon_stream(&mut self) -> Vec<u8> {
+        self.pending = None;
+        self.parser.abandon_stream()
     }
 
     pub(crate) fn retained_images(&self) -> Vec<(u32, u64)> {

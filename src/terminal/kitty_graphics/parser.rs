@@ -72,6 +72,18 @@ impl GraphicsParser {
         self.state == ParseState::Ground && self.pending.is_empty()
     }
 
+    pub(super) fn abandon_stream(&mut self) -> Vec<u8> {
+        let mut plain = std::mem::take(&mut self.plain_carry);
+        plain.extend_from_slice(match self.state {
+            ParseState::Ground => b"",
+            ParseState::Esc => b"\x1b",
+            ParseState::Apc | ParseState::Kitty | ParseState::Overflow => b"\x1b_",
+            ParseState::KittyEsc | ParseState::OverflowEsc => b"\x1b_\x1b",
+        });
+        *self = Self::default();
+        plain
+    }
+
     pub(crate) fn drain(&mut self, input: &[u8]) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         let mut plain = std::mem::take(&mut self.plain_carry);

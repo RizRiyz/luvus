@@ -275,7 +275,10 @@ pub struct AlacrittyEngine {
     damage_rows: Vec<DamageRow>,
     graphics: crate::terminal::kitty_graphics::PaneGraphics,
     host_draw: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    kitty_pipeline: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
+    kitty_generation: u64,
+    /// VTE owns a partial escape/codepoint or sync that began before enable.
+    kitty_handoff: bool,
     runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     /// Bytes and graphics commands held until CSI ?2026 l, in arrival order.
     sync_hold: Option<Vec<HeldPiece>>,
@@ -354,6 +357,8 @@ impl AlacrittyEngine {
         };
         let mut term = Term::new(config, &dims, proxy);
         term.set_deferred_history_maintenance(true);
+        let kitty_pipeline = crate::terminal::kitty_graphics::current_kitty_pipeline();
+        let kitty_generation = kitty_pipeline.generation();
         AlacrittyEngine {
             term,
             parser: Processor::new(),
@@ -372,7 +377,9 @@ impl AlacrittyEngine {
             damage_rows: Vec::new(),
             graphics: crate::terminal::kitty_graphics::PaneGraphics::default(),
             host_draw: crate::terminal::kitty_graphics::current_host_draw(),
-            kitty_pipeline: crate::terminal::kitty_graphics::current_kitty_pipeline(),
+            kitty_pipeline,
+            kitty_generation,
+            kitty_handoff: false,
             runtime_cells: crate::terminal::kitty_graphics::runtime_source(),
             sync_hold: None,
             sync_held_bytes: 0,
@@ -636,10 +643,8 @@ impl VtEngine for AlacrittyEngine {
         self.history_maintenance_cursors = [0; 2];
         self.history_maintenance_pending = true;
         self.history_metrics_cache.set(None);
-        if self
-            .kitty_pipeline
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        self.reconcile_kitty_pipeline();
+        if self.kitty_generation & 1 != 0 {
             self.ingest_child_output(bytes);
         } else {
             self.parser.advance(&mut self.term, bytes);
@@ -687,6 +692,7 @@ impl VtEngine for AlacrittyEngine {
         // commands ordered beside text; it does not own a second timer.
         self.gc_active = false;
         self.gc_live.clear();
+        self.reconcile_kitty_pipeline();
         self.flush_sync(false);
         self.history_maintenance_pending = true;
         self.output_generation = self.output_generation.wrapping_add(1);
@@ -1867,7 +1873,32 @@ impl VtEngine for AlacrittyEngine {
 }
 
 impl AlacrittyEngine {
-    fn ingest_child_output(&mut self, bytes: &[u8]) {
+    fn reconcile_kitty_pipeline(&mut self) {
+        let generation = self.kitty_pipeline.generation();
+        if generation == self.kitty_generation {
+            return;
+        }
+        self.kitty_generation = generation;
+        self.gc_active = false;
+        self.gc_live.clear();
+        // Leave VTE's existing sync deadline armed. Hand the held text to its
+        // buffer, but drop commands from the previous setting generation.
+        if let Some(held) = self.sync_hold.take() {
+            self.sync_held_bytes = 0;
+            for piece in held {
+                if let HeldPiece::Plain(bytes) = piece {
+                    self.feed_terminal(&bytes);
+                }
+            }
+        }
+        let prefix = std::mem::take(&mut self.plain_prefix);
+        self.feed_terminal(&prefix);
+        let pending = self.graphics.abandon_stream();
+        self.feed_terminal(&pending);
+        self.kitty_handoff = !self.parser.is_ground();
+    }
+
+    fn ingest_child_output(&mut self, mut bytes: &[u8]) {
         // A later read can move rows. Drop an in-progress anchor scan first.
         self.gc_active = false;
         self.gc_live.clear();
@@ -1876,6 +1907,25 @@ impl AlacrittyEngine {
             .is_some_and(|at| std::time::Instant::now() >= at)
         {
             let _ = self.expire_output(std::time::Instant::now());
+            // Expiry also reconciles the setting in case it changed since
+            // advance loaded the generation.
+            if self.kitty_generation & 1 == 0 {
+                self.parser.advance(&mut self.term, bytes);
+                return;
+            }
+        }
+        // A sync or partial VT sequence that started while disabled must
+        // finish in VTE. Resume graphics processing at the first ground
+        // boundary, including in the middle of this read.
+        if self.kitty_handoff {
+            while !self.parser.is_ground() {
+                let Some((byte, rest)) = bytes.split_first() else {
+                    return;
+                };
+                self.feed_terminal(std::slice::from_ref(byte));
+                bytes = rest;
+            }
+            self.kitty_handoff = false;
         }
         if self.sync_hold.is_none()
             && self.plain_prefix.is_empty()
@@ -1884,8 +1934,15 @@ impl AlacrittyEngine {
         {
             let tail = crate::terminal::kitty_graphics::trailing_graphics_prefix(bytes);
             self.feed_terminal(&bytes[..bytes.len() - tail]);
-            self.plain_prefix
-                .extend_from_slice(&bytes[bytes.len() - tail..]);
+            let suffix = &bytes[bytes.len() - tail..];
+            if matches!(suffix, b"\x1b" | b"\x1b_") {
+                // The undecided APC introducer belongs to GraphicsParser,
+                // not the downstream sync-marker scanner.
+                let events = self.graphics.drain(suffix);
+                debug_assert!(events.is_empty());
+            } else {
+                self.plain_prefix.extend_from_slice(suffix);
+            }
             return;
         }
         // Output may move/reset rows. Never commit a mixed-generation scan.
@@ -1928,9 +1985,13 @@ impl AlacrittyEngine {
                         self.parser.stop_sync(&mut self.term);
                     }
                     self.feed_terminal(BSU);
-                    self.sync_hold.get_or_insert_with(Vec::new);
+                    if self.output_deadline().is_some() {
+                        self.sync_hold.get_or_insert_with(Vec::new);
+                    }
                 } else if self.sync_hold.is_some() {
                     self.flush_sync(false);
+                } else {
+                    self.feed_terminal(ESU);
                 }
                 i += BSU.len();
                 start = i;
@@ -3947,6 +4008,158 @@ mod tests {
             e.advance(&kitty_command("c=1,r=10,C=1"));
             assert_eq!((e.cursor().x, e.cursor().y), (before.x, before.y));
         }
+    }
+
+    #[test]
+    fn kitty_apc_introducer_survives_every_split_after_text_and_csi() {
+        let upload = kitty_command("c=1,r=1,C=1");
+        let query = b"\x1b_Ga=q,i=9;AAAA\x1b\\";
+        for command in [upload.as_slice(), query.as_slice()] {
+            for split in 0..=command.len() {
+                let (tx, rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.host_draw = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                e.advance(b"a\x1b[3;");
+                let mut first = b"4H".to_vec();
+                first.extend_from_slice(&command[..split]);
+                e.advance(&first);
+                let mut second = command[split..].to_vec();
+                second.push(b'Z');
+                e.advance(&second);
+                assert_eq!((e.cursor().x, e.cursor().y), (4, 2), "split {split}");
+                assert!(e.screen_rows()[2].starts_with("   Z"));
+                if command == upload.as_slice() {
+                    let p = e.kitty_visible_placements(10, 10);
+                    assert_eq!(p.len(), 1, "split {split}");
+                    assert_eq!((p[0].viewport_col, p[0].viewport_row), (3, 2));
+                } else {
+                    let crate::terminal::pty::InputAction::Bytes(reply) = rx.try_recv().unwrap()
+                    else {
+                        panic!("query reply at split {split}");
+                    };
+                    assert_eq!(reply, b"\x1b_Gi=9;OK\x1b\\");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_setting_toggle_preserves_sync_until_esu() {
+        for initially_enabled in [false, true] {
+            for split in 0..=ESU.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(BSU);
+                e.advance(b"A\x1b[3;");
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(b"4HB");
+                assert!(!e.screen_rows().join("").contains(['A', 'B']));
+                e.advance(&ESU[..split]);
+                if split < ESU.len() {
+                    assert!(!e.screen_rows().join("").contains(['A', 'B']));
+                }
+                let mut rest = ESU[split..].to_vec();
+                rest.push(b'C');
+                e.advance(&rest);
+                assert!(e.output_deadline().is_none());
+                assert!(e.screen_rows()[0].starts_with('A'));
+                assert!(e.screen_rows()[2].starts_with("   BC"));
+                assert_eq!((e.cursor().x, e.cursor().y), (5, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_setting_toggle_preserves_partial_sync_markers_and_discards_held_commands() {
+        for initially_enabled in [false, true] {
+            for split in 1..BSU.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(&BSU[..split]);
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(&BSU[split..]);
+                e.advance(b"A");
+                assert!(!e.screen_rows()[0].contains('A'));
+                e.advance(ESU);
+                assert!(e.screen_rows()[0].starts_with('A'));
+                assert!(e.output_deadline().is_none());
+            }
+            for split in 1..ESU.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(BSU);
+                e.advance(b"A");
+                e.advance(&kitty_command("c=1,r=1"));
+                e.advance(b"B");
+                e.advance(&ESU[..split]);
+                assert!(!e.screen_rows()[0].contains('A'));
+                e.kitty_pipeline.set(!initially_enabled);
+                let mut rest = ESU[split..].to_vec();
+                rest.push(b'C');
+                e.advance(&rest);
+                assert!(e.screen_rows()[0].starts_with("ABC"));
+                assert!(!e.has_kitty_graphics());
+                assert!(e.output_deadline().is_none());
+            }
+            let (tx, _rx) = channel();
+            let mut e = open_engine(20, 5, tx, 64 * 1024);
+            e.kitty_pipeline.set(initially_enabled);
+            e.advance(BSU);
+            e.advance(b"A");
+            e.advance(&kitty_command("c=1,r=1"));
+            e.advance(b"B");
+            let deadline = e.output_deadline().unwrap();
+            e.kitty_pipeline.set(!initially_enabled);
+            assert!(e.expire_output(deadline));
+            assert!(e.screen_rows()[0].starts_with("AB"));
+            assert!(!e.has_kitty_graphics());
+        }
+    }
+
+    #[test]
+    fn kitty_setting_toggle_discards_partial_apc_and_transfer_but_preserves_text() {
+        let command = kitty_command("c=1,r=1,C=1");
+        for initially_enabled in [false, true] {
+            for split in 1..command.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(&command[..split]);
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(&command[split..]);
+                e.advance(b"X");
+                assert!(e.screen_rows()[0].starts_with('X'), "split {split}");
+                assert!(!e.has_kitty_graphics(), "split {split}");
+            }
+            for split in 1.."日".len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                // Force the graphics slow path when enabled, including UTF8 carry.
+                let mut first = b"\x1b_Ga=d,q=2;\x1b\\".to_vec();
+                first.extend_from_slice(&"日".as_bytes()[..split]);
+                e.advance(&first);
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(&"日".as_bytes()[split..]);
+                e.advance(b"X");
+                assert!(e.screen_rows()[0].starts_with("日X"));
+            }
+        }
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        e.advance(b"\x1b_Ga=T,f=24,s=2,v=1,i=5,c=1,r=1,C=1,q=2,m=1;AAAA\x1b\\");
+        let generation = e.kitty_pipeline.generation();
+        e.kitty_pipeline.set(true);
+        assert_eq!(e.kitty_pipeline.generation(), generation);
+        e.kitty_pipeline.set(false);
+        e.kitty_pipeline.set(true);
+        e.advance(b"\x1b_Gm=0;AAAA\x1b\\");
+        assert!(!e.has_kitty_graphics());
+        e.advance(&command);
+        assert!(e.has_kitty_graphics());
     }
 
     #[test]
