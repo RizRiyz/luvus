@@ -1027,10 +1027,11 @@ fn apply(
             if !client.machine_capable {
                 return false;
             }
+            // A workspace without tabs has no layout to render.
             let Some(index) = app
                 .workspaces
                 .iter()
-                .position(|workspace| workspace.id == workspace_id)
+                .position(|workspace| workspace.id == workspace_id && !workspace.tabs.is_empty())
             else {
                 return false;
             };
@@ -3917,6 +3918,45 @@ mod tests {
             &mut interactive_size,
             &mut next_activity,
         ));
+    }
+
+    #[test]
+    fn machine_client_cannot_focus_a_workspace_without_tabs() {
+        let _env = crate::persist::test_env("machine-empty-workspace-focus");
+        let (app_tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(80, 24, app_tx).unwrap();
+        let workspace_id = crate::ids::public_id("workspace");
+        app.workspaces.push(crate::app::Workspace {
+            id: workspace_id.clone(),
+            name: "empty".into(),
+            cwd: std::env::temp_dir(),
+            branch: None,
+            git_ahead_behind: None,
+            pinned: false,
+            worktree: None,
+            tabs: vec![],
+            active_tab: 0,
+        });
+        let (mut client, _rx) = display_client(80, 24, 1);
+        client.machine_capable = true;
+        let mut clients = HashMap::from([(7, client)]);
+        let mut foreground = Some(7);
+        let mut size = (80, 24);
+        let mut activity = 2;
+
+        assert!(!apply(
+            AppEvent::ClientShellWorkspaceFocus {
+                id: 7,
+                workspace_id
+            },
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            &mut activity,
+        ));
+        assert_eq!(app.active_ws, 0, "the empty workspace is not selected");
+        let _ = app.layout();
     }
 
     #[test]

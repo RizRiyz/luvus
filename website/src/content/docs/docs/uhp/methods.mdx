@@ -881,7 +881,9 @@ active tab and changes when focus moves to another split. Both
 current position or use the stable ID and separately verify where it appears in
 the sidebar.
 Missing or malformed parameters return `invalid_request`, while an out-of-range
-workspace returns `not_found` without changing state.
+workspace returns `not_found` without changing state. `workspace.focus`, and
+`workspace.open` with focus, return `invalid_request` for a workspace that has no
+tabs and leave the active workspace unchanged.
 
 After the final project workspace closes, the server and client remain available
 and Luvus immediately creates a neutral workspace with one terminal rooted at
