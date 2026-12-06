@@ -12302,6 +12302,70 @@ mod tests {
     }
 
     #[test]
+    fn osc7501_detached_output_requests_the_scan_that_clears_stale_reports() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+        let _env = crate::persist::test_env("osc7501-detached-scan");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let root = app.panes[&pane]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_engine_for_test(engine.clone());
+        app.runtime_clients_attached = false;
+        app.proc_scan_requested = false;
+
+        // Ordinary output from a pane without reports adds no detached scan.
+        engine.lock().unwrap().advance(b"plain output\r\n");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
+
+        // An interrupted reporter never clears; the prompt that follows its
+        // exit must still demand a scan while no client is attached.
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=blocked:app=deployer\x07");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+
+        // Attached clients already scan from output through the dirty flag.
+        app.proc_scan_requested = false;
+        app.runtime_clients_attached = true;
+        engine.lock().unwrap().advance(b"$ ");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
+        app.runtime_clients_attached = false;
+
+        let shell_only = || Some(HashMap::from([(root, vec!["-zsh".to_string()])]));
+        app.apply_proc_scan(shell_only());
+        app.apply_proc_scan(shell_only());
+        assert!(app.status[&pane]
+            .program_status
+            .as_ref()
+            .is_none_or(|store| store.is_empty()));
+
+        // Once the stale reports are gone, detached output stops scanning.
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
+    }
+
+    #[test]
     fn osc7501_integration_authority_wins_until_released() {
         use crate::terminal::appearance::PaneAppearance;
         use crate::terminal::vt::{create_engine, VtEngineKind};
