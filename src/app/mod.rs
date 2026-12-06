@@ -5678,12 +5678,12 @@ impl App {
     /// owe one more render for the tail of a burst. Non-short-circuiting `|`:
     /// every flag must be consumed.
     pub fn rearm_pty_notify(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = Vec::new();
         for (id, pane) in &self.panes {
             if !pane.take_data_pending() {
                 continue;
             }
-            changed = true;
+            changed.push(*id);
             if let Some(store) = pane.take_pending_program_status() {
                 if let Some(status) = self.status.get_mut(id) {
                     status.sync_program_status(store, &self.manifests);
@@ -5691,7 +5691,36 @@ impl App {
                 }
             }
         }
-        changed
+        for id in &changed {
+            self.request_program_status_cleanup_scan(*id);
+        }
+        !changed.is_empty()
+    }
+
+    /// Detached servers scan processes only on demand. An interrupted OSC 7501
+    /// reporter never sends its clear, so output from a pane that still holds
+    /// current reports (including the shell prompt after the reporter exits)
+    /// demands the throttled scan that removes them. Called at every output
+    /// boundary: the `PtyData` wake, a status-only wake, and the re-arm that
+    /// consumes bytes arriving while a wake was still armed. The demand does
+    /// not depend on attachment: a client can detach in the same pass, and an
+    /// attached server already scans after output at the same interval.
+    pub(crate) fn request_program_status_cleanup_scan(&mut self, id: PaneId) {
+        if self.proc_scan_requested
+            || !self
+                .status
+                .get(&id)
+                .and_then(|status| status.program_status.as_ref())
+                .is_some_and(|store| store.has_current_reports())
+        {
+            return;
+        }
+        self.proc_scan_requested = true;
+        // Give a new demand the bounded retry for a failed snapshot, but do
+        // not refill the budget of a scan that is already in flight.
+        if !self.proc_scan_inflight {
+            self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+        }
     }
 
     /// Re-arm PTY notifications while distinguishing output visible in the
@@ -5737,6 +5766,7 @@ impl App {
         // Publish at the re-arm boundary so backend observers receive that
         // final revision even when no later command produces another wake.
         for id in changed {
+            self.request_program_status_cleanup_scan(id);
             self.backend_output_changed(id);
         }
         (visible, background, title_changed)
@@ -9402,6 +9432,19 @@ impl App {
                 if let Some(store) = pane.take_pending_program_status() {
                     st.sync_program_status(store, &self.manifests);
                 }
+                // Reports made during the observation window survive this
+                // boundary, and their output may already have been consumed
+                // by the pending demand. This shell-only scan is their first
+                // observation, so arm one more throttled scan for them.
+                if st
+                    .program_status
+                    .as_ref()
+                    .is_some_and(|store| store.has_current_reports())
+                {
+                    st.program_status_exit_boundary = Some(pane.program_status_revision());
+                    self.proc_scan_requested = true;
+                    self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+                }
                 self.detection_dirty.insert(*id);
                 continue;
             };
@@ -12297,8 +12340,138 @@ mod tests {
             .unwrap()
             .advance(b"\x1b]7501;state=working:id=next\x07");
         app.handle_event(AppEvent::PtyData(pane));
+        app.proc_scan_requested = false;
         app.apply_proc_scan(shell_only());
         assert_eq!(ids(&app), ["build", "next"]);
+        // That report's output was absorbed by the pending demand. The scan
+        // that kept it is its first shell-only observation, so it must arm
+        // the next scan itself, which then removes the orphaned report.
+        assert!(app.proc_scan_requested);
+        app.apply_proc_scan(shell_only());
+        assert_eq!(ids(&app), ["build"]);
+        // With only retained results left, scanning stops.
+        app.proc_scan_requested = false;
+        app.apply_proc_scan(shell_only());
+        assert!(!app.proc_scan_requested);
+    }
+
+    #[test]
+    fn osc7501_detached_output_requests_the_scan_that_clears_stale_reports() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+        let _env = crate::persist::test_env("osc7501-detached-scan");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let root = app.panes[&pane]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_engine_for_test(engine.clone());
+        app.runtime_clients_attached = false;
+        app.proc_scan_requested = false;
+
+        // Ordinary output from a pane without reports adds no detached scan.
+        engine.lock().unwrap().advance(b"plain output\r\n");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
+
+        // An interrupted reporter never clears; the prompt that follows its
+        // exit must still demand a scan while no client is attached.
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=blocked:app=deployer\x07");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+
+        // That scan can still see the reporter, which then exits and the shell
+        // prints its prompt while the PtyData wake is armed. Those bytes send
+        // no new PtyData, so both re-arm boundaries must request the scan.
+        let reporter_alive = || {
+            Some(HashMap::from([(
+                root,
+                vec!["-zsh".to_string(), "deployer".to_string()],
+            )]))
+        };
+        app.apply_proc_scan(reporter_alive());
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.panes[&pane].mark_data_pending_for_test();
+        app.rearm_pty_notify_by_visibility();
+        assert!(app.proc_scan_requested);
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.panes[&pane].mark_data_pending_for_test();
+        assert!(app.rearm_pty_notify());
+        assert!(app.proc_scan_requested);
+        // A re-arm with no new output requests nothing.
+        app.proc_scan_requested = false;
+        assert!(!app.rearm_pty_notify());
+        assert!(!app.proc_scan_requested);
+
+        // The last client can detach in the same pass as this output, before
+        // the tick refreshes the attachment flag; the demand must not depend
+        // on that flag.
+        app.proc_scan_requested = false;
+        app.runtime_clients_attached = true;
+        engine.lock().unwrap().advance(b"$ ");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+        app.runtime_clients_attached = false;
+
+        // A status-only wake demands the scan too.
+        app.proc_scan_requested = false;
+        app.handle_event(AppEvent::ProgramStatusChanged(pane));
+        assert!(app.proc_scan_requested);
+
+        // A new demand gets the bounded retry for a failed snapshot...
+        app.proc_scan_requested = false;
+        app.proc_scan_failure_retries = 0;
+        app.handle_event(AppEvent::PtyData(pane));
+        assert_eq!(
+            app.proc_scan_failure_retries,
+            dispatch::PROC_SCAN_FAILURE_RETRIES
+        );
+        app.proc_scan_requested = false;
+        app.proc_scan_demand_inflight = true;
+        app.apply_proc_scan(None);
+        assert!(app.proc_scan_requested, "failed snapshot retries once");
+        app.proc_scan_requested = false;
+        app.proc_scan_demand_inflight = true;
+        app.apply_proc_scan(None);
+        assert!(!app.proc_scan_requested, "the retry budget is bounded");
+        // ...but output during an in-flight scan does not refill its budget.
+        app.proc_scan_inflight = true;
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+        assert_eq!(app.proc_scan_failure_retries, 0);
+        app.proc_scan_inflight = false;
+
+        let shell_only = || Some(HashMap::from([(root, vec!["-zsh".to_string()])]));
+        app.apply_proc_scan(shell_only());
+        app.apply_proc_scan(shell_only());
+        assert!(app.status[&pane]
+            .program_status
+            .as_ref()
+            .is_none_or(|store| store.is_empty()));
+
+        // Once the stale reports are gone, detached output stops scanning.
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
     }
 
     #[test]

@@ -583,6 +583,7 @@ impl App {
                 {
                     self.sync_program_status(id, store);
                 }
+                self.request_program_status_cleanup_scan(id);
                 return false; // detection decides which rendered consumers changed
             }
             AppEvent::IoCompleted(completion) => {
@@ -1024,6 +1025,7 @@ impl App {
                     self.runtime_cwd_dirty_panes.insert(id);
                 }
                 self.runtime_proc_dirty = true;
+                self.request_program_status_cleanup_scan(id);
                 // A parked `wait.output` for this pane just got new output to
                 // test against — resolve it on the same wake (docs/81).
                 self.check_output_waits(id);
