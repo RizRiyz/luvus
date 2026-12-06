@@ -9432,6 +9432,19 @@ impl App {
                 if let Some(store) = pane.take_pending_program_status() {
                     st.sync_program_status(store, &self.manifests);
                 }
+                // Reports made during the observation window survive this
+                // boundary, and their output may already have been consumed
+                // by the pending demand. This shell-only scan is their first
+                // observation, so arm one more throttled scan for them.
+                if st
+                    .program_status
+                    .as_ref()
+                    .is_some_and(|store| store.has_current_reports())
+                {
+                    st.program_status_exit_boundary = Some(pane.program_status_revision());
+                    self.proc_scan_requested = true;
+                    self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+                }
                 self.detection_dirty.insert(*id);
                 continue;
             };
@@ -12327,8 +12340,19 @@ mod tests {
             .unwrap()
             .advance(b"\x1b]7501;state=working:id=next\x07");
         app.handle_event(AppEvent::PtyData(pane));
+        app.proc_scan_requested = false;
         app.apply_proc_scan(shell_only());
         assert_eq!(ids(&app), ["build", "next"]);
+        // That report's output was absorbed by the pending demand. The scan
+        // that kept it is its first shell-only observation, so it must arm
+        // the next scan itself, which then removes the orphaned report.
+        assert!(app.proc_scan_requested);
+        app.apply_proc_scan(shell_only());
+        assert_eq!(ids(&app), ["build"]);
+        // With only retained results left, scanning stops.
+        app.proc_scan_requested = false;
+        app.apply_proc_scan(shell_only());
+        assert!(!app.proc_scan_requested);
     }
 
     #[test]
