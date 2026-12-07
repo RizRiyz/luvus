@@ -105,6 +105,7 @@ enum RowStorage<T> {
 }
 
 impl<T> RowStorage<T> {
+    #[inline(always)]
     fn cells(&self) -> &Self {
         match self {
             Self::Anchored(row) => &row.1,
@@ -112,6 +113,7 @@ impl<T> RowStorage<T> {
         }
     }
 
+    #[inline(always)]
     fn cells_mut(&mut self) -> &mut Self {
         match self {
             Self::Anchored(row) => &mut row.1,
@@ -434,6 +436,11 @@ impl<T> Row<T> {
 
     #[inline]
     pub(crate) fn physical_len(&self) -> usize {
+        // Cell access is the parser's hot path. Test the common unanchored
+        // dense row before unwrapping a graphics anchor.
+        if let RowStorage::Dense(inner) = &self.inner {
+            return inner.len();
+        }
         match self.inner.cells() {
             RowStorage::Dense(inner) => inner.len(),
             RowStorage::Uniform(_) => 1,
@@ -444,6 +451,9 @@ impl<T> Row<T> {
 
     #[inline]
     pub(crate) fn physical_cell(&self, index: usize) -> &T {
+        if let RowStorage::Dense(inner) = &self.inner {
+            return &inner[index];
+        }
         match self.inner.cells() {
             RowStorage::Dense(inner) => &inner[index],
             RowStorage::Uniform(fill) => {
@@ -530,12 +540,15 @@ impl<T> Row<T> {
 
     #[inline]
     fn dense_mut(&mut self) -> &mut Vec<T> {
-        match self.inner.cells_mut() {
+        match &mut self.inner {
             RowStorage::Dense(inner) => inner,
+            RowStorage::Anchored(row) => match &mut row.1 {
+                RowStorage::Dense(inner) => inner,
+                _ => unreachable!("compact row must be inflated before mutation"),
+            },
             RowStorage::Uniform(_) | RowStorage::Packed { .. } => {
                 unreachable!("compact row must be inflated before mutation")
             },
-            RowStorage::Anchored(_) => unreachable!("nested row anchor"),
         }
     }
 }
@@ -547,6 +560,12 @@ impl<T: Clone> Row<T> {
         let columns = self.len();
         debug_assert!(index < columns);
         let target_len = (index + 2).min(columns);
+        // Already wide enough: the common write needs no storage change.
+        if let RowStorage::Dense(inner) = &self.inner {
+            if inner.len() >= target_len {
+                return;
+            }
+        }
         let dense = match self.inner.cells_mut() {
             RowStorage::Dense(inner) if inner.len() < target_len => {
                 let fill = inner.last().expect("compacted row must have a suffix cell").clone();
