@@ -1768,8 +1768,8 @@ fn render_client(
         && !client.behind
         && client.last_frame.is_some()
         // Unsupported Kitty images are represented by notes painted over their
-        // reserved cells. A row patch would erase those notes, so let this
-        // display take the full path; capable displays keep retained patches.
+        // reserved cells. A row patch would erase those notes, so this display
+        // renders its panes fully; the finished buffer still goes out as a diff.
         && !unsupported_image_notes;
     let patched = if may_patch {
         let mut target = ui::RenderTarget::new(&mut client.render_buf, area);
@@ -2041,10 +2041,6 @@ fn render_client(
     let full = force_all
         || client.force_full
         || client.behind
-        // Unsupported images are rendered as notes over their reserved cells.
-        // Force the complete projection for this display so incremental damage
-        // cannot erase a note that is outside the terminal row snapshot.
-        || unsupported_image_notes
         || client.last_frame.as_ref().is_none_or(|previous| {
             previous.width != client.render_buf.area.width
                 || previous.height != client.render_buf.area.height
@@ -3569,7 +3565,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_graphics_client_uses_full_render_after_terminal_damage() {
+    fn unsupported_graphics_client_keeps_notes_without_resending_the_screen() {
         let _env = crate::persist::test_env("unsupported-graphics-damage");
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
@@ -3601,24 +3597,54 @@ mod tests {
             .engine
             .lock()
             .unwrap()
-            .advance(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,c=1,r=1,C=1,q=2;AAAAAA==\x1b\\");
-        clients
-            .get_mut(&1)
+            .advance(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,c=12,r=1,C=1,q=2;AAAAAA==\x1b\\");
+        let note = &app.catalog.image_unsupported[..12];
+        let mut render = |app: &mut App, clients: &mut HashMap<u64, ClientState>| {
+            clients
+                .get_mut(&1)
+                .unwrap()
+                .sender
+                .frame_pending
+                .store(false, Ordering::Release);
+            scratch.damage.clear();
+            assert!(render_clients(
+                app,
+                clients,
+                &mut foreground,
+                &mut size,
+                false,
+                true,
+                &mut scratch,
+            ));
+            match rx.recv().unwrap() {
+                ServerMessage::FrameDiff(diff) => diff,
+                _ => panic!("an image note must not resend the screen"),
+            }
+        };
+        let shown = render(&mut app, &mut clients);
+        assert!(
+            shown
+                .runs
+                .iter()
+                .any(|run| run.symbols.concat().contains(note)),
+            "the note arrives as changed cells"
+        );
+        app.panes
+            .get(&pane)
             .unwrap()
-            .sender
-            .frame_pending
-            .store(false, Ordering::Release);
-        scratch.damage.clear();
-        assert!(render_clients(
-            &mut app,
-            &mut clients,
-            &mut foreground,
-            &mut size,
-            false,
-            true,
-            &mut scratch,
-        ));
-        assert!(matches!(rx.recv().unwrap(), ServerMessage::Frame(_)));
+            .engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b[5;1Hmore");
+        render(&mut app, &mut clients);
+        let buf = &clients[&1].render_buf;
+        assert!(
+            (0..buf.area.height).any(|y| (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains(note)),
+            "later output keeps the note"
+        );
     }
 
     #[test]
