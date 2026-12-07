@@ -395,6 +395,18 @@ pub(super) fn patch_terminal_damage(
         {
             return Err(());
         }
+        // Notes for images this display cannot draw come from the full
+        // renderer. A row patch would erase them, so redraw that pane fully.
+        if app.config.kitty_graphics
+            && !app.shown_graphics_ready()
+            && app.panes.get(&id).is_some_and(|pane| {
+                pane.engine
+                    .lock()
+                    .is_ok_and(|engine| engine.has_kitty_graphics())
+            })
+        {
+            return Err(());
+        }
 
         let blank = Style::new().bg(theme.mantle);
         let buffer = f.buffer_mut();

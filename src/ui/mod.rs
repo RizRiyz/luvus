@@ -2447,6 +2447,58 @@ mod retained_render_tests {
     }
 
     #[test]
+    fn a_row_patch_never_erases_an_undrawable_image_note() {
+        let _env = crate::persist::test_env("undrawable-image-note-patch");
+        let (app_tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(100, 30, app_tx).expect("app starts");
+        app.config.kitty_graphics = true;
+        app.set_client_cell_pixels(10, 20);
+        app.set_host_graphics_ready(false);
+        let focus = app.layout().focus;
+        let engine = app.focused().expect("a pane").engine.clone();
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,c=8,r=1,C=1;AAAAAA==\x1b\\");
+        let area = Rect::new(0, 0, 100, 30);
+        let mut retained = Buffer::empty(area);
+        render_into(&mut RenderTarget::new(&mut retained, area), &mut app);
+        let content_rects = app.pane_content_rects.clone();
+        let patch = |app: &App, retained: &mut Buffer| {
+            let snapshot = {
+                let mut engine = engine.lock().unwrap();
+                let initial = engine.damage_snapshot();
+                assert!(engine.acknowledge_damage(initial.generation));
+                engine.recycle_damage_snapshot(initial);
+                engine.advance(b"\x1b[1;20Hmore");
+                engine.damage_snapshot()
+            };
+            assert_eq!(snapshot.kind, crate::terminal::vt::DamageKind::Partial);
+            let snapshots = HashMap::from([(focus, snapshot)]);
+            let mut hyperlinks = app.rendered_hyperlinks.clone();
+            let patched = patch_terminal_damage(
+                &mut RenderTarget::new(retained, area),
+                app,
+                &content_rects,
+                &snapshots,
+                &mut hyperlinks,
+            );
+            let snapshot = snapshots.into_values().next().unwrap();
+            engine.lock().unwrap().recycle_damage_snapshot(snapshot);
+            patched
+        };
+        assert!(
+            patch(&app, &mut retained).is_err(),
+            "the note's pane takes the full renderer"
+        );
+        app.set_host_graphics_ready(true);
+        assert!(
+            patch(&app, &mut retained).is_ok(),
+            "a display that draws images keeps the cheap patch"
+        );
+    }
+
+    #[test]
     fn successful_terminal_resize_invalidates_committed_search_coordinates() {
         let _env = crate::persist::test_env("pane-search-resize-invalidation");
         let (app_tx, _app_rx) = mpsc::channel();
