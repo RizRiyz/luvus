@@ -353,9 +353,12 @@ pub fn probe_kitty_graphics() -> (Option<bool>, Vec<Event>) {
             return (None, Vec::new());
         };
         let answer = parse_probe_graphics(&bytes);
-        // A slow terminal may answer after the bounded wait.
+        let input = strip_completed_host_response(&bytes, true);
+        // A slow terminal may answer after the bounded wait. Strip a completed
+        // answer before closing the window, so an immediate reply cannot become
+        // typing when the persistent filter sees it later.
         set_host_reply_window(true, answer.is_none());
-        (answer, decode_pending_input(&bytes))
+        (answer, decode_pending_input(&input))
     }
     #[cfg(not(unix))]
     {
@@ -374,13 +377,50 @@ pub fn probe_host_cell_size() -> (Option<(u16, u16)>, Vec<Event>) {
             return (None, Vec::new());
         };
         let size = parse_cell_size_report(&bytes);
+        let input = strip_completed_host_response(&bytes, false);
         set_host_reply_window(false, size.is_none());
-        (size, decode_pending_input(&bytes))
+        (size, decode_pending_input(&input))
     }
     #[cfg(not(unix))]
     {
         (None, Vec::new())
     }
+}
+
+#[cfg(any(unix, test))]
+fn strip_completed_host_response(data: &[u8], graphics: bool) -> Vec<u8> {
+    let marker = if graphics {
+        b"\x1b_Gi=1917;".as_slice()
+    } else {
+        b"\x1b[6;".as_slice()
+    };
+    let Some(start) = data
+        .windows(marker.len())
+        .position(|window| window == marker)
+    else {
+        return data.to_vec();
+    };
+    let body_start = start + marker.len();
+    let body = &data[body_start..];
+    let body_len = if graphics {
+        if let Some(index) = body.iter().position(|byte| *byte == 0x07) {
+            Some(index + 1)
+        } else {
+            body.windows(2)
+                .position(|window| window == b"\x1b\\")
+                .map(|index| index + 2)
+        }
+    } else {
+        body.iter().position(|byte| *byte == b't').map(|i| i + 1)
+    };
+    let Some(body_len) = body_len else {
+        return data.to_vec();
+    };
+    let response_end = body_start + body_len;
+    let mut input = Vec::with_capacity(data.len().saturating_sub(response_end));
+    input.extend_from_slice(&data[..start]);
+    input.extend_from_slice(&data[response_end..]);
+    input
 }
 
 #[cfg(unix)]
@@ -846,6 +886,27 @@ mod tests {
         assert_eq!(parse_cell_size_report(b"\x1b[6;20;10t"), Some((10, 20)));
         assert_eq!(parse_cell_size_report(b"\x1b[6;0;10t"), None);
         assert_eq!(parse_cell_size_report(b"\x1b[6;20;10"), None);
+        assert_eq!(
+            strip_completed_host_response(b"\x1b_Gi=1917;OK\x1b\\x", true),
+            b"x"
+        );
+        assert_eq!(
+            strip_completed_host_response(b"a\x1b_Gi=1917;OK\x07b", true),
+            b"ab"
+        );
+        assert_eq!(
+            strip_completed_host_response(b"\x1b[6;20;10t!", false),
+            b"!"
+        );
+        assert!(decode_pending_input(&strip_completed_host_response(
+            b"\x1b_Gi=1917;OK\x1b\\",
+            true,
+        ))
+        .is_empty());
+        assert!(
+            decode_pending_input(&strip_completed_host_response(b"\x1b[6;20;10t", false,))
+                .is_empty()
+        );
     }
 
     #[test]

@@ -1754,11 +1754,23 @@ fn render_client(
         client.retained_hyperlinks.clear();
     }
 
+    let unsupported_image_notes = app.config.kitty_graphics
+        && !client.graphics_usable()
+        && app.layout().leaves().iter().any(|id| {
+            app.panes
+                .get(id)
+                .and_then(|pane| pane.engine.lock().ok())
+                .is_some_and(|engine| engine.has_kitty_graphics())
+        });
     let may_patch = partial_pass
         && client.retained_ready
         && !client.force_full
         && !client.behind
-        && client.last_frame.is_some();
+        && client.last_frame.is_some()
+        // Unsupported Kitty images are represented by notes painted over their
+        // reserved cells. A row patch would erase those notes, so let this
+        // display take the full path; capable displays keep retained patches.
+        && !unsupported_image_notes;
     let patched = if may_patch {
         let mut target = ui::RenderTarget::new(&mut client.render_buf, area);
         ui::patch_terminal_damage(
@@ -2029,6 +2041,10 @@ fn render_client(
     let full = force_all
         || client.force_full
         || client.behind
+        // Unsupported images are rendered as notes over their reserved cells.
+        // Force the complete projection for this display so incremental damage
+        // cannot erase a note that is outside the terminal row snapshot.
+        || unsupported_image_notes
         || client.last_frame.as_ref().is_none_or(|previous| {
             previous.width != client.render_buf.area.width
                 || previous.height != client.render_buf.area.height
@@ -3550,6 +3566,59 @@ mod tests {
             assert!(!request.needs_render());
             clients.get_mut(&7).unwrap().interest = SurfaceInterest::Active;
         }
+    }
+
+    #[test]
+    fn unsupported_graphics_client_uses_full_render_after_terminal_damage() {
+        let _env = crate::persist::test_env("unsupported-graphics-damage");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.server_mode = true;
+        app.config.kitty_graphics = true;
+        app.refresh_host_draw();
+        let (mut client, rx) = display_client(80, 24, 1);
+        client.graphics_supported = false;
+        client.cell_width_px = 10;
+        client.cell_height_px = 10;
+        let mut clients = HashMap::from([(1, client)]);
+        let mut foreground = Some(1);
+        let mut size = (80, 24);
+        let mut scratch = RenderScratch::default();
+        assert!(render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            false,
+            &mut scratch,
+        ));
+        assert!(matches!(rx.recv().unwrap(), ServerMessage::Frame(_)));
+        let pane = app.layout().focus;
+        app.panes
+            .get(&pane)
+            .unwrap()
+            .engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,c=1,r=1,C=1,q=2;AAAAAA==\x1b\\");
+        clients
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .frame_pending
+            .store(false, Ordering::Release);
+        scratch.damage.clear();
+        assert!(render_clients(
+            &mut app,
+            &mut clients,
+            &mut foreground,
+            &mut size,
+            false,
+            true,
+            &mut scratch,
+        ));
+        assert!(matches!(rx.recv().unwrap(), ServerMessage::Frame(_)));
     }
 
     #[test]

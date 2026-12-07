@@ -4988,13 +4988,21 @@ fn deliver_host_graphics(
     let message = ClientMessage::HostGraphics { supported };
     send_local(local_writer, &message)?;
     for (machine_id, machine) in machines {
-        if machine.runtime.control.is_none() {
+        let session = machine.session();
+        let runtime = &machine.runtime;
+        if !matches!(runtime.state, MachineState::Online)
+            || runtime.control.is_none()
+            || runtime.generation == 0
+        {
             continue;
         }
+        // The map owns only the currently selected session for each machine;
+        // send_surface resolves it again, so a replacement cannot receive a
+        // stale answer after this snapshot.
         let _ = send_surface(
             &Endpoint::Remote {
                 machine_id: machine_id.clone(),
-                session: machine.session(),
+                session,
             },
             &message,
             machines,

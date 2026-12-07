@@ -1298,10 +1298,22 @@ fn read_loop(
     data_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
 ) {
+    let output_timer = Arc::new(AtomicBool::new(false));
     let mut buf = [0u8; PTY_READ_BUFFER_BYTES];
     loop {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => {
+                output_timer.store(false, Ordering::Release);
+                let expired = engine.lock().is_ok_and(|mut terminal| {
+                    let Some(deadline) = terminal.output_deadline() else {
+                        return false;
+                    };
+                    terminal.expire_output(deadline)
+                });
+                if expired {
+                    content_revision.fetch_add(1, Ordering::Release);
+                    let _ = tx.send(AppEvent::PtyData(id));
+                }
                 let _ = tx.send(AppEvent::PtyIoClosed(id));
                 break;
             }
@@ -1310,6 +1322,7 @@ fn read_loop(
                     e.advance(&buf[..n]);
                     content_revision.fetch_add(1, Ordering::Release);
                 }
+                arm_output_timer(id, &engine, &tx, &content_revision, &output_timer);
                 // Announce new output only when no announcement is already in
                 // flight — the loop reads the engine's *latest* state anyway,
                 // so a burst needs one wakeup, not one per read.
@@ -1321,6 +1334,60 @@ fn read_loop(
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn arm_output_timer(
+    id: PaneId,
+    engine: &Arc<Mutex<dyn VtEngine>>,
+    tx: &Sender<AppEvent>,
+    content_revision: &Arc<AtomicU64>,
+    armed: &Arc<AtomicBool>,
+) {
+    if engine
+        .lock()
+        .ok()
+        .and_then(|terminal| terminal.output_deadline())
+        .is_none()
+        || armed.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let engine = Arc::clone(engine);
+    let tx = tx.clone();
+    let content_revision = Arc::clone(content_revision);
+    let armed = Arc::clone(armed);
+    thread::spawn(move || loop {
+        if !armed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(deadline) = engine
+            .lock()
+            .ok()
+            .and_then(|terminal| terminal.output_deadline())
+        else {
+            armed.store(false, Ordering::Release);
+            return;
+        };
+        let now = std::time::Instant::now();
+        if deadline > now {
+            thread::sleep(deadline.duration_since(now));
+            continue;
+        }
+        let expired = engine.lock().is_ok_and(|mut terminal| {
+            let Some(deadline) = terminal.output_deadline() else {
+                return false;
+            };
+            terminal.expire_output(deadline)
+        });
+        if expired {
+            content_revision.fetch_add(1, Ordering::Release);
+            let _ = tx.send(AppEvent::PtyData(id));
+        }
+        // Keep this one timer owner while checking for a deadline refreshed by
+        // output racing the expiry. This avoids recursive timer threads and
+        // leaves the armed bit set until the final deadline is consumed.
+    });
 }
 
 #[cfg(all(test, unix))]
@@ -1481,6 +1548,53 @@ mod reap_tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop(pane);
         assert!(wait_gone(pid), "exit is still reaped without a timer");
+    }
+
+    #[test]
+    fn quiet_pty_sync_timeout_commits_and_announces_without_more_output() {
+        let _env = crate::persist::test_env("pty-sync-timeout");
+        let (tx, rx) = mpsc::channel();
+        let pane = Pane::spawn_command(
+            PaneId::alloc(),
+            20,
+            5,
+            std::env::current_dir().unwrap(),
+            tx,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[?2026hQUIET-SYNC'; sleep 10".into(),
+            ],
+            &[],
+            64 * 1024,
+            PaneAppearance::default(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut notified = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "one-shot output deadline must wake a quiet PTY"
+            );
+            if let Ok(AppEvent::PtyData(_)) = rx.recv_timeout(remaining) {
+                pane.take_data_pending();
+                notified = true;
+            }
+            if pane
+                .engine
+                .lock()
+                .unwrap()
+                .screen_rows()
+                .join("")
+                .contains("QUIET-SYNC")
+            {
+                assert!(notified);
+                break;
+            }
+        }
+        assert!(pane.engine.lock().unwrap().output_deadline().is_none());
     }
 
     #[test]

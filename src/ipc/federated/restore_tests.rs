@@ -7,6 +7,10 @@ fn assert_activated(h: &mut ClientHarness) {
     assert!(matches!(h.wire(), ClientMessage::TerminalColors(None)));
     assert!(matches!(
         h.wire(),
+        ClientMessage::HostGraphics { supported: false }
+    ));
+    assert!(matches!(
+        h.wire(),
         ClientMessage::SurfaceInterest(SurfaceInterest::Active)
     ));
 }
