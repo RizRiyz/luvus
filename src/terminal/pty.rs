@@ -146,6 +146,7 @@ pub struct Pane {
     size: Arc<Mutex<(u16, u16)>>,
     /// Set by `Drop` so a close-before-spawn aborts the spawn worker.
     cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 }
 
 impl Drop for Pane {
@@ -370,6 +371,43 @@ impl Pane {
         )
     }
 
+    /// Deferred direct exec of a program-resume argv. The command is the PTY's
+    /// first process, not text typed into a shell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_program_deferred(
+        id: PaneId,
+        cols: u16,
+        rows: u16,
+        cwd: PathBuf,
+        app_tx: Sender<AppEvent>,
+        initial: Option<&str>,
+        argv: &[String],
+        history_budget_bytes: usize,
+        appearance: PaneAppearance,
+    ) -> Result<Pane> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(anyhow::anyhow!("empty resume command"));
+        };
+        let mut cmd = CommandBuilder::new(program);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        Ok(Self::build_deferred(
+            id,
+            cols,
+            rows,
+            cwd,
+            &[],
+            app_tx,
+            initial,
+            cmd,
+            basename(program),
+            &[],
+            history_budget_bytes,
+            appearance,
+        ))
+    }
+
     /// Deferred counterpart to [`Pane::spawn_shell_with`] for restoring a
     /// PowerShell agent session without blocking server startup.
     #[allow(clippy::too_many_arguments)]
@@ -431,7 +469,15 @@ impl Pane {
             pixel_height: 0,
         })?;
 
-        apply_pane_env(&mut cmd, id, &cwd, extra_env);
+        let resume = Arc::new(Mutex::new(
+            crate::terminal::program_resume::ProgramResume::new(),
+        ));
+        let resume_token = resume
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .token()
+            .to_string();
+        apply_pane_env(&mut cmd, id, &cwd, extra_env, Some(&resume_token));
         let mut child = pair.slave.spawn_command(cmd)?;
         let child_pid = child
             .process_id()
@@ -476,6 +522,7 @@ impl Pane {
             data_pending.clone(),
             content_revision.clone(),
             cancelled.clone(),
+            resume.clone(),
         ) {
             terminate_spawned_child(child.as_mut());
             return Err(error.into());
@@ -506,6 +553,7 @@ impl Pane {
             child_exited,
             size: Arc::new(Mutex::new((cols, rows))),
             cancelled,
+            resume,
         })
     }
 
@@ -554,6 +602,14 @@ impl Pane {
         let child_exited = Arc::new(AtomicBool::new(false));
         let size = Arc::new(Mutex::new((cols, rows)));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(Mutex::new(
+            crate::terminal::program_resume::ProgramResume::new(),
+        ));
+        let resume_token = resume
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .token()
+            .to_string();
 
         let worker = {
             let (
@@ -566,6 +622,7 @@ impl Pane {
                 child_exited,
                 size,
                 cancelled,
+                resume,
             ) = (
                 engine.clone(),
                 child_pid.clone(),
@@ -576,6 +633,7 @@ impl Pane {
                 child_exited.clone(),
                 size.clone(),
                 cancelled.clone(),
+                resume.clone(),
             );
             let tx = app_tx.clone();
             // Owned copies for the 'static worker thread.
@@ -608,7 +666,13 @@ impl Pane {
                     .filter(|candidate| candidate.is_dir())
                 {
                     let mut candidate_cmd = cmd.clone();
-                    apply_pane_env(&mut candidate_cmd, id, &candidate, &worker_env);
+                    apply_pane_env(
+                        &mut candidate_cmd,
+                        id,
+                        &candidate,
+                        &worker_env,
+                        Some(&resume_token),
+                    );
                     if let Ok(child) = pair.slave.spawn_command(candidate_cmd) {
                         spawned = Some((child, candidate));
                         break;
@@ -678,6 +742,7 @@ impl Pane {
                     data_pending,
                     content_revision,
                     cancelled.clone(),
+                    resume,
                 )
                 .is_err()
                 {
@@ -719,12 +784,17 @@ impl Pane {
             child_exited,
             size,
             cancelled,
+            resume,
         }
     }
 
     /// Consume the pending-output flag (the loop's re-arm cadence). Returns
     /// whether it was set — i.e. output arrived since the last re-arm, so the
     /// caller may owe one more render for the tail of a burst.
+    pub(crate) fn resume(&self) -> &Mutex<crate::terminal::program_resume::ProgramResume> {
+        &self.resume
+    }
+
     pub fn take_data_pending(&self) -> bool {
         let pending = self
             .data_pending
@@ -1235,6 +1305,7 @@ fn apply_pane_env(
     id: PaneId,
     cwd: &std::path::Path,
     extra_env: &[(String, String)],
+    resume_token: Option<&str>,
 ) {
     cmd.cwd(cwd);
     // Caller-supplied env first, then luvus's identity vars (so they can't
@@ -1251,6 +1322,12 @@ fn apply_pane_env(
         cmd.env_remove(key);
     }
     cmd.env("TERM", "xterm-256color");
+    // A nested Luvus must not inherit another pane's resume token. Each PTY
+    // gets a fresh value, and only while program resume is enabled.
+    cmd.env_remove("OSC7577_TOKEN");
+    if let Some(token) = resume_token.filter(|_| crate::terminal::program_resume::enabled()) {
+        cmd.env("OSC7577_TOKEN", token);
+    }
     cmd.env("LUVUS_ENV", "1");
     cmd.env("LUVUS_PANE_ID", id.0.to_string());
     if let Some(sock) = crate::ipc::api::socket_path_env() {
@@ -1297,6 +1374,7 @@ fn read_loop(
     tx: Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) {
     let output_timer = Arc::new(AtomicBool::new(false));
     let mut buf = [0u8; PTY_READ_BUFFER_BYTES];
@@ -1323,6 +1401,9 @@ fn read_loop(
                     content_revision.fetch_add(1, Ordering::Release);
                 }
                 arm_output_timer(id, &engine, &tx, &content_revision, &output_timer);
+                if let Ok(mut resume) = resume.lock() {
+                    resume.ingest(&buf[..n]);
+                }
                 // Announce new output only when no announcement is already in
                 // flight — the loop reads the engine's *latest* state anyway,
                 // so a burst needs one wakeup, not one per read.
@@ -1948,6 +2029,7 @@ mod tests {
             PaneId(1),
             std::path::Path::new("."),
             &extra_env,
+            None,
         );
 
         for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {

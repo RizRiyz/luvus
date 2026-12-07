@@ -4,6 +4,18 @@ use super::projection::*;
 use super::*;
 use std::sync::Arc;
 
+fn resume_liveness(owners: &[(PaneId, u32, u32, String)]) -> Vec<(PaneId, u32, bool)> {
+    owners
+        .iter()
+        .map(|(pane, root, pid, start)| {
+            let alive = crate::platform::process_start_marker(*pid).as_deref()
+                == Some(start.as_str())
+                && crate::platform::process_is_within(*root, *pid) == Some(true);
+            (*pane, *pid, alive)
+        })
+        .collect()
+}
+
 impl App {
     /// Retain cached processes for lifecycle recovery, but never let an
     /// unavailable scan's stale snapshot veto current PTY screen evidence.
@@ -178,6 +190,16 @@ impl App {
         {
             consider(exp, true);
         }
+        for pane in self.panes.values() {
+            if let Some(exp) = pane
+                .resume()
+                .lock()
+                .ok()
+                .and_then(|resume| resume.next_deadline())
+            {
+                consider(exp, true);
+            }
+        }
 
         if self.detection_work_pending(now, clients_attached) {
             consider(self.last_detect_at + DETECTION_INTERVAL, true);
@@ -304,10 +326,19 @@ impl App {
                 (pid != 0).then_some(pid)
             })
             .collect();
+        let owners = self.resume_owners();
         let tx = self.app_tx.clone();
         std::thread::spawn(move || {
             let found = crate::platform::descendant_commands(&pids);
-            let _ = tx.send(AppEvent::ProcScanned(found));
+            let resume = if found.is_some() {
+                resume_liveness(&owners)
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
+                commands: found,
+                resume,
+            }));
         });
     }
 
@@ -385,6 +416,7 @@ impl App {
             } else {
                 Vec::new()
             };
+            let owners = self.resume_owners();
             let tx = self.app_tx.clone();
             std::thread::spawn(move || {
                 let pids: Vec<u32> = panes.iter().map(|(_, pid)| *pid).collect();
@@ -406,7 +438,15 @@ impl App {
                     branches,
                 });
                 if include_processes {
-                    let _ = tx.send(AppEvent::ProcScanned(processes));
+                    let resume = if processes.is_some() {
+                        resume_liveness(&owners)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
+                        commands: processes,
+                        resume,
+                    }));
                 }
             });
             // Keep the FILES dock rooted at the active node and its open dirs
@@ -445,6 +485,7 @@ impl App {
     pub(crate) fn detect_tick_with(&mut self, now: Instant, clients_attached: bool) -> bool {
         self.runtime_clients_attached = clients_attached;
         let exited = self.tick_pty_exits(now);
+        let _resume_expired = self.tick_program_resume(now);
         let repaired_location = self.repair_active_location() || exited;
         self.schedule_config_save(now);
         self.schedule_automation_save(now);

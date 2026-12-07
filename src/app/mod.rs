@@ -3544,6 +3544,7 @@ impl App {
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -4013,6 +4014,7 @@ impl App {
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         // Opting out must also reject content written by an older run. Mark the
         // restored app for an immediate save so the on-disk snapshot is scrubbed
         // while layout and native agent resume metadata remain intact.
@@ -4206,17 +4208,31 @@ impl App {
                     // A scheduled worker never resumes, even from a snapshot
                     // that still names a session for it.
                     let agent_session = ps.agent_session.as_ref().filter(|_| !ps.automation_worker);
-                    let resume = agent_session.and_then(|(agent, sid)| {
-                        crate::agent::resume_for(
-                            agent,
-                            sid,
-                            ps.agent_launch.as_deref(),
-                            config.resume_launch_flags,
-                        )
+                    // An accepted OSC 7577 hint replaces guessed agent or shell
+                    // resume. A hint that cannot be launched fails closed.
+                    let program_record = ps
+                        .program_resume
+                        .as_ref()
+                        .filter(|_| config.session.program_resume);
+                    let program_launch = program_record.and_then(|record| {
+                        crate::terminal::program_resume::launch_plan(record, &ps.cwd)
                     });
+                    let resume = if program_record.is_some() {
+                        None
+                    } else {
+                        agent_session.and_then(|(agent, sid)| {
+                            crate::agent::resume_for(
+                                agent,
+                                sid,
+                                ps.agent_launch.as_deref(),
+                                config.resume_launch_flags,
+                            )
+                        })
+                    };
                     let resume_argv = resume.as_deref().and_then(|r| {
                         crate::platform::shell_run_then_interactive(&shell, r.trim())
                     });
+                    let mut program_shell_input = None;
                     // A module pane re-runs its entrypoint if the module is still
                     // installed + runnable; otherwise it falls back to a shell.
                     let restored = ps.module.as_ref().and_then(|(mid, ep)| {
@@ -4248,37 +4264,107 @@ impl App {
                             let Some((cwd, fallback_cwds)) = cwd_candidates.split_first() else {
                                 continue;
                             };
-                            let pane = match &resume_argv {
-                                Some(argv) => Pane::spawn_shell_with_deferred(
-                                    id,
-                                    80,
-                                    24,
-                                    cwd.clone(),
-                                    fallback_cwds,
-                                    app_tx.clone(),
-                                    ps.screen.as_deref(),
-                                    &shell,
-                                    argv,
-                                    history_budget_bytes,
-                                    pane_appearance,
-                                )
-                                .ok(),
-                                None => Some(Pane::spawn_restored(
-                                    id,
-                                    80,
-                                    24,
-                                    cwd.clone(),
-                                    fallback_cwds,
-                                    app_tx.clone(),
-                                    ps.screen.as_deref(),
-                                    &shell,
-                                    history_budget_bytes,
-                                    pane_appearance,
-                                )),
+                            let pane = if let Some(launch) = &program_launch {
+                                if let Some(name) = crate::logging::SafeId::new(&launch.program) {
+                                    crate::logging::event(
+                                        crate::logging::EventKind::ProgramResume,
+                                        &[
+                                            crate::logging::Field::PaneId(u64::from(id.0)),
+                                            crate::logging::Field::Program(name),
+                                        ],
+                                    );
+                                }
+                                match &launch.mode {
+                                    crate::terminal::program_resume::ResumeLaunchMode::Direct(
+                                        argv,
+                                    ) => Pane::spawn_program_deferred(
+                                        id,
+                                        80,
+                                        24,
+                                        launch.cwd.clone(),
+                                        app_tx.clone(),
+                                        ps.screen.as_deref(),
+                                        argv,
+                                        history_budget_bytes,
+                                        pane_appearance,
+                                    )
+                                    .ok(),
+                                    crate::terminal::program_resume::ResumeLaunchMode::Shell(
+                                        command,
+                                    ) => {
+                                        match crate::platform::shell_run_then_interactive(
+                                            &shell, command,
+                                        ) {
+                                            Some(argv) => Pane::spawn_shell_with_deferred(
+                                                id,
+                                                80,
+                                                24,
+                                                launch.cwd.clone(),
+                                                &[],
+                                                app_tx.clone(),
+                                                ps.screen.as_deref(),
+                                                &shell,
+                                                &argv,
+                                                history_budget_bytes,
+                                                pane_appearance,
+                                            )
+                                            .ok(),
+                                            None => {
+                                                program_shell_input = Some(format!("{command}\n"));
+                                                Some(Pane::spawn_restored(
+                                                    id,
+                                                    80,
+                                                    24,
+                                                    launch.cwd.clone(),
+                                                    &[],
+                                                    app_tx.clone(),
+                                                    ps.screen.as_deref(),
+                                                    &shell,
+                                                    history_budget_bytes,
+                                                    pane_appearance,
+                                                ))
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match &resume_argv {
+                                    Some(argv) => Pane::spawn_shell_with_deferred(
+                                        id,
+                                        80,
+                                        24,
+                                        cwd.clone(),
+                                        fallback_cwds,
+                                        app_tx.clone(),
+                                        ps.screen.as_deref(),
+                                        &shell,
+                                        argv,
+                                        history_budget_bytes,
+                                        pane_appearance,
+                                    )
+                                    .ok(),
+                                    None => Some(Pane::spawn_restored(
+                                        id,
+                                        80,
+                                        24,
+                                        cwd.clone(),
+                                        fallback_cwds,
+                                        app_tx.clone(),
+                                        ps.screen.as_deref(),
+                                        &shell,
+                                        history_budget_bytes,
+                                        pane_appearance,
+                                    )),
+                                }
                             };
                             let Some(pane) = pane else {
                                 continue;
                             };
+                            if let Some(record) = program_launch.as_ref().and(program_record) {
+                                if let Ok(mut resume) = pane.resume().lock() {
+                                    resume.install_private(record.clone());
+                                }
+                            }
                             (pane, None)
                         }
                     };
@@ -4299,6 +4385,9 @@ impl App {
                                 pane.send(r.as_bytes());
                             }
                         }
+                    }
+                    if let Some(input) = program_shell_input.as_deref() {
+                        pane.send(input.as_bytes());
                     }
                     panes.insert(id, pane);
                     status.insert(id, st);
@@ -10457,6 +10546,137 @@ impl App {
     /// Wait briefly for both OS child status and drained PTY output, regardless
     /// of which notification arrives first. The existing runtime deadline wakes
     /// a quiet server if either source fails to report.
+    fn resume_owners(&self) -> Vec<(PaneId, u32, u32, String)> {
+        if !self.config.session.program_resume {
+            return Vec::new();
+        }
+        self.panes
+            .iter()
+            .flat_map(|(id, pane)| {
+                let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+                let owners = pane
+                    .resume()
+                    .lock()
+                    .ok()
+                    .map(|resume| resume.live_owners())
+                    .unwrap_or_default();
+                owners
+                    .into_iter()
+                    .map(move |(pid, start)| (*id, root, pid, start))
+            })
+            .collect()
+    }
+
+    fn note_program_resume_owner(&mut self, id: PaneId, pid: u32, alive: bool, now: Instant) {
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let changed = pane
+            .resume()
+            .lock()
+            .ok()
+            .is_some_and(|mut resume| resume.note_owner(pid, alive, now));
+        if changed {
+            self.session_dirty = true;
+        }
+    }
+
+    fn tick_program_resume(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for pane in self.panes.values() {
+            if let Ok(mut resume) = pane.resume().lock() {
+                changed |= resume.tick(now);
+            }
+        }
+        if changed {
+            self.session_dirty = true;
+        }
+        changed
+    }
+
+    fn collect_program_resume(&mut self, id: PaneId) {
+        if !self.config.session.program_resume {
+            return;
+        }
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let Ok(mut resume) = pane.resume().lock() else {
+            return;
+        };
+        let pending = resume.take_pending();
+        drop(resume);
+        if pending.is_empty() {
+            return;
+        }
+        let queued = pending.clone();
+        let tx = self.app_tx.clone();
+        let submitted = self.io_jobs.submit(tx, move || {
+            let resolved: Vec<_> = queued
+                .into_iter()
+                .map(|report| {
+                    let observed = crate::terminal::program_resume::observe_owner(root, report.pid);
+                    (report, observed)
+                })
+                .collect();
+            Box::new(move |app: &mut App| app.apply_program_resume(id, resolved))
+        });
+        if submitted.is_err() {
+            if let Some(pane) = self.panes.get(&id) {
+                if let Ok(mut resume) = pane.resume().lock() {
+                    resume.restore_pending(pending);
+                }
+            }
+        }
+    }
+
+    fn apply_program_resume(
+        &mut self,
+        id: PaneId,
+        reports: Vec<(
+            crate::terminal::program_resume::Report,
+            Option<(crate::terminal::program_resume::ProcessIdentity, u16)>,
+        )>,
+    ) -> bool {
+        let Some(pane) = self.panes.get(&id) else {
+            return false;
+        };
+        let Ok(mut resume) = pane.resume().lock() else {
+            return false;
+        };
+        let mut changed = false;
+        let mut program = None;
+        for (report, observed) in reports {
+            let (process, depth) = match observed {
+                Some((process, depth)) => (Some(process), Some(depth)),
+                None => (None, None),
+            };
+            if resume.apply_observed(report, process, depth) {
+                changed = true;
+                program = resume
+                    .command()
+                    .map(|command| command.program_name().to_string());
+            }
+        }
+        drop(resume);
+        if changed {
+            self.session_dirty = true;
+            if let Some(program) = program.as_deref() {
+                if let Some(name) = crate::logging::SafeId::new(program) {
+                    crate::logging::event(
+                        crate::logging::EventKind::ProgramResume,
+                        &[
+                            crate::logging::Field::PaneId(u64::from(id.0)),
+                            crate::logging::Field::Program(name),
+                        ],
+                    );
+                }
+            }
+        }
+        changed
+    }
+
     fn note_pty_exit(
         &mut self,
         id: PaneId,
@@ -16539,7 +16759,11 @@ fi
         // dirty persistence. A detach may now leave this pane alive as a shell;
         // a later server restart must not relaunch the exited agent.
         app.session_dirty = false;
-        assert!(!app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))));
+        assert!(
+            !app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            )))
+        );
         assert!(app.status.get(&id).unwrap().agent_session.is_some());
         assert!(
             app.proc_scan_requested,
@@ -16547,7 +16771,9 @@ fi
         );
         app.proc_scan_requested = false;
         assert!(
-            app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))),
+            app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            ))),
             "the confirmed exit dirties the sidebar through the event path"
         );
         let st = app.status.get(&id).unwrap();

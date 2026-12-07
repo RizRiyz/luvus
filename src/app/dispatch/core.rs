@@ -291,6 +291,7 @@ impl App {
         for pane in self.panes.values() {
             pane.set_history_budget(history_budget);
         }
+        crate::terminal::program_resume::set_enabled(next.session.program_resume);
         self.config = next;
         self.refresh_host_draw();
         if let Some(colors) = self.host_terminal_colors.clone() {

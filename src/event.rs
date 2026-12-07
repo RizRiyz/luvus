@@ -29,6 +29,21 @@ pub enum ClientInput {
     },
 }
 
+pub struct ProcScan {
+    pub commands: Option<std::collections::HashMap<u32, Vec<String>>>,
+    pub resume: Vec<(crate::ids::PaneId, u32, bool)>,
+}
+
+impl ProcScan {
+    #[cfg(test)]
+    pub fn commands(commands: Option<std::collections::HashMap<u32, Vec<String>>>) -> Self {
+        Self {
+            commands,
+            resume: Vec::new(),
+        }
+    }
+}
+
 pub enum AppEvent {
     IoCompleted(crate::app::io_jobs::Completion),
     Key(KeyEvent),
@@ -342,7 +357,7 @@ pub enum AppEvent {
     /// pane's child pid, from one `ps`. `None` means the platform cannot tell
     /// (Windows) or `ps` failed — detection then falls back to text heuristics
     /// rather than concluding that no agent is running.
-    ProcScanned(Option<std::collections::HashMap<u32, Vec<String>>>),
+    ProcScanned(ProcScan),
     /// One process-table snapshot resolved every requested pane cwd, plus
     /// branches for the affected stable workspace roots. Process and Git probes
     /// run off-loop; the app loop only validates and mutates.

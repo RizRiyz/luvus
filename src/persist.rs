@@ -128,6 +128,9 @@ pub struct PaneSnap {
     /// takes a native session for resume, in this or any later server lifetime.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation_worker: bool,
+    /// OSC 7577 hint. Private to this snapshot; never copied into API frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<crate::terminal::program_resume::PrivateResume>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -983,6 +986,7 @@ fn snapshot_layout(
                                 diff,
                                 preview,
                                 automation_worker: false,
+                                program_resume: None,
                             },
                         ));
                     }
@@ -1029,6 +1033,16 @@ fn snapshot_layout(
                             .module_panes
                             .get(&id)
                             .map(|r| (r.module_id.clone(), r.entrypoint.clone()));
+                        let program_resume = app
+                            .config
+                            .session
+                            .program_resume
+                            .then(|| {
+                                p.resume().lock().ok().and_then(|resume| {
+                                    resume.command().map(|command| command.to_private())
+                                })
+                            })
+                            .flatten();
                         (
                             id.0,
                             PaneSnap {
@@ -1044,6 +1058,7 @@ fn snapshot_layout(
                                 diff: None,
                                 preview: None,
                                 automation_worker: app.automation_worker_panes.contains(&id),
+                                program_resume,
                             },
                         )
                     })
@@ -1155,6 +1170,11 @@ fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
     if crate::platform::atomic_replace_file(&tmp, path).is_err() {
         log_persist_failure("persist_rename");
         return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     crate::logging::event(
         crate::logging::EventKind::PersistSave,

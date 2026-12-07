@@ -1001,6 +1001,7 @@ impl App {
                     if let Some(store) = pane.take_pending_program_status() {
                         self.sync_program_status(id, store);
                     }
+                    self.collect_program_resume(id);
                 }
                 // The PTY grid has already advanced by the time this event is
                 // delivered. A path resolved under the pointer before that
@@ -1162,8 +1163,12 @@ impl App {
             // exit changes the visible sidebar immediately. `apply_proc_scan`
             // distinguishes those cases so the common scan stays render-free.
             AppEvent::ProcScanned(found) => {
-                let scan_succeeded = found.is_some();
-                let changed = self.apply_proc_scan(found);
+                let scan_succeeded = found.commands.is_some();
+                let now = std::time::Instant::now();
+                for (pane, pid, alive) in found.resume {
+                    self.note_program_resume_owner(pane, pid, alive, now);
+                }
+                let changed = self.apply_proc_scan(found.commands);
                 if scan_succeeded {
                     changed | self.reconcile_durable_active_targets(None)
                 } else {

@@ -68,6 +68,9 @@ const SERVER_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn main() -> Result<()> {
+    // A pane's resume token must not leak into a nested Luvus server or the
+    // panes that server starts. Each PTY installs its own token explicitly.
+    std::env::remove_var("OSC7577_TOKEN");
     // Run the whole process at 1ms timer resolution so the event loop's timed
     // waits aren't quantized to Windows' ~15.6ms default (the cause of laggy
     // typing in panes there). No-op on Unix; restored when `main` returns.

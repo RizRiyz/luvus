@@ -125,6 +125,7 @@ pub(super) fn start(
     data_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) -> io::Result<()> {
     let source = master
         .as_raw_fd()
@@ -150,6 +151,7 @@ pub(super) fn start(
                 data_pending,
                 content_revision,
                 cancelled,
+                resume,
             );
         })?;
     Ok(())
@@ -166,6 +168,7 @@ fn actor_loop(
     data_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) {
     let mut pending = VecDeque::new();
     let mut read_buffer = [0u8; PTY_READ_BUFFER_BYTES];
@@ -260,6 +263,7 @@ fn actor_loop(
                 &mut read_buffer,
                 &engine,
                 &content_revision,
+                &resume,
             ) {
                 Ok(ReadState::Data) => {
                     let now = Instant::now();
@@ -472,6 +476,7 @@ fn read_available(
     buffer: &mut [u8],
     engine: &Arc<Mutex<dyn VtEngine>>,
     content_revision: &AtomicU64,
+    resume: &Mutex<crate::terminal::program_resume::ProgramResume>,
 ) -> io::Result<ReadState> {
     let mut budget = IO_BUDGET;
     let mut read_any = false;
@@ -513,6 +518,9 @@ fn read_available(
         if let Some(terminal) = terminal.as_deref_mut() {
             terminal.advance(&buffer[..count]);
             advanced_any = true;
+        }
+        if let Ok(mut resume) = resume.lock() {
+            resume.ingest(&buffer[..count]);
         }
         read_any = true;
         budget -= count;

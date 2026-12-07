@@ -534,6 +534,88 @@ pub fn ancestor_commands(_pid: u32) -> Vec<String> {
     Vec::new()
 }
 
+/// Ordinary-user marker for `pid`. `None` when the process is missing,
+/// elevated, or its real and effective identities differ.
+pub fn process_user_marker(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            let Some(rest) = line.strip_prefix("Uid:") else {
+                continue;
+            };
+            let mut ids = rest.split_whitespace();
+            let real = ids.next()?.parse::<u32>().ok()?;
+            let effective = ids.next()?.parse::<u32>().ok()?;
+            if real != effective || effective == 0 {
+                return None;
+            }
+            return Some(format!("unix:{effective}"));
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::mem::{size_of, zeroed};
+        unsafe {
+            let mut info: libc::proc_bsdinfo = zeroed();
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let read = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            );
+            if read < size || info.pbi_uid == 0 || info.pbi_uid != info.pbi_ruid {
+                return None;
+            }
+            Some(format!("unix:{}", info.pbi_uid))
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let _ = pid;
+        None
+    }
+    #[cfg(windows)]
+    {
+        windows::process_resume_user(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Marker for this process when it is an ordinary, unelevated user.
+#[cfg(windows)]
+pub fn current_resume_user() -> Option<String> {
+    windows::current_resume_user()
+}
+
+/// Parent of `pid`, when the platform can read a process table. `None` means
+/// the parent is unknown, not that the process has no parent.
+pub fn process_parent(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let (_, children) = ps_table()?;
+        children
+            .iter()
+            .find_map(|(parent, kids)| kids.contains(&pid).then_some(*parent))
+    }
+    #[cfg(windows)]
+    {
+        windows::process_parent(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Whether process `pid` runs inside the process tree rooted at `root`, the
 /// root included. `None` when this platform cannot inspect process trees.
 pub fn process_is_within(root: u32, pid: u32) -> Option<bool> {

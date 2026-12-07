@@ -416,6 +416,15 @@ impl ProcessSnapshot {
     fn executable(&self, pid: u32) -> Option<String> {
         self.names.get(&pid).cloned()
     }
+
+    fn parent(&self, pid: u32) -> Option<u32> {
+        self.children.iter().find_map(|(parent, children)| {
+            children
+                .iter()
+                .any(|child| *child == pid)
+                .then_some(*parent)
+        })
+    }
 }
 
 /// Executable image name reported by ToolHelp, without command-line arguments.
@@ -423,6 +432,59 @@ impl ProcessSnapshot {
 /// deliberately returns the full argv for the command inspector.
 pub(super) fn process_executable(pid: u32) -> Option<String> {
     ProcessSnapshot::capture()?.executable(pid)
+}
+
+pub(super) fn process_parent(pid: u32) -> Option<u32> {
+    ProcessSnapshot::capture()?.parent(pid)
+}
+
+fn unelevated_sid(pid: Option<u32>) -> Option<String> {
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TokenElevation, TOKEN_ELEVATION,
+    };
+    let process = match pid {
+        Some(pid) => open_process(pid)?,
+        None => {
+            // SAFETY: the pseudo-handle is valid for the rest of this call.
+            OwnedHandle::new(unsafe { GetCurrentProcess() })?
+        }
+    };
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let token = OwnedHandle::new(token)?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut needed = 0_u32;
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+    } == 0
+        || elevation.TokenIsElevated != 0
+    {
+        return None;
+    }
+    let buffer = token_user(process.0)?;
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let length = unsafe { GetLengthSid(user.User.Sid) };
+    if length == 0 || length > 256 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(user.User.Sid.cast::<u8>(), length as usize) };
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(super) fn current_resume_user() -> Option<String> {
+    unelevated_sid(None)
+}
+
+pub(super) fn process_resume_user(pid: u32) -> Option<String> {
+    unelevated_sid(Some(pid))
 }
 
 pub(super) fn pane_process_snapshot(
