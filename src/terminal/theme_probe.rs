@@ -403,12 +403,18 @@ fn strip_completed_host_response(data: &[u8], graphics: bool) -> Vec<u8> {
     let body_start = start + marker.len();
     let body = &data[body_start..];
     let body_len = if graphics {
-        if let Some(index) = body.iter().position(|byte| *byte == 0x07) {
-            Some(index + 1)
-        } else {
-            body.windows(2)
-                .position(|window| window == b"\x1b\\")
-                .map(|index| index + 2)
+        // The reply ends at its first terminator. A later BEL is typing.
+        let bel = body
+            .iter()
+            .position(|byte| *byte == 0x07)
+            .map(|index| index + 1);
+        let st = body
+            .windows(2)
+            .position(|window| window == b"\x1b\\")
+            .map(|index| index + 2);
+        match (bel, st) {
+            (Some(bel), Some(st)) => Some(bel.min(st)),
+            (bel, st) => bel.or(st),
         }
     } else {
         body.iter().position(|byte| *byte == b't').map(|i| i + 1)
@@ -893,6 +899,11 @@ mod tests {
         assert_eq!(
             strip_completed_host_response(b"a\x1b_Gi=1917;OK\x07b", true),
             b"ab"
+        );
+        assert_eq!(
+            strip_completed_host_response(b"\x1b_Gi=1917;OK\x1b\\typed\x07", true),
+            b"typed\x07",
+            "typing and a later Ctrl+G stay input"
         );
         assert_eq!(
             strip_completed_host_response(b"\x1b[6;20;10t!", false),

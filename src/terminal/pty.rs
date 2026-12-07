@@ -1344,14 +1344,15 @@ fn arm_output_timer(
     content_revision: &Arc<AtomicU64>,
     armed: &Arc<AtomicBool>,
 ) {
-    if engine
-        .lock()
-        .ok()
-        .and_then(|terminal| terminal.output_deadline())
-        .is_none()
-        || armed.swap(true, Ordering::AcqRel)
+    // Check and claim under the engine lock. The timer gives up ownership
+    // under the same lock, so a hold that starts as it exits still gets a timer.
     {
-        return;
+        let Ok(terminal) = engine.lock() else {
+            return;
+        };
+        if terminal.output_deadline().is_none() || armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
     }
     let engine = Arc::clone(engine);
     let tx = tx.clone();
@@ -1361,12 +1362,17 @@ fn arm_output_timer(
         if !armed.load(Ordering::Acquire) {
             return;
         }
-        let Some(deadline) = engine
-            .lock()
-            .ok()
-            .and_then(|terminal| terminal.output_deadline())
-        else {
-            armed.store(false, Ordering::Release);
+        let deadline = {
+            let terminal = engine.lock().ok();
+            let deadline = terminal
+                .as_ref()
+                .and_then(|terminal| terminal.output_deadline());
+            if deadline.is_none() {
+                armed.store(false, Ordering::Release);
+            }
+            deadline
+        };
+        let Some(deadline) = deadline else {
             return;
         };
         let now = std::time::Instant::now();
@@ -1374,12 +1380,11 @@ fn arm_output_timer(
             thread::sleep(deadline.duration_since(now));
             continue;
         }
-        let expired = engine.lock().is_ok_and(|mut terminal| {
-            let Some(deadline) = terminal.output_deadline() else {
-                return false;
-            };
-            terminal.expire_output(deadline)
-        });
+        // Expire against the clock. Output may have refreshed the deadline
+        // since the check above, and that newer hold must keep waiting.
+        let expired = engine
+            .lock()
+            .is_ok_and(|mut terminal| terminal.expire_output(std::time::Instant::now()));
         if expired {
             content_revision.fetch_add(1, Ordering::Release);
             let _ = tx.send(AppEvent::PtyData(id));
