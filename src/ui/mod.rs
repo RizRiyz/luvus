@@ -617,12 +617,20 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     f.occlusion = crate::terminal::kitty_graphics::Occlusion::default();
     // Cell-style overlays do not yet publish individual painted spans. Treat
     // these conservatively as opaque, independently of retained-render eligibility.
-    if app.selection.is_some()
-        || app.copy_mode.is_some()
-        || app.search_flash.is_some()
-        || app.pane_search.is_some()
-    {
+    if app.copy_mode.is_some() || app.search_flash.is_some() || app.pane_search.is_some() {
         f.cover_graphics(f.area());
+    }
+    // Every press in a pane starts an empty selection, so covering on that
+    // would make each click hide and replay the images. A real selection
+    // only paints inside its own pane.
+    if let Some(selection) = app.selection.as_ref().filter(|selection| {
+        selection.anchor != selection.cursor
+            || selection
+                .retained
+                .as_ref()
+                .is_some_and(|retained| retained.anchor != retained.cursor)
+    }) {
+        f.cover_graphics(selection.content);
     }
     let t = app.theme.clone();
     // The active i18n catalog (Copy `&'static`), passed to draw fns that don't
@@ -2257,6 +2265,49 @@ mod retained_render_tests {
 
     use crate::terminal::appearance::PaneAppearance;
     use crate::terminal::vt::{create_engine, VtEngineKind};
+
+    #[test]
+    fn a_click_does_not_hide_graphics_and_a_selection_hides_only_its_pane() {
+        let _env = crate::persist::test_env("selection-graphics-occlusion");
+        let (app_tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(100, 30, app_tx).expect("app starts");
+        app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
+            .unwrap();
+        let area = Rect::new(0, 0, 100, 30);
+        let render = |app: &mut App| {
+            let mut buf = Buffer::empty(area);
+            let mut target = RenderTarget::new(&mut buf, area);
+            let projection = render_projection(&mut target, app);
+            (target.graphics_occlusion(), projection.pane_content)
+        };
+        let occlusion = |app: &mut App| render(app).0;
+        let rects = render(&mut app).1;
+        assert_eq!(rects.len(), 2, "two panes are drawn");
+        let (selected, content) = rects[0];
+        let other = rects[1].1;
+        let at = (content.x + 2, content.y + 2);
+        let selection = |cursor| crate::app::Selection {
+            pane: selected,
+            content,
+            anchor: at,
+            cursor,
+            retained: None,
+            scrolled: false,
+            dragging: true,
+        };
+
+        // A press starts an empty selection. It paints nothing, so images stay.
+        app.selection = Some(selection(at));
+        let pressed = occlusion(&mut app);
+        assert!(!pressed.touches(content), "a click must not hide images");
+        assert!(!pressed.touches(other));
+
+        // A real selection hides images only in the pane it highlights.
+        app.selection = Some(selection((at.0 + 5, at.1 + 1)));
+        let dragged = occlusion(&mut app);
+        assert!(dragged.touches(content));
+        assert!(!dragged.touches(other), "other panes keep their images");
+    }
 
     #[test]
     fn successful_terminal_resize_invalidates_committed_search_coordinates() {
