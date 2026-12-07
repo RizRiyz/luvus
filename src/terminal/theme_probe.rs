@@ -255,17 +255,107 @@ pub(crate) fn note_graphics_reply(bytes: &[u8]) {
     }
 }
 
+/// A Graphics or cell-size answer is recognised in keyboard input only for this
+/// long after the question was written. Outside that window `ESC _ G` and
+/// `ESC [ 6 ;` are ordinary keys, so typing can never be taken for an answer.
+#[cfg(unix)]
+const HOST_REPLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+static GRAPHICS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `[graphics, cell size]` answer deadlines. The probe writes from the
+/// handshake or render thread while the input thread reads, so production
+/// shares one slot per process. Tests run filters in parallel threads.
+#[cfg(unix)]
+type ReplyWindows = std::sync::Mutex<[Option<std::time::Instant>; 2]>;
+
+#[cfg(all(unix, not(test)))]
+fn with_reply_windows<R>(visit: impl FnOnce(&ReplyWindows) -> R) -> R {
+    static WINDOWS: ReplyWindows = std::sync::Mutex::new([None, None]);
+    visit(&WINDOWS)
+}
+
+#[cfg(all(unix, test))]
+fn with_reply_windows<R>(visit: impl FnOnce(&ReplyWindows) -> R) -> R {
+    thread_local! {
+        static WINDOWS: ReplyWindows = const { std::sync::Mutex::new([None, None]) };
+    }
+    WINDOWS.with(visit)
+}
+
+/// Accept a late answer of this kind until the window closes. `false` closes it.
+#[cfg(unix)]
+pub(crate) fn set_host_reply_window(graphics: bool, open: bool) {
+    with_reply_windows(|windows| {
+        windows.lock().unwrap_or_else(|error| error.into_inner())[usize::from(!graphics)] =
+            open.then(|| std::time::Instant::now() + HOST_REPLY_WINDOW);
+    });
+}
+
+/// Whether keyboard input may currently contain this kind of answer.
+#[cfg(unix)]
+pub(crate) fn host_reply_expected(graphics: bool) -> bool {
+    with_reply_windows(|windows| {
+        windows.lock().unwrap_or_else(|error| error.into_inner())[usize::from(!graphics)]
+            .is_some_and(|until| std::time::Instant::now() < until)
+    })
+}
+
+/// Terminals known to lack Kitty graphics are never asked. macOS Terminal
+/// prints the unknown query as text. Windows Terminal, which also hosts WSL
+/// shells and sets no `TERM_PROGRAM`, does not draw Kitty images.
+#[cfg(unix)]
+fn host_lacks_kitty_graphics(read_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    match read_env("TERM_PROGRAM") {
+        Some(program) => program == "Apple_Terminal",
+        None => read_env("WT_SESSION").is_some(),
+    }
+}
+
+/// Ask about Kitty graphics after the input reader owns stdin. The answer
+/// arrives as input and is reported through [`set_host_report_handler`].
+/// Returns `false` when nothing was written because this process already
+/// asked, runs nested inside Luvus, or cannot draw graphics.
+pub(crate) fn request_kitty_graphics(out: &mut impl std::io::Write) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        if GRAPHICS_ASKED.swap(true, std::sync::atomic::Ordering::AcqRel)
+            || std::env::var_os("LUVUS_ENV").is_some()
+            || host_lacks_kitty_graphics(|name| std::env::var_os(name))
+        {
+            return Ok(false);
+        }
+        set_host_reply_window(true, true);
+        out.write_all(GRAPHICS_QUERY)?;
+        out.flush()?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = out;
+        Ok(false)
+    }
+}
+
 /// Ask this display whether it draws Kitty graphics. `None` means there was no
 /// answer. Pending events are ordinary input that arrived beside the reply.
 pub fn probe_kitty_graphics() -> (Option<bool>, Vec<Event>) {
     #[cfg(unix)]
     {
+        GRAPHICS_ASKED.store(true, std::sync::atomic::Ordering::Release);
+        if host_lacks_kitty_graphics(|name| std::env::var_os(name)) {
+            return (None, Vec::new());
+        }
         let Some(bytes) =
             read_host_query(GRAPHICS_QUERY, |data| parse_probe_graphics(data).is_some())
         else {
             return (None, Vec::new());
         };
-        (parse_probe_graphics(&bytes), decode_pending_input(&bytes))
+        let answer = parse_probe_graphics(&bytes);
+        // A slow terminal may answer after the bounded wait.
+        set_host_reply_window(true, answer.is_none());
+        (answer, decode_pending_input(&bytes))
     }
     #[cfg(not(unix))]
     {
@@ -283,7 +373,9 @@ pub fn probe_host_cell_size() -> (Option<(u16, u16)>, Vec<Event>) {
         }) else {
             return (None, Vec::new());
         };
-        (parse_cell_size_report(&bytes), decode_pending_input(&bytes))
+        let size = parse_cell_size_report(&bytes);
+        set_host_reply_window(false, size.is_none());
+        (size, decode_pending_input(&bytes))
     }
     #[cfg(not(unix))]
     {
@@ -481,6 +573,26 @@ fn accumulate_osc_responses(data: &[u8]) -> ColorAccumulator {
         i += 1;
     }
     colors
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn terminals_without_kitty_graphics_are_never_asked() {
+    let lacks = |vars: &[(&str, &str)]| {
+        host_lacks_kitty_graphics(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        })
+    };
+    assert!(lacks(&[("TERM_PROGRAM", "Apple_Terminal")]));
+    assert!(lacks(&[("WT_SESSION", "0b8c")]), "Windows Terminal and WSL");
+    assert!(!lacks(&[("TERM_PROGRAM", "ghostty")]));
+    assert!(!lacks(&[
+        ("TERM_PROGRAM", "WezTerm"),
+        ("WT_SESSION", "0b8c")
+    ]));
+    assert!(!lacks(&[]), "unknown terminals may still answer");
 }
 
 #[cfg(test)]

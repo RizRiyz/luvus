@@ -338,8 +338,11 @@ where
         }
     }
 
-    let probe_terminal = match read_handshake_message(&mut reader)? {
-        ServerMessage::Ready { probe_terminal } => probe_terminal,
+    let (probe_terminal, probe_graphics) = match read_handshake_message(&mut reader)? {
+        ServerMessage::Ready {
+            probe_terminal,
+            probe_graphics,
+        } => (probe_terminal, probe_graphics),
         _ => return Err(anyhow!("unexpected handshake negotiation")),
     };
     let mut pending = Vec::new();
@@ -360,7 +363,8 @@ where
         // The sole input reader already owns stdin after initial attach.
         write_cached_terminal_colors(&input.route, &mut writer)?;
     }
-    if !input.started {
+    // Graphics off: never ask the terminal, exactly like a build without them.
+    if probe_graphics && !input.started {
         let (graphics, extra) = crate::terminal::theme_probe::probe_kitty_graphics();
         input.graphics_supported = graphics == Some(true);
         remember_graphics_supported(input.graphics_supported);
@@ -373,6 +377,11 @@ where
             pending.extend(extra);
             remember_cell_fallback(cells);
         }
+    } else if probe_graphics {
+        // The input reader owns stdin after the first attach. Ask once; the
+        // answer arrives as input and reaches the server as `HostGraphics`.
+        let _ = crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
+        input.graphics_supported = graphics_supported();
     }
     protocol::write_message(
         &mut writer,
@@ -516,6 +525,29 @@ where
                 }
             }
             Ok(ServerMessage::OpenUrl(url)) => crate::platform::open_url(&url),
+            Ok(ServerMessage::ProbeHostGraphics) => {
+                // Graphics were turned on after attach. Ask the terminal once;
+                // if this process already asked, report the answer it got.
+                let message =
+                    if crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout())
+                        .unwrap_or(false)
+                    {
+                        // A terminal that prints the unknown question as text is
+                        // healed by a full frame, as after regaining focus.
+                        crossterm::terminal::size()
+                            .ok()
+                            .map(|(cols, rows)| resize_message(cols, rows))
+                    } else {
+                        Some(ClientMessage::HostGraphics {
+                            supported: graphics_supported(),
+                        })
+                    };
+                if let Some(message) = message {
+                    input
+                        .route
+                        .send_if_generation(input.route.generation(), message);
+                }
+            }
             Ok(ServerMessage::SwitchSession { name }) => {
                 // The server retains the source for transactional clients.
                 // This legacy direct-attach path explicitly releases it before
@@ -2254,6 +2286,7 @@ mod tests {
         match protocol::read_message::<_, ServerMessage>(&mut reader).unwrap() {
             ServerMessage::Ready {
                 probe_terminal: true,
+                ..
             } => {}
             _ => panic!("terminal theme should request the client palette"),
         }

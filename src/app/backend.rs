@@ -1825,7 +1825,12 @@ mod tests {
                         let cursor = engine.cursor();
                         assert_eq!(
                             (cursor.x, cursor.y),
-                            if graphics_enabled { (3, 1) } else { (1, 0) }
+                            if graphics_enabled {
+                                (3, 1)
+                            } else {
+                                // The hidden-image marker precedes the text.
+                                (crate::i18n::EN.image_hidden.len() as u16 + 1, 0)
+                            }
                         );
                         assert_eq!(
                             engine.retained_kitty_images().len(),

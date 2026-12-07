@@ -150,13 +150,19 @@ fn is_tracked_prefix(bytes: &[u8]) -> bool {
         prefix.starts_with(bytes) || bytes.starts_with(prefix)
     }) || HOST_REPORT_PREFIXES
         .iter()
-        .any(|prefix| prefix.starts_with(bytes) || bytes.starts_with(prefix))
+        .enumerate()
+        .any(|(index, prefix)| {
+            (prefix.starts_with(bytes) || bytes.starts_with(prefix))
+                && super::host_reply_expected(index == 0)
+        })
 }
 
+/// Only an answer Luvus is waiting for is consumed. Any other `ESC _ G` or
+/// `ESC [ 6 ;` is typing and reaches the pane unchanged.
 fn host_report_kind(bytes: &[u8]) -> Option<ReportKind> {
-    if bytes == b"\x1b_G" {
+    if bytes == b"\x1b_G" && super::host_reply_expected(true) {
         Some(ReportKind::Graphics)
-    } else if bytes == b"\x1b[6;" {
+    } else if bytes == b"\x1b[6;" && super::host_reply_expected(false) {
         Some(ReportKind::CellSize)
     } else {
         None
@@ -426,6 +432,8 @@ impl ColorReplyFilter {
         if kind == ReportKind::Graphics {
             super::note_graphics_reply(&sequence);
         }
+        // One question, one answer: later look-alikes are typing again.
+        super::set_host_reply_window(kind == ReportKind::Graphics, false);
         self.clear();
     }
 
@@ -1136,22 +1144,55 @@ mod tests {
 
     #[test]
     fn graphics_and_cell_size_replies_do_not_become_keys() {
+        let asked = |graphics| super::super::set_host_reply_window(graphics, true);
+        asked(true);
         let graphics = b"\x1b_Gi=1917;OK\x1b\\z";
         assert_eq!(
             filter_bytes(graphics),
             super::super::decode_pending_input(b"z")
         );
+        asked(true);
         let refused = b"\x1b_Gi=1917;ENOTSUPPORTED\x1b\\";
         assert!(filter_bytes(refused).is_empty());
+        asked(true);
         let partial = b"\x1b_Gi=1917;OK";
         assert!(filter_bytes(partial).is_empty());
+        asked(false);
         let cell = b"\x1b[6;20;10t!";
         assert_eq!(filter_bytes(cell), super::super::decode_pending_input(b"!"));
+        asked(false);
         assert_eq!(
             filter_bytes(b"\x1b[6;20;x!"),
             super::super::decode_pending_input(b"x!")
         );
+        asked(false);
         let partial_cell = b"\x1b[6;20;10";
         assert!(filter_bytes(partial_cell).is_empty());
+        super::super::set_host_reply_window(true, false);
+        super::super::set_host_reply_window(false, false);
+    }
+
+    /// Alt+_ then G is typing (bash and zsh: insert last argument). Unless
+    /// Luvus just asked the terminal, nothing that looks like an answer is held.
+    #[test]
+    fn answer_look_alikes_are_typing_unless_luvus_asked() {
+        super::super::set_host_reply_window(true, false);
+        super::super::set_host_reply_window(false, false);
+        for typed in [&b"\x1b_Gi=1917;OK\x1b\\z"[..], b"\x1b_Gx", b"\x1b[6;20;x!"] {
+            assert_eq!(
+                filter_bytes(typed),
+                super::super::decode_pending_input(typed),
+                "unasked look-alikes reach the pane unchanged"
+            );
+        }
+
+        // One question, one answer: the window closes once the answer lands.
+        super::super::set_host_reply_window(true, true);
+        assert!(filter_bytes(b"\x1b_Gi=1917;OK\x1b\\").is_empty());
+        let typed = b"\x1b_Gx";
+        assert_eq!(
+            filter_bytes(typed),
+            super::super::decode_pending_input(typed)
+        );
     }
 }

@@ -539,7 +539,7 @@ fn negotiate_local(
     (cols, rows): (u16, u16),
     generation: u64,
     probe_terminal_colors: impl FnOnce() -> crate::terminal::theme_probe::ProbeResult,
-    probe_graphics: impl FnOnce() -> (Option<bool>, Vec<ratatui::crossterm::event::Event>),
+    probe_kitty_graphics: impl FnOnce() -> (Option<bool>, Vec<ratatui::crossterm::event::Event>),
     probe_cell_size: impl FnOnce() -> (Option<(u16, u16)>, Vec<ratatui::crossterm::event::Event>),
 ) -> Result<LocalNegotiation> {
     protocol::write_message(
@@ -552,10 +552,14 @@ fn negotiate_local(
     )?;
     let mut reader = BufReader::new(reader);
     validate_local_welcome(&mut reader)?;
-    let probe_terminal = match protocol::read_message::<_, ServerMessage>(&mut reader)? {
-        ServerMessage::Ready { probe_terminal } => probe_terminal,
-        _ => return Err(anyhow!("unexpected local server negotiation")),
-    };
+    let (probe_terminal, probe_graphics) =
+        match protocol::read_message::<_, ServerMessage>(&mut reader)? {
+            ServerMessage::Ready {
+                probe_terminal,
+                probe_graphics,
+            } => (probe_terminal, probe_graphics),
+            _ => return Err(anyhow!("unexpected local server negotiation")),
+        };
     // Windows named-pipe flushes block until the peer reads. The server writes
     // EndpointIdentity after Ready, so read it before sending negotiation data.
     let (events_tx, events_rx) = mpsc::sync_channel(8);
@@ -568,17 +572,22 @@ fn negotiate_local(
     if probe_terminal {
         protocol::write_message(writer, &ClientMessage::TerminalColors(probe.colors.clone()))?;
     }
-    let (graphics, extra) = probe_graphics();
-    probe.pending.extend(extra);
-    let graphics_supported = graphics == Some(true);
-    super::client::remember_graphics_supported(graphics_supported);
-    if crate::terminal::kitty_graphics::cell_size_query_required(
-        graphics_supported,
-        super::client::reported_ioctl_cells(),
-    ) {
-        let (cells, extra) = probe_cell_size();
+    // Graphics off: never ask the terminal. A remote session that has them on
+    // asks later through `request_kitty_graphics`.
+    let mut graphics_supported = false;
+    if probe_graphics {
+        let (graphics, extra) = probe_kitty_graphics();
         probe.pending.extend(extra);
-        super::client::remember_cell_fallback(cells);
+        graphics_supported = graphics == Some(true);
+        super::client::remember_graphics_supported(graphics_supported);
+        if crate::terminal::kitty_graphics::cell_size_query_required(
+            graphics_supported,
+            super::client::reported_ioctl_cells(),
+        ) {
+            let (cells, extra) = probe_cell_size();
+            probe.pending.extend(extra);
+            super::client::remember_cell_fallback(cells);
+        }
     }
     protocol::write_message(
         writer,
@@ -1740,7 +1749,16 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                 }
             }
         }
-        ServerMessage::Ready { probe_terminal } => {
+        ServerMessage::Ready {
+            probe_terminal,
+            probe_graphics,
+        } => {
+            // A remote session with graphics on while this display never asked
+            // (local graphics off): ask once now. The answer arrives as input.
+            if probe_graphics {
+                let _ =
+                    crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
+            }
             let is_candidate = candidate
                 .as_ref()
                 .is_some_and(|candidate| candidate.endpoint == endpoint);
@@ -2135,6 +2153,42 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
             // output keeps the fast sparse path.
             if dock_changed {
                 dock.dirty = true;
+            }
+        }
+        ServerMessage::ProbeHostGraphics => {
+            // Graphics were turned on in this session after attach. Ask once;
+            // if this display already asked, report the cached answer.
+            let message =
+                if crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout())
+                    .unwrap_or(false)
+                {
+                    // A full frame heals a terminal that printed the question.
+                    ratatui::crossterm::terminal::size()
+                        .ok()
+                        .map(|(cols, rows)| super::client::resize_message(cols, rows))
+                } else {
+                    Some(ClientMessage::HostGraphics {
+                        supported: super::client::graphics_supported(),
+                    })
+                };
+            if let Some(message) = message {
+                match &endpoint {
+                    Endpoint::Local => {
+                        let _ = send_local(local_writer, &message);
+                    }
+                    Endpoint::Remote {
+                        machine_id,
+                        session,
+                    } => {
+                        if let Some(control) = machines
+                            .get(machine_id)
+                            .and_then(|machine| machine.endpoint(session))
+                            .and_then(|runtime| runtime.control.as_ref())
+                        {
+                            let _ = control.send(&message);
+                        }
+                    }
+                }
             }
         }
         ServerMessage::Notify(message) if endpoint == *active => crate::emit_notification(&message),
@@ -6713,7 +6767,7 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
         let listener = crate::ipc::transport::bind(&sock).unwrap();
         let (app_tx, app_rx) = std::sync::mpsc::channel();
-        let terminal_theme = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let terminal_theme = Arc::new(crate::ipc::server::HandshakeProbes::new(true, false));
         std::thread::spawn(move || {
             let conn = crate::ipc::transport::incoming(&listener).next().unwrap();
             crate::ipc::server::handle_client(7, conn, app_tx, terminal_theme);
@@ -6736,7 +6790,8 @@ mod tests {
         assert!(matches!(
             protocol::read_message::<_, ServerMessage>(&mut reader).unwrap(),
             ServerMessage::Ready {
-                probe_terminal: true
+                probe_terminal: true,
+                ..
             }
         ));
         assert!(matches!(
@@ -6809,9 +6864,11 @@ mod tests {
         // Windows named-pipe flushes wait for the peer to read. The server sends
         // EndpointIdentity after Ready, so a client that writes CellPixels before
         // reading deadlocks with the server and never attaches.
-        for probe_terminal in [false, true] {
+        for (probe_terminal, probe_graphics) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let dir = std::env::temp_dir().join(format!(
-                "luvus-local-negotiation-{}-{probe_terminal}",
+                "luvus-local-negotiation-{}-{probe_terminal}-{probe_graphics}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
@@ -6819,7 +6876,10 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
             let listener = crate::ipc::transport::bind(&sock).unwrap();
             let (app_tx, app_rx) = std::sync::mpsc::channel();
-            let terminal_theme = Arc::new(std::sync::atomic::AtomicBool::new(probe_terminal));
+            let terminal_theme = Arc::new(crate::ipc::server::HandshakeProbes::new(
+                probe_terminal,
+                probe_graphics,
+            ));
             std::thread::spawn(move || {
                 let conn = crate::ipc::transport::incoming(&listener).next().unwrap();
                 crate::ipc::server::handle_client(1, conn, app_tx, terminal_theme);
@@ -6866,9 +6926,11 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("client negotiation must finish");
             assert_eq!(result, Ok(()));
-            assert!(
+            assert_eq!(
                 graphics_probed.load(std::sync::atomic::Ordering::Acquire),
-                "graphics is independent of palette probe"
+                probe_graphics,
+                "the terminal is asked about graphics only while they are on, \
+                 independently of the palette probe"
             );
             let _ = std::fs::remove_file(&sock);
             let _ = std::fs::remove_dir(&dir);

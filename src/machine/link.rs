@@ -371,7 +371,7 @@ fn verify_endpoint_with_mode(
                         }
                         welcomed = true;
                     }
-                    ServerMessage::Ready { probe_terminal } if welcomed => {
+                    ServerMessage::Ready { probe_terminal, .. } if welcomed => {
                         if probe_terminal {
                             task.control.send(&ClientMessage::TerminalColors(None))?;
                         }

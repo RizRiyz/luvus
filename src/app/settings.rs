@@ -1132,6 +1132,7 @@ impl App {
     fn apply_language(&mut self, code: &str) {
         self.config.language = code.to_string();
         self.catalog = crate::i18n::by_code(code);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(self.catalog.image_hidden);
         self.persist_config_patch(&serde_json::json!({"language": code}));
     }
 

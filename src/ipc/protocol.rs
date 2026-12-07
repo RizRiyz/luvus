@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::sound::SoundSignal;
 use crate::terminal::theme_probe::TerminalColors;
 
-/// 25 adds `ClientMessage::HostGraphics`. 24 adds Kitty graphics bytes to
+/// 25 adds `ClientMessage::HostGraphics`, `Ready.probe_graphics`, and
+/// `ServerMessage::ProbeHostGraphics`. 24 adds Kitty graphics bytes to
 /// `FrameData` and `FrameDiff`. 23 adds `TerminalColors.palette_mask` so
 /// unreported ANSI slots are not invented. `Hello` stays frozen; mismatched
 /// peers still stop at Welcome.
@@ -224,6 +225,9 @@ pub enum ServerMessage {
     /// still decode the version-mismatch reply from an older server.
     Ready {
         probe_terminal: bool,
+        /// Kitty graphics are enabled, so the client asks its terminal whether
+        /// it can draw images. While they are off the client never asks.
+        probe_graphics: bool,
     },
     /// Exact client-owned Workspaces dock for the current viewport. `None`
     /// means the client must use its modal/mobile fallback.
@@ -266,6 +270,9 @@ pub enum ServerMessage {
         text: String,
         receipt: u64,
     },
+    /// Kitty graphics were turned on after this client attached. It asks its
+    /// terminal once and answers with `ClientMessage::HostGraphics`.
+    ProbeHostGraphics,
 }
 
 /// The only historical pre-negotiation server shape that shipped with

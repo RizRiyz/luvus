@@ -432,10 +432,14 @@ pub fn run() -> Result<()> {
     app.reconcile_automations();
     shutdown::install(tx.clone());
 
-    // New attaches probe only while Terminal or theme-follow needs host colors.
-    let terminal_theme = Arc::new(AtomicBool::new(app.wants_host_color_probe()));
+    // New attaches probe only while Terminal or theme-follow needs host colors,
+    // and ask about Kitty graphics only while that setting is on.
+    let handshake = Arc::new(HandshakeProbes::new(
+        app.wants_host_color_probe(),
+        app.config.kitty_graphics,
+    ));
     api::start_server(api_listener, tx.clone(), events);
-    start_client_listener(client_listener, tx.clone(), terminal_theme.clone());
+    start_client_listener(client_listener, tx.clone(), handshake.clone());
     drop(startup_lock);
     let restored_workspaces = app.workspaces.len() as u64;
     let restored_tabs = app
@@ -493,7 +497,10 @@ pub fn run() -> Result<()> {
     // rate so their final coalesced revision is not delayed.
     let mut last_rearm = Instant::now();
     loop {
-        terminal_theme.store(app.wants_host_color_probe(), Ordering::Relaxed);
+        handshake
+            .terminal_theme
+            .store(app.wants_host_color_probe(), Ordering::Relaxed);
+        sync_graphics_probe(&handshake, app.config.kitty_graphics, &clients);
         // Pending + clients attached → wait only until the cap frees up.
         // Otherwise sleep until the next real deadline, or block on the
         // channel when nothing is due (PTY/API/client/signal wake the loop).
@@ -2246,16 +2253,44 @@ fn bind_client_listener(
     transport::bind(path)
 }
 
+/// What a new attach asks its host terminal during the handshake.
+#[derive(Default)]
+pub(crate) struct HandshakeProbes {
+    pub(crate) terminal_theme: AtomicBool,
+    pub(crate) kitty_graphics: AtomicBool,
+}
+
+impl HandshakeProbes {
+    pub(crate) fn new(terminal_theme: bool, kitty_graphics: bool) -> Self {
+        Self {
+            terminal_theme: AtomicBool::new(terminal_theme),
+            kitty_graphics: AtomicBool::new(kitty_graphics),
+        }
+    }
+}
+
+/// New attaches learn the Kitty setting from `Ready`. When it turns on, clients
+/// already attached are asked once; each asks its own terminal at most once.
+fn sync_graphics_probe(handshake: &HandshakeProbes, enabled: bool, clients: &Clients) {
+    if !enabled {
+        handshake.kitty_graphics.store(false, Ordering::Relaxed);
+    } else if !handshake.kitty_graphics.swap(true, Ordering::Relaxed) {
+        for client in clients.values() {
+            let _ = client.send_control(ServerMessage::ProbeHostGraphics);
+        }
+    }
+}
+
 fn start_client_listener(
     listener: transport::Listener,
     app_tx: Sender<AppEvent>,
-    terminal_theme: Arc<AtomicBool>,
+    handshake: Arc<HandshakeProbes>,
 ) {
     thread::spawn(move || {
         for (id, stream) in (1u64..).zip(transport::incoming(&listener)) {
             let app_tx = app_tx.clone();
-            let terminal_theme = terminal_theme.clone();
-            thread::spawn(move || handle_client(id, stream, app_tx, terminal_theme));
+            let handshake = handshake.clone();
+            thread::spawn(move || handle_client(id, stream, app_tx, handshake));
         }
     });
 }
@@ -2289,7 +2324,7 @@ pub(super) fn handle_client(
     id: u64,
     stream: Conn,
     app_tx: Sender<AppEvent>,
-    terminal_theme: Arc<AtomicBool>,
+    handshake: Arc<HandshakeProbes>,
 ) {
     let mut reader = BufReader::new(stream.clone());
     let mut writer = stream;
@@ -2343,8 +2378,17 @@ pub(super) fn handle_client(
         return;
     }
 
-    let probe_terminal = terminal_theme.load(Ordering::Relaxed);
-    if protocol::write_message(&mut writer, &ServerMessage::Ready { probe_terminal }).is_err() {
+    let probe_terminal = handshake.terminal_theme.load(Ordering::Relaxed);
+    let probe_graphics = handshake.kitty_graphics.load(Ordering::Relaxed);
+    if protocol::write_message(
+        &mut writer,
+        &ServerMessage::Ready {
+            probe_terminal,
+            probe_graphics,
+        },
+    )
+    .is_err()
+    {
         return;
     }
     if protocol::write_message(
@@ -2890,7 +2934,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let conn = crate::ipc::transport::incoming(&listener).next().unwrap();
             let (tx, _rx) = mpsc::channel();
-            handle_client(1, conn, tx, Arc::new(AtomicBool::new(false)));
+            handle_client(1, conn, tx, Arc::new(super::HandshakeProbes::default()));
         });
 
         let mut client = crate::ipc::transport::connect(&sock).unwrap();
@@ -3162,6 +3206,35 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn turning_graphics_on_asks_attached_clients_once() {
+        let handshake = super::HandshakeProbes::new(false, false);
+        let (first, first_rx) = display_client(80, 24, 1);
+        let (second, second_rx) = display_client(80, 24, 2);
+        let clients: super::Clients = HashMap::from([(1, first), (2, second)]);
+        let probes = |rx: &mpsc::Receiver<ServerMessage>| {
+            rx.try_iter()
+                .filter(|message| matches!(message, ServerMessage::ProbeHostGraphics))
+                .count()
+        };
+
+        // Off: nobody is asked, and new attaches are told not to ask.
+        super::sync_graphics_probe(&handshake, false, &clients);
+        assert_eq!((probes(&first_rx), probes(&second_rx)), (0, 0));
+        assert!(!handshake.kitty_graphics.load(Ordering::Relaxed));
+
+        // Turning it on asks every attached client once, not every tick.
+        super::sync_graphics_probe(&handshake, true, &clients);
+        super::sync_graphics_probe(&handshake, true, &clients);
+        assert_eq!((probes(&first_rx), probes(&second_rx)), (1, 1));
+        assert!(handshake.kitty_graphics.load(Ordering::Relaxed));
+
+        // Off and on again asks again; each client answers from its cache.
+        super::sync_graphics_probe(&handshake, false, &clients);
+        super::sync_graphics_probe(&handshake, true, &clients);
+        assert_eq!((probes(&first_rx), probes(&second_rx)), (1, 1));
     }
 
     #[test]

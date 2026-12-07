@@ -39,6 +39,38 @@ thread_local! {
     static RUNTIME_CELLS: RefCell<Arc<RuntimeCells>> = RefCell::new(Arc::new(RuntimeCells::default()));
 }
 
+/// Localized text a pane shows where an image was sent while graphics are off.
+/// Read only when a program displays an image, so a language change also
+/// applies to panes that already exist.
+/// Parallel unit tests keep their own language.
+#[cfg(not(test))]
+static HIDDEN_IMAGE_MARKER: std::sync::RwLock<&'static str> = std::sync::RwLock::new("");
+#[cfg(test)]
+thread_local! {
+    static HIDDEN_IMAGE_MARKER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+pub(crate) fn set_hidden_image_marker(text: &'static str) {
+    #[cfg(not(test))]
+    if let Ok(mut marker) = HIDDEN_IMAGE_MARKER.write() {
+        *marker = text;
+    }
+    #[cfg(test)]
+    HIDDEN_IMAGE_MARKER.with(|marker| marker.set(text));
+}
+
+pub(crate) fn hidden_image_marker() -> &'static str {
+    #[cfg(not(test))]
+    let text = HIDDEN_IMAGE_MARKER.read().map_or("", |marker| *marker);
+    #[cfg(test)]
+    let text = HIDDEN_IMAGE_MARKER.with(std::cell::Cell::get);
+    if text.is_empty() {
+        crate::i18n::EN.image_hidden
+    } else {
+        text
+    }
+}
+
 /// Engines created on this thread share the server's host-draw flag.
 pub(crate) fn install_host_draw(flag: Arc<AtomicBool>) {
     HOST_DRAW.with(|slot| *slot.borrow_mut() = flag);

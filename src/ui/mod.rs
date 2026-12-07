@@ -617,7 +617,9 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     f.occlusion = crate::terminal::kitty_graphics::Occlusion::default();
     // Cell-style overlays do not yet publish individual painted spans. Treat
     // these conservatively as opaque, independently of retained-render eligibility.
-    if app.copy_mode.is_some() || app.search_flash.is_some() || app.pane_search.is_some() {
+    // Copy mode clips images under its highlighted cells in each pane, like
+    // a mouse selection, instead of hiding every image on screen.
+    if app.search_flash.is_some() || app.pane_search.is_some() {
         f.cover_graphics(f.area());
     }
     let t = app.theme.clone();
@@ -2335,6 +2337,99 @@ mod retained_render_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn copy_mode_occludes_only_its_highlight() {
+        let _env = crate::persist::test_env("copy-mode-graphics-occlusion");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
+            .unwrap();
+        let selected = app.layout().focus;
+        let (response, _rx) = mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            40,
+            20,
+            response,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        app.panes.get_mut(&selected).unwrap().engine = engine;
+        let area = Rect::new(0, 0, 100, 30);
+        let render = |app: &mut App| {
+            let mut buf = Buffer::empty(area);
+            let mut target = RenderTarget::new(&mut buf, area);
+            let projection = render_projection(&mut target, app);
+            (target.graphics_occlusion(), projection.pane_content)
+        };
+        let panes = render(&mut app).1;
+        let content = panes.iter().find(|(id, _)| *id == selected).unwrap().1;
+        app.copy_mode = Some(crate::app::CopyMode {
+            pane: selected,
+            anchor: (1, 0),
+            cursor: (1, 4),
+            saved_scroll: 0,
+            pending_count: 0,
+        });
+        let (covered, panes) = render(&mut app);
+        let cell = |col, row| Rect::new(content.x + col, content.y + row, 1, 1);
+        assert!(
+            covered.touches(cell(0, 1)),
+            "the highlight hides what it covers"
+        );
+        assert!(covered.touches(cell(4, 1)), "the copy cursor stays visible");
+        assert!(!covered.touches(cell(6, 1)));
+        assert!(
+            !covered.touches(cell(0, 3)),
+            "rows outside the highlight keep images"
+        );
+        for (id, rect) in panes {
+            if id != selected {
+                assert!(!covered.touches(rect), "other panes keep their images");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_the_terminal_cannot_draw_is_labeled_in_its_area() {
+        let _env = crate::persist::test_env("undrawable-image-note");
+        let (app_tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(100, 30, app_tx).expect("app starts");
+        app.config.kitty_graphics = true;
+        app.set_client_cell_pixels(10, 20);
+        app.set_host_graphics_ready(false);
+        let area = Rect::new(0, 0, 100, 30);
+        let note = app.catalog.image_unsupported;
+        let shows_note = |app: &mut App| {
+            let mut buf = Buffer::empty(area);
+            let mut target = RenderTarget::new(&mut buf, area);
+            render_projection(&mut target, app);
+            (0..area.height).any(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(note)
+            })
+        };
+        assert!(!shows_note(&mut app), "no image, no note");
+        app.focused()
+            .expect("a pane")
+            .engine
+            .lock()
+            .unwrap()
+            .advance(b"\r\n\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,c=10,r=3;AAAAAA==\x1b\\");
+        assert!(shows_note(&mut app), "the reserved area explains itself");
+        app.set_host_graphics_ready(true);
+        assert!(
+            !shows_note(&mut app),
+            "a terminal that draws shows the image"
+        );
+        app.set_host_graphics_ready(false);
+        app.config.kitty_graphics = false;
+        app.refresh_host_draw();
+        assert!(!shows_note(&mut app), "graphics off draws no overlay");
     }
 
     #[test]

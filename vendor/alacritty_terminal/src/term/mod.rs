@@ -332,6 +332,10 @@ pub struct Term<T> {
     history_cache_dirty: bool,
     deferred_history_maintenance: bool,
 
+    /// Text written where a Kitty image would be displayed on the primary
+    /// screen. `None` keeps image commands silent.
+    hidden_image_marker: Option<fn() -> &'static str>,
+
     /// Config directly for the terminal.
     config: Config,
 }
@@ -454,6 +458,7 @@ impl<T> Term<T> {
             damage,
             history_cache_dirty: false,
             deferred_history_maintenance: false,
+            hidden_image_marker: None,
             config,
             grid,
             tabs,
@@ -530,6 +535,30 @@ impl<T> Term<T> {
     /// all cold rows while the resize caller holds the terminal lock.
     pub fn set_deferred_history_maintenance(&mut self, enabled: bool) {
         self.deferred_history_maintenance = enabled;
+    }
+
+    /// Write `marker()` at the cursor when a program displays a Kitty image
+    /// that this terminal does not draw. The alternate screen stays untouched
+    /// so full-screen layouts never shift.
+    pub fn set_hidden_image_marker(&mut self, marker: Option<fn() -> &'static str>) {
+        self.hidden_image_marker = marker;
+    }
+
+    /// Write the hidden-image marker at the cursor, if one is set and the
+    /// primary screen is active.
+    pub fn write_hidden_image_marker(&mut self)
+    where
+        T: EventListener,
+    {
+        let Some(marker) = self.hidden_image_marker else {
+            return;
+        };
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        for c in marker().chars() {
+            self.input(c);
+        }
     }
 
     /// One bounded block per grid. Cursors must reset after input or resize.
@@ -1752,6 +1781,11 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn substitute(&mut self) {
         trace!("[unimplemented] Substitute");
+    }
+
+    #[inline]
+    fn kitty_image_display(&mut self) {
+        self.write_hidden_image_marker();
     }
 
     /// Run LF/NL.

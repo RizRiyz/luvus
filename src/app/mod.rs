@@ -3536,6 +3536,7 @@ impl App {
         let theme = theme_registry.theme_or_default(&config.theme);
         let pane_appearance = child_appearance(&theme_registry, &config.theme, &theme, None);
         let catalog = crate::i18n::by_code(&config.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let shell = crate::platform::resolve_shell(&config.shell);
         let keymap = keys::build_keymap(&config.keybindings);
@@ -4352,6 +4353,7 @@ impl App {
 
         crate::layout::set_gaps(config.layout.col_gap, config.layout.row_gap);
         let catalog = crate::i18n::by_code(&config.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let mut bar = crate::bar::BarState::default();
         bar.sync_modules(&modules);
@@ -6125,6 +6127,11 @@ impl App {
         // In-flight workers and running engines share this current pair. No
         // engine lock or passive rendering projection participates in updates.
         self.runtime_cells.set(width, height);
+    }
+
+    /// Whether the interactive client's terminal draws Kitty graphics.
+    pub(crate) fn host_graphics_ready(&self) -> bool {
+        self.host_graphics_ready
     }
 
     pub(crate) fn set_host_graphics_ready(&mut self, ready: bool) {

@@ -86,18 +86,31 @@ application-cursor pager), Luvus forwards those keys unchanged. `Shift+↑`,
 
 Kitty graphics are off until `kitty_graphics` is `true` in **Settings → General**
 or `config.json`. While the option is off, pane output is parsed as ordinary
-text and is not scanned for graphics. On Unix, thin clients still probe the
-host terminal, but they do not display images or acknowledge child graphics
-queries while the option is off. Turning it on uses that probe; turning it off
-deletes images this client already placed.
+text and is not scanned for graphics, clients never ask the host terminal about
+graphics, and child graphics queries are not acknowledged. When a program
+displays an image on the main screen while the option is off, the pane shows a
+one-line note where the image would be, such as
+`[image hidden: turn on Show Kitty graphics in Settings]`, in the configured
+language. Full-screen programs on the alternate screen get no note, so their
+layout never shifts. Transfers without a display request, queries, and Unicode
+placeholder placements add nothing. While it is on, each
+Unix client asks its host terminal once: when it attaches, or when the option is
+turned on. Only the reply to that question is taken from keyboard input, for at
+most five seconds. macOS Terminal and Windows Terminal (including WSL shells
+inside it) are never asked, because they do not draw Kitty images. In a terminal
+that cannot draw images, each image's area shows
+`[image: this terminal can't display images]` instead of empty space; the image
+is kept, so a client in a terminal that draws images still shows it. Turning
+the option off deletes images this client already placed.
 
 Images use direct placements clipped to the pane, not Unicode placeholder cells.
-They follow retained rows when scrolling. Dragging to select text clips images
-at the highlighted cells on each display. Menus, submenus, and toasts hide only
-the part of an image they cover; closing them restores the image without
-retransmitting retained pixels. Dimmed full-screen dialogs hide images behind
-their backdrop. Cropping adds at most 32 extra placement rectangles per client
-frame; if this budget is exceeded, intersecting images are hidden whole while
+They follow retained rows when scrolling. Dragging to select text, or selecting
+in copy mode, clips images only at the highlighted cells on each display.
+Menus, submenus, and toasts hide only the part of an image they cover; closing
+them restores the image without retransmitting retained pixels. Dimmed
+full-screen dialogs hide images behind their backdrop. Cropping adds at most 32
+extra placement rectangles per client frame; if this budget is exceeded,
+intersecting images are hidden whole while
 untouched images remain visible. Passive clients use their own display and
 overlay geometry without moving the child application's cursor. Client-owned
 machine selectors and delete dialogs conservatively hide active image placements;

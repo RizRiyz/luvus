@@ -359,6 +359,49 @@ fn placement_scrolls_with_its_row_and_leaves_width_one_cells() {
 }
 
 #[test]
+fn hidden_image_leaves_a_marker_on_the_primary_screen_only_while_off() {
+    use crate::terminal::vt::VtEngine;
+
+    let marker = hidden_image_marker();
+    let marked = |engine: &crate::terminal::vt::alacritty::AlacrittyEngine| {
+        engine
+            .screen_rows()
+            .iter()
+            .filter(|row| row.contains(marker))
+            .count()
+    };
+    install_kitty_pipeline(Arc::new(KittyPipeline::new(false)));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(80, 6, tx, 64 * 1024);
+    // A chunked image is one marker. Transmit-only, queries, and Unicode
+    // placeholder placements write nothing.
+    engine.advance(b"\x1b_Ga=T,f=100,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\\r\n");
+    engine.advance(
+        b"\x1b_Ga=t,i=3;AAAA\x1b\\\x1b_Ga=q,i=9;AAAA\x1b\\\x1b_Ga=p,U=1,i=3\x1b\\text\r\n",
+    );
+    // A full-screen program keeps its layout.
+    engine.advance(b"\x1b[?1049h\x1b_Ga=T;AAAA\x1b\\\x1b[?1049l");
+    // A put split across reads.
+    for piece in [&b"\x1b_G"[..], b"a=p,i=3", b"\x1b", b"\\\r\n"] {
+        engine.advance(piece);
+    }
+    engine.finish_output_batch();
+    let rows = engine.screen_rows();
+    assert_eq!(rows[0].trim_end(), marker);
+    assert_eq!(rows[1].trim_end(), "text");
+    assert_eq!(rows[2].trim_end(), marker);
+    assert_eq!(marked(&engine), 2);
+
+    // While graphics are on, the image never reaches the text grid.
+    install_kitty_pipeline(Arc::new(KittyPipeline::new(true)));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(80, 6, tx, 64 * 1024);
+    engine.advance(b"\x1b_Ga=T,f=100;AAAA\x1b\\\r\n");
+    engine.finish_output_batch();
+    assert_eq!(marked(&engine), 0);
+}
+
+#[test]
 fn query_reports_only_supported_transfer_and_honors_quiet_without_mutation() {
     let mut graphics = PaneGraphics::default();
     let mut plain = Vec::new();

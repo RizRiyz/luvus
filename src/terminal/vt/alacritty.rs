@@ -279,6 +279,9 @@ pub struct AlacrittyEngine {
     kitty_generation: u64,
     /// VTE owns a partial escape/codepoint or sync that began before enable.
     kitty_handoff: bool,
+    /// A command split by a graphics toggle finishes without a hidden-image
+    /// marker; the marker returns at the next VTE ground state.
+    hidden_image_marker_paused: bool,
     runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     /// Bytes and graphics commands held until CSI ?2026 l, in arrival order.
     sync_hold: Option<Vec<HeldPiece>>,
@@ -357,6 +360,9 @@ impl AlacrittyEngine {
         };
         let mut term = Term::new(config, &dims, proxy);
         term.set_deferred_history_maintenance(true);
+        // VTE only sees a Kitty image command while graphics are off: the
+        // graphics pipeline consumes them while the setting is on.
+        term.set_hidden_image_marker(Some(crate::terminal::kitty_graphics::hidden_image_marker));
         let kitty_pipeline = crate::terminal::kitty_graphics::current_kitty_pipeline();
         let kitty_generation = kitty_pipeline.generation();
         AlacrittyEngine {
@@ -380,6 +386,7 @@ impl AlacrittyEngine {
             kitty_pipeline,
             kitty_generation,
             kitty_handoff: false,
+            hidden_image_marker_paused: false,
             runtime_cells: crate::terminal::kitty_graphics::runtime_source(),
             sync_hold: None,
             sync_held_bytes: 0,
@@ -648,6 +655,7 @@ impl VtEngine for AlacrittyEngine {
             self.ingest_child_output(bytes);
         } else {
             self.parser.advance(&mut self.term, bytes);
+            self.resume_hidden_image_marker();
         }
         self.output_generation = self.output_generation.wrapping_add(1);
     }
@@ -1896,6 +1904,19 @@ impl AlacrittyEngine {
         let pending = self.graphics.abandon_stream();
         self.feed_terminal(&pending);
         self.kitty_handoff = !self.parser.is_ground();
+        if self.kitty_handoff {
+            self.hidden_image_marker_paused = true;
+            self.term.set_hidden_image_marker(None);
+        }
+    }
+
+    fn resume_hidden_image_marker(&mut self) {
+        if self.hidden_image_marker_paused && self.parser.is_ground() {
+            self.hidden_image_marker_paused = false;
+            self.term.set_hidden_image_marker(Some(
+                crate::terminal::kitty_graphics::hidden_image_marker,
+            ));
+        }
     }
 
     fn ingest_child_output(&mut self, mut bytes: &[u8]) {
@@ -1911,6 +1932,7 @@ impl AlacrittyEngine {
             // advance loaded the generation.
             if self.kitty_generation & 1 == 0 {
                 self.parser.advance(&mut self.term, bytes);
+                self.resume_hidden_image_marker();
                 return;
             }
         }
@@ -1926,6 +1948,7 @@ impl AlacrittyEngine {
                 bytes = rest;
             }
             self.kitty_handoff = false;
+            self.resume_hidden_image_marker();
         }
         if self.sync_hold.is_none()
             && self.plain_prefix.is_empty()
