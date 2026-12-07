@@ -98,10 +98,12 @@ Unix client asks its host terminal once: when it attaches, or when the option is
 turned on. Only the reply to that question is taken from keyboard input, for at
 most five seconds. macOS Terminal and Windows Terminal (including WSL shells
 inside it) are never asked, because they do not draw Kitty images. In a terminal
-that cannot draw images, each image's area shows
-`[image: this terminal can't display images]` instead of empty space; the image
-is kept, so a client in a terminal that draws images still shows it. Turning
-the option off deletes images this client already placed.
+that cannot draw images, each image's own cells show
+`[image: this terminal can't display images]` instead of empty space. The note
+does not cover text beside the image. Each client uses its own terminal's
+answer, including a saved remote session. The image is kept, so a client in a
+terminal that draws images still shows it. Turning the option off deletes
+images this client already placed.
 
 Images use direct placements clipped to the pane, not Unicode placeholder cells.
 They follow retained rows when scrolling. Dragging to select text, or selecting

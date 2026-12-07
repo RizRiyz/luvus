@@ -1844,6 +1844,11 @@ fn render_client(
             }
             FULL_TERMINAL_PROJECTIONS.fetch_add(1, Ordering::Relaxed);
             client.render_buf.reset();
+            app.set_render_display(
+                client.graphics_usable(),
+                client.cell_width_px,
+                client.cell_height_px,
+            );
             let mut target = ui::RenderTarget::new(&mut client.render_buf, area);
             let (shell_overlay, session_slot, session_button, shell_geometry) = if interactive {
                 ui::render_into(&mut target, app);
@@ -1884,6 +1889,7 @@ fn render_client(
                 )
             };
             client.graphics_occlusion = target.graphics_occlusion();
+            app.clear_render_display();
             (
                 target.cursor(),
                 target.cursor_visible(),

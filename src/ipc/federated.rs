@@ -848,6 +848,13 @@ fn run_inner(
                 dock.dirty = true;
             }
             ShellEvent::Input(message) => {
+                if let ClientMessage::HostGraphics { supported } = message {
+                    // The answer belongs to this display. A remote session that
+                    // asked while local graphics were off must not keep the
+                    // cached rejection after the host replies.
+                    deliver_host_graphics(supported, &machines, &writer)?;
+                    continue;
+                }
                 if let ClientMessage::TerminalColors(colors) = &message {
                     if let Ok(mut cached) = host_colors.lock() {
                         *cached = colors.clone();
@@ -4823,7 +4830,7 @@ fn request_switch_at_size(
                 &ClientMessage::ShellDockLayout(dock_layout(&endpoint, machines, 0)),
             )?;
             let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
-            for message in prepare_surface_messages(&colors) {
+            for message in prepare_surface_messages(&colors, super::client::graphics_supported()) {
                 send_local(local_writer, &message)?;
             }
             send_local(local_writer, &super::client::resize_message(cols, rows))?;
@@ -4861,7 +4868,7 @@ fn request_switch_at_size(
                 local_workspace_count,
             )))?;
             let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
-            for message in prepare_surface_messages(&colors) {
+            for message in prepare_surface_messages(&colors, super::client::graphics_supported()) {
                 control.send(&message)?;
             }
             control.send(&super::client::resize_message(cols, rows))?;
@@ -4902,7 +4909,7 @@ fn commit_candidate(
     // Store the latest host colors before Active, so the server applies this
     // display's cache instead of a focus reply it may suppress as unchanged.
     let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
-    for message in activate_surface_messages(&colors) {
+    for message in activate_surface_messages(&colors, super::client::graphics_supported()) {
         send_surface(&endpoint, &message, machines, local_writer)?;
     }
     // Once a complete candidate frame is valid, suspend the previous direct
@@ -4947,20 +4954,54 @@ fn remote_probe_preface(
 
 fn prepare_surface_messages(
     colors: &Option<crate::terminal::theme_probe::TerminalColors>,
-) -> [ClientMessage; 2] {
+    graphics_supported: bool,
+) -> [ClientMessage; 3] {
     [
         ClientMessage::SurfaceInterest(SurfaceInterest::Prepared),
         ClientMessage::TerminalColors(colors.clone()),
+        ClientMessage::HostGraphics {
+            supported: graphics_supported,
+        },
     ]
 }
 
 fn activate_surface_messages(
     colors: &Option<crate::terminal::theme_probe::TerminalColors>,
-) -> [ClientMessage; 2] {
+    graphics_supported: bool,
+) -> [ClientMessage; 3] {
     [
         ClientMessage::TerminalColors(colors.clone()),
+        ClientMessage::HostGraphics {
+            supported: graphics_supported,
+        },
         ClientMessage::SurfaceInterest(SurfaceInterest::Active),
     ]
+}
+
+/// Give every connected session this display's graphics answer. A dropped
+/// remote does not disconnect the local session.
+fn deliver_host_graphics(
+    supported: bool,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+) -> Result<()> {
+    let message = ClientMessage::HostGraphics { supported };
+    send_local(local_writer, &message)?;
+    for (machine_id, machine) in machines {
+        if machine.runtime.control.is_none() {
+            continue;
+        }
+        let _ = send_surface(
+            &Endpoint::Remote {
+                machine_id: machine_id.clone(),
+                session: machine.session(),
+            },
+            &message,
+            machines,
+            local_writer,
+        );
+    }
+    Ok(())
 }
 
 fn send_interest(
@@ -6841,7 +6882,7 @@ mod tests {
             palette: [[0; 3]; 16],
             palette_mask: 0,
         });
-        let prepare = prepare_surface_messages(&colors);
+        let prepare = prepare_surface_messages(&colors, true);
         assert!(matches!(
             prepare[0],
             ClientMessage::SurfaceInterest(SurfaceInterest::Prepared)
@@ -6849,12 +6890,20 @@ mod tests {
         assert!(
             matches!(&prepare[1], ClientMessage::TerminalColors(Some(seen)) if seen.bg == [8, 8, 8])
         );
-        let activate = activate_surface_messages(&colors);
+        assert!(matches!(
+            prepare[2],
+            ClientMessage::HostGraphics { supported: true }
+        ));
+        let activate = activate_surface_messages(&colors, true);
         assert!(
             matches!(&activate[0], ClientMessage::TerminalColors(Some(seen)) if seen.bg == [8, 8, 8])
         );
         assert!(matches!(
             activate[1],
+            ClientMessage::HostGraphics { supported: true }
+        ));
+        assert!(matches!(
+            activate[2],
             ClientMessage::SurfaceInterest(SurfaceInterest::Active)
         ));
     }

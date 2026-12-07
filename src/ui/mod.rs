@@ -2402,34 +2402,48 @@ mod retained_render_tests {
         app.set_host_graphics_ready(false);
         let area = Rect::new(0, 0, 100, 30);
         let note = app.catalog.image_unsupported;
-        let shows_note = |app: &mut App| {
+        let rows = |app: &mut App| {
             let mut buf = Buffer::empty(area);
             let mut target = RenderTarget::new(&mut buf, area);
             render_projection(&mut target, app);
-            (0..area.height).any(|y| {
-                (0..area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-                    .contains(note)
-            })
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
         };
-        assert!(!shows_note(&mut app), "no image, no note");
+        assert!(
+            rows(&mut app).iter().all(|row| !row.contains(note)),
+            "no image, no note"
+        );
         app.focused()
             .expect("a pane")
             .engine
             .lock()
             .unwrap()
-            .advance(b"\r\n\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,c=10,r=3;AAAAAA==\x1b\\");
-        assert!(shows_note(&mut app), "the reserved area explains itself");
-        app.set_host_graphics_ready(true);
+            .advance(b"KEEP\x1b[1;11H\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,c=8,r=1,C=1;AAAAAA==\x1b\\");
+        let labeled = rows(&mut app)
+            .into_iter()
+            .find(|row| row.contains("KEEP"))
+            .expect("the text beside the image");
+        assert!(labeled.contains(&note[..8]), "the image cells explain it");
         assert!(
-            !shows_note(&mut app),
-            "a terminal that draws shows the image"
+            !labeled.contains(&note[8..]),
+            "the note stays inside the image"
         );
+        // The foreground can draw. A passive client that cannot still gets the note.
+        app.set_host_graphics_ready(true);
+        assert!(rows(&mut app).iter().all(|row| !row.contains(&note[..8])));
+        app.set_render_display(false, 8, 16);
+        assert!(rows(&mut app).iter().any(|row| row.contains(&note[..8])));
+        app.clear_render_display();
+        assert!(rows(&mut app).iter().all(|row| !row.contains(&note[..8])));
         app.set_host_graphics_ready(false);
         app.config.kitty_graphics = false;
         app.refresh_host_draw();
-        assert!(!shows_note(&mut app), "graphics off draws no overlay");
+        assert!(rows(&mut app).iter().all(|row| !row.contains(&note[..8])));
     }
 
     #[test]

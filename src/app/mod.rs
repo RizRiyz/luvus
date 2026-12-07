@@ -2638,6 +2638,13 @@ enum UiRepeatContext {
     Empty,
 }
 
+#[derive(Clone, Copy)]
+struct RenderDisplay {
+    graphics_ready: bool,
+    cell_width_px: u16,
+    cell_height_px: u16,
+}
+
 pub struct App {
     pub panes: HashMap<PaneId, Pane>,
     /// A short, event-driven rendezvous between PTY EOF and process reaping.
@@ -3345,6 +3352,9 @@ pub struct App {
     kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
     /// The foreground display can draw, independent of `config.kitty_graphics`.
     host_graphics_ready: bool,
+    /// The client whose frame is being drawn. Passive clients do not replace
+    /// the foreground answer or the shared cell size.
+    render_display: Option<RenderDisplay>,
     /// Current foreground cell pair, shared before a worker starts its PTY.
     pub(crate) runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     // Hit-test geometry from the last render, for mouse clicks.
@@ -3911,6 +3921,7 @@ impl App {
             host_draw,
             kitty_pipeline,
             host_graphics_ready: false,
+            render_display: None,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -4694,6 +4705,7 @@ impl App {
             host_draw,
             kitty_pipeline,
             host_graphics_ready: false,
+            render_display: None,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -6129,9 +6141,30 @@ impl App {
         self.runtime_cells.set(width, height);
     }
 
-    /// Whether the interactive client's terminal draws Kitty graphics.
-    pub(crate) fn host_graphics_ready(&self) -> bool {
-        self.host_graphics_ready
+    /// Use one client's display for its frame only. Child graphics queries and
+    /// the cell size shared with workers stay on the foreground display.
+    pub(crate) fn set_render_display(&mut self, ready: bool, width: u16, height: u16) {
+        self.render_display = Some(RenderDisplay {
+            graphics_ready: ready,
+            cell_width_px: width,
+            cell_height_px: height,
+        });
+    }
+
+    pub(crate) fn clear_render_display(&mut self) {
+        self.render_display = None;
+    }
+
+    pub(crate) fn shown_graphics_ready(&self) -> bool {
+        self.render_display
+            .map(|display| display.graphics_ready)
+            .unwrap_or(self.host_graphics_ready)
+    }
+
+    pub(crate) fn shown_cell_pixels(&self) -> (u16, u16) {
+        self.render_display
+            .map(|display| (display.cell_width_px, display.cell_height_px))
+            .unwrap_or((self.cell_width_px, self.cell_height_px))
     }
 
     pub(crate) fn set_host_graphics_ready(&mut self, ready: bool) {

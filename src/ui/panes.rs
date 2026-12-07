@@ -684,13 +684,14 @@ fn draw_one_pane(
                 }
             }
             if app.config.kitty_graphics
-                && !app.host_graphics_ready()
+                && !app.shown_graphics_ready()
                 && engine.has_kitty_graphics()
             {
+                let (cell_width, cell_height) = app.shown_cell_pixels();
                 draw_undrawable_image_notes(
                     f.buffer_mut(),
                     content,
-                    &engine.kitty_visible_placements(app.cell_width_px, app.cell_height_px),
+                    &engine.kitty_visible_placements(cell_width, cell_height),
                     app.catalog.image_unsupported,
                     Style::default().fg(t.subtext0),
                 );
@@ -874,14 +875,19 @@ fn draw_undrawable_image_notes(
         ) else {
             continue;
         };
-        if row >= content.height || col >= content.width {
+        let Ok(span) = u16::try_from(placement.grid_cols) else {
+            continue;
+        };
+        if row >= content.height || col >= content.width || span == 0 {
             continue;
         }
+        // Stay inside the image. A one-cell placement must not cover the text
+        // the child wrote beside it.
         buf.set_stringn(
             content.x + col,
             content.y + row,
             note,
-            usize::from(content.width - col),
+            usize::from(span.min(content.width - col)),
             style,
         );
     }
