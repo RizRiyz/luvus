@@ -301,6 +301,7 @@ These operations have different effects:
 | Close a browser tab | Disconnects only that browser client |
 | Disconnect this browser in Devices | Revokes its remembered ticket and disconnects all tabs using it; other browsers and running terminals are not affected |
 | Press Ctrl+C in `luvus web` | Stops the bridge and revokes its browser authority |
+| Restart the Luvus server | The bridge gets new scoped authority on its own; open tabs reconnect within seconds |
 | Detach or close the TUI | Leaves the server and panes running |
 | Run `luvus server stop` | Stops the selected server and its live PTYs |
 

@@ -15,6 +15,13 @@ const DESCRIPTOR_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// How often the supervisor checks that the `uhp access` helper is running.
+const HELPER_POLL: Duration = Duration::from_secs(2);
+const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(30);
+/// What the Luvus server answers to a token it does not know, as it does to
+/// this bridge's delegated token once the server has restarted.
+const TOKEN_LOST: &str = "invalid or expired auth token";
+const RECONNECTING: &str = "Luvus server restarted; reconnecting";
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Authority {
@@ -66,6 +73,8 @@ impl std::error::Error for UhpError {}
 pub(super) struct UhpAccess {
     inner: Mutex<Inner>,
     switching: tokio::sync::Mutex<()>,
+    /// Wakes [`Self::supervise`] when the server rejects this bridge's token.
+    lost: tokio::sync::Notify,
 }
 
 struct Inner {
@@ -115,7 +124,106 @@ impl UhpAccess {
         Ok(Self {
             inner: Mutex::new(start_child(session, control)?),
             switching: tokio::sync::Mutex::new(()),
+            lost: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Keep this bridge's UHP authority working across Luvus server restarts.
+    /// A restarted server forgets the delegated token, and a helper that exits
+    /// takes its endpoint along; either way a new `uhp access` helper replaces
+    /// the old one, retried with backoff while the server is down. Browser
+    /// tickets live in the bridge, so paired browsers stay paired and their
+    /// tabs reconnect on their own.
+    pub async fn supervise(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                () = self.lost.notified() => {}
+                () = tokio::time::sleep(HELPER_POLL) => {
+                    if self.helper_running() {
+                        continue;
+                    }
+                }
+            }
+            let mut backoff = Duration::from_secs(1);
+            while let Err(error) = self.recover().await {
+                eprintln!(
+                    "Luvus Web: cannot restore UHP access yet ({error}); retrying in {}s.",
+                    backoff.as_secs()
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_RECOVERY_BACKOFF);
+            }
+        }
+    }
+
+    fn helper_running(&self) -> bool {
+        let mut inner = self.inner.lock().expect("web UHP state poisoned");
+        matches!(inner.child.try_wait(), Ok(None))
+    }
+
+    /// Replace the helper unless it still works, as it does when the report
+    /// came from a request that used a helper already replaced.
+    async fn recover(&self) -> Result<(), UhpError> {
+        let _switch = self.switching.lock().await;
+        let (session, control, port, token, running) = {
+            let mut inner = self.inner.lock().expect("web UHP state poisoned");
+            let running = matches!(inner.child.try_wait(), Ok(None));
+            let token = inner.token.clone();
+            (
+                inner.session.clone(),
+                inner.control,
+                inner.port,
+                token,
+                running,
+            )
+        };
+        let next = tokio::task::spawn_blocking(move || {
+            let healthy = running
+                && sync_request(
+                    port,
+                    &token,
+                    "native-web-health",
+                    "uhp.capabilities",
+                    json!({}),
+                )
+                .is_ok();
+            if healthy {
+                return Ok(None);
+            }
+            start_child(session, control).map(Some)
+        })
+        .await
+        .map_err(|error| UhpError::unavailable(error.to_string()))??;
+        if let Some(next) = next {
+            let mut old = std::mem::replace(
+                &mut *self.inner.lock().expect("web UHP state poisoned"),
+                next,
+            );
+            terminate(&mut old.child);
+            eprintln!("Luvus Web: UHP access restored.");
+        }
+        Ok(())
+    }
+
+    /// Whether the server rejected this bridge's token, waking the supervisor
+    /// if so. The browser must then hear `unavailable` and retry: `forbidden`
+    /// would make it stop and ask to pair again.
+    fn token_lost(&self, code: &str, message: &str) -> bool {
+        let lost = is_token_lost(code, message);
+        if lost {
+            self.lost.notify_one();
+        }
+        lost
+    }
+
+    /// The error of a stream acknowledgement, as the browser should see it.
+    pub fn browser_error(&self, error: Option<&Value>) -> Option<Value> {
+        let error = error?;
+        let field = |name| error.get(name).and_then(Value::as_str).unwrap_or("");
+        if self.token_lost(field("code"), field("message")) {
+            return Some(json!({"code": "unavailable", "message": RECONNECTING}));
+        }
+        Some(error.clone())
     }
 
     pub fn authority(&self) -> Authority {
@@ -165,7 +273,13 @@ impl UhpAccess {
             .await
             .map_err(|_| UhpError::unavailable("upstream response timed out"))?
             .map_err(|error| UhpError::unavailable(error.to_string()))?;
-        response_result(&line, id)
+        response_result(&line, id).map_err(|error| {
+            if self.token_lost(&error.code, &error.message) {
+                UhpError::unavailable(RECONNECTING)
+            } else {
+                error
+            }
+        })
     }
 
     pub async fn open_stream(
@@ -271,11 +385,11 @@ impl UhpAccess {
     }
 }
 
-impl Drop for UhpAccess {
+impl Drop for Inner {
+    /// Stop the helper however it is let go, including one the supervisor
+    /// started while the bridge was shutting down.
     fn drop(&mut self) {
-        if let Ok(inner) = self.inner.get_mut() {
-            terminate(&mut inner.child);
-        }
+        terminate(&mut self.child);
     }
 }
 
@@ -513,6 +627,10 @@ pub(super) async fn read_line(
     })
 }
 
+fn is_token_lost(code: &str, message: &str) -> bool {
+    code == "forbidden" && message == TOKEN_LOST
+}
+
 fn terminate(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -526,4 +644,21 @@ pub(super) fn is_streaming(method: &str) -> bool {
             | "terminal.backend.observe"
             | "terminal.backend.control"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a server restart the bridge's token is unknown upstream. That
+    /// one answer starts a new helper and reaches the browser as retryable.
+    #[test]
+    fn only_a_lost_token_counts_as_a_server_restart() {
+        let line =
+            r#"{"id":"a","error":{"code":"forbidden","message":"invalid or expired auth token"}}"#;
+        let error = response_result(line, "a").unwrap_err();
+        assert!(is_token_lost(&error.code, &error.message));
+        assert!(!is_token_lost("forbidden", "auth token scope denied"));
+        assert!(!is_token_lost("unavailable", TOKEN_LOST));
+    }
 }

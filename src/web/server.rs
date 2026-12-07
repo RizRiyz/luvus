@@ -815,6 +815,7 @@ async fn open_stream(
     let stream_id = id.clone();
     let sender = outgoing.clone();
     let task_closed = Arc::clone(&closed);
+    let uhp = Arc::clone(&state.uhp);
     let task = tokio::spawn(async move {
         let mut reader = BufReader::new(reader);
         let mut acknowledged = false;
@@ -833,7 +834,7 @@ async fn open_stream(
                         "type": "response",
                         "id": stream_id,
                         "result": frame.get("result").cloned(),
-                        "error": frame.get("error").cloned(),
+                        "error": uhp.browser_error(frame.get("error")),
                     })
                 } else if let Some(id) = frame.get("id").and_then(Value::as_str) {
                     json!({

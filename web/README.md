@@ -193,5 +193,7 @@ comma-separated public HTTPS origins accepted during WebSocket upgrade.
   authentication fields.
 
 The bridge enforces origin checks, payload and connection limits, per-client
-rate limits, bounded pending work, and outbound backpressure. It exits when its
-child UHP access process exits, revoking upstream authority.
+rate limits, bounded pending work, and outbound backpressure. If its child UHP
+access process exits, or the Luvus server restarts and forgets the child's
+delegated token, the native bridge starts a new child with backoff; paired
+browsers stay paired and reconnect on their own.
