@@ -620,18 +620,6 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     if app.copy_mode.is_some() || app.search_flash.is_some() || app.pane_search.is_some() {
         f.cover_graphics(f.area());
     }
-    // Every press in a pane starts an empty selection, so covering on that
-    // would make each click hide and replay the images. A real selection
-    // only paints inside its own pane.
-    if let Some(selection) = app.selection.as_ref().filter(|selection| {
-        selection.anchor != selection.cursor
-            || selection
-                .retained
-                .as_ref()
-                .is_some_and(|retained| retained.anchor != retained.cursor)
-    }) {
-        f.cover_graphics(selection.content);
-    }
     let t = app.theme.clone();
     // The active i18n catalog (Copy `&'static`), passed to draw fns that don't
     // get the whole `App` (picker, git tab) so all chrome is localized (docs/21).
@@ -1029,6 +1017,25 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
                 })
                 .collect()
         };
+    // A press starts an empty selection and paints nothing. A real selection
+    // highlights the pane's rectangle in this render, which can differ from the
+    // display where the drag started.
+    if let Some(pane) = app
+        .selection
+        .as_ref()
+        .filter(|selection| {
+            selection.anchor != selection.cursor
+                || selection
+                    .retained
+                    .as_ref()
+                    .is_some_and(|retained| retained.anchor != retained.cursor)
+        })
+        .map(|selection| selection.pane)
+    {
+        if let Some((_, content)) = app.pane_content_rects.iter().find(|(id, _)| *id == pane) {
+            f.cover_graphics(*content);
+        }
+    }
     status::draw_status(f, status, app, &t);
     // The strip is pane chrome. Menus, modals, and toasts must paint over it.
     let commander_cursor = match (commander_area, app.commander.as_ref()) {
@@ -2307,6 +2314,41 @@ mod retained_render_tests {
         let dragged = occlusion(&mut app);
         assert!(dragged.touches(content));
         assert!(!dragged.touches(other), "other panes keep their images");
+
+        // The stored rectangle belongs to the first display. A smaller display
+        // places the same pane elsewhere, and the highlight follows that pane.
+        let passive = Rect::new(0, 0, 90, 30);
+        let mut buf = Buffer::empty(passive);
+        let mut target = RenderTarget::new(&mut buf, passive);
+        let passive_content = render_projection(&mut target, &mut app).pane_content;
+        let current = passive_content
+            .iter()
+            .find(|(id, _)| *id == selected)
+            .map(|(_, rect)| *rect)
+            .expect("selected pane is on the smaller display");
+        let elsewhere = passive_content
+            .iter()
+            .find(|(id, _)| *id != selected)
+            .map(|(_, rect)| *rect)
+            .expect("the other pane stays visible");
+        let covered = target.graphics_occlusion();
+        assert!(covered.touches(current));
+        assert!(
+            !covered.touches(elsewhere),
+            "another pane on this display keeps its images"
+        );
+        assert_ne!(current, content);
+        let stale = (content.x..content.right()).flat_map(|x| {
+            (content.y..content.bottom()).filter_map(move |y| {
+                (!current.contains(ratatui::layout::Position { x, y })).then_some((x, y))
+            })
+        });
+        assert!(
+            stale
+                .into_iter()
+                .any(|(x, y)| { !covered.touches(Rect::new(x, y, 1, 1)) }),
+            "the display where the drag started must not hide images here"
+        );
     }
 
     #[test]
