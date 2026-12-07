@@ -31,7 +31,7 @@ impl DecodedEvents {
 // A bare Esc or Alt+] is released quickly. The idle limit starts only after
 // the bytes match a requested reply prefix such as ESC ] 4 ; N ;.
 const PREFIX_TIMEOUT: Duration = Duration::from_millis(40);
-// Prefer normal input after an abandoned reply, as Herdr does. This is an idle
+// Prefer normal input after an abandoned reply. This is an idle
 // limit, not a startup sleep; only an unfinished reply arms the one-shot wait.
 const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 // Even continuous unterminated traffic cannot hold the input route indefinitely.
