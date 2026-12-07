@@ -2216,7 +2216,7 @@ impl Selection {
     }
 
     /// True only when the drag actually moved (so a plain click isn't a copy).
-    fn has_range(&self) -> bool {
+    pub(crate) fn has_range(&self) -> bool {
         self.anchor != self.cursor
             || (self.scrolled
                 && self

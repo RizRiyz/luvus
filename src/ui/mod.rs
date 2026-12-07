@@ -1017,25 +1017,6 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
                 })
                 .collect()
         };
-    // A press starts an empty selection and paints nothing. A real selection
-    // highlights the pane's rectangle in this render, which can differ from the
-    // display where the drag started.
-    if let Some(pane) = app
-        .selection
-        .as_ref()
-        .filter(|selection| {
-            selection.anchor != selection.cursor
-                || selection
-                    .retained
-                    .as_ref()
-                    .is_some_and(|retained| retained.anchor != retained.cursor)
-        })
-        .map(|selection| selection.pane)
-    {
-        if let Some((_, content)) = app.pane_content_rects.iter().find(|(id, _)| *id == pane) {
-            f.cover_graphics(*content);
-        }
-    }
     status::draw_status(f, status, app, &t);
     // The strip is pane chrome. Menus, modals, and toasts must paint over it.
     let commander_cursor = match (commander_area, app.commander.as_ref()) {
@@ -2274,81 +2255,86 @@ mod retained_render_tests {
     use crate::terminal::vt::{create_engine, VtEngineKind};
 
     #[test]
-    fn a_click_does_not_hide_graphics_and_a_selection_hides_only_its_pane() {
+    fn drag_occludes_only_highlighted_cells_in_each_projection() {
         let _env = crate::persist::test_env("selection-graphics-occlusion");
-        let (app_tx, _app_rx) = mpsc::channel();
-        let mut app = App::new(100, 30, app_tx).expect("app starts");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(150, 100, tx).unwrap();
         app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
             .unwrap();
-        let area = Rect::new(0, 0, 100, 30);
-        let render = |app: &mut App| {
+        let selected = app.layout().focus;
+        let (response, _rx) = mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            100,
+            100,
+            response,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        engine.lock().unwrap().advance("\x1b[76;6H界".as_bytes());
+        app.panes.get_mut(&selected).unwrap().engine = engine;
+
+        let render = |app: &mut App, width| {
+            let area = Rect::new(0, 0, width, 100);
             let mut buf = Buffer::empty(area);
             let mut target = RenderTarget::new(&mut buf, area);
             let projection = render_projection(&mut target, app);
             (target.graphics_occlusion(), projection.pane_content)
         };
-        let occlusion = |app: &mut App| render(app).0;
-        let rects = render(&mut app).1;
-        assert_eq!(rects.len(), 2, "two panes are drawn");
-        let (selected, content) = rects[0];
-        let other = rects[1].1;
+        let rects = render(&mut app, 150).1;
+        let content = rects.iter().find(|(id, _)| *id == selected).unwrap().1;
         let at = (content.x + 2, content.y + 2);
-        let selection = |cursor| crate::app::Selection {
+        let mut selection = crate::app::Selection {
             pane: selected,
             content,
             anchor: at,
-            cursor,
-            retained: None,
+            cursor: at,
+            retained: Some(crate::app::RetainedSelection {
+                anchor: (2, 2),
+                cursor: (2, 2),
+            }),
             scrolled: false,
             dragging: true,
         };
-
-        // A press starts an empty selection. It paints nothing, so images stay.
-        app.selection = Some(selection(at));
-        let pressed = occlusion(&mut app);
-        assert!(!pressed.touches(content), "a click must not hide images");
-        assert!(!pressed.touches(other));
-
-        // A real selection hides images only in the pane it highlights.
-        app.selection = Some(selection((at.0 + 5, at.1 + 1)));
-        let dragged = occlusion(&mut app);
-        assert!(dragged.touches(content));
-        assert!(!dragged.touches(other), "other panes keep their images");
-
-        // The stored rectangle belongs to the first display. A smaller display
-        // places the same pane elsewhere, and the highlight follows that pane.
-        let passive = Rect::new(0, 0, 90, 30);
-        let mut buf = Buffer::empty(passive);
-        let mut target = RenderTarget::new(&mut buf, passive);
-        let passive_content = render_projection(&mut target, &mut app).pane_content;
-        let current = passive_content
-            .iter()
-            .find(|(id, _)| *id == selected)
-            .map(|(_, rect)| *rect)
-            .expect("selected pane is on the smaller display");
-        let elsewhere = passive_content
-            .iter()
-            .find(|(id, _)| *id != selected)
-            .map(|(_, rect)| *rect)
-            .expect("the other pane stays visible");
-        let covered = target.graphics_occlusion();
-        assert!(covered.touches(current));
+        app.selection = Some(selection);
         assert!(
-            !covered.touches(elsewhere),
-            "another pane on this display keeps its images"
+            !render(&mut app, 150).0.touches(content),
+            "a click keeps images visible"
         );
-        assert_ne!(current, content);
-        let stale = (content.x..content.right()).flat_map(|x| {
-            (content.y..content.bottom()).filter_map(move |y| {
-                (!current.contains(ratatui::layout::Position { x, y })).then_some((x, y))
-            })
-        });
-        assert!(
-            stale
-                .into_iter()
-                .any(|(x, y)| { !covered.touches(Rect::new(x, y, 1, 1)) }),
-            "the display where the drag started must not hide images here"
-        );
+
+        // Drag backwards over more rows than the occlusion region budget.
+        selection.anchor = (content.x + 5, content.y + 75);
+        selection.retained.as_mut().unwrap().anchor = (75, 5);
+        app.selection = Some(selection);
+        for width in [150, 100] {
+            let (covered, panes) = render(&mut app, width);
+            for (id, rect) in panes {
+                if id != selected {
+                    assert!(!covered.touches(rect));
+                    continue;
+                }
+                if width == 100 {
+                    assert_ne!(rect.x, content.x);
+                }
+                assert!(rect.height > 76);
+                for row in 0..rect.height {
+                    for col in 0..rect.width {
+                        let expected = match row {
+                            2 => col >= 2,
+                            3..75 => true,
+                            // The last glyph occupies columns 5 and 6.
+                            75 => col <= 6,
+                            _ => false,
+                        };
+                        assert_eq!(
+                            covered.touches(Rect::new(rect.x + col, rect.y + row, 1, 1)),
+                            expected,
+                            "{width} columns, row {row}, col {col}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -583,7 +583,8 @@ fn draw_one_pane(
             let scan_pi = agent == "pi";
             let mut pi_caret: Option<(u16, u16)> = None;
             {
-                let buf = f.buffer_mut();
+                let drag = sel.is_some_and(|s| s.has_range());
+                let mut selected_run = Rect::ZERO;
                 engine.for_each_linked_cell(&mut |row, col, sym, cell, hyperlink| {
                     if row >= content.height || col >= content.width {
                         return;
@@ -595,7 +596,7 @@ fn draw_one_pane(
                     let y = content.y + row;
                     let mut style = terminal_cell_style(cell, t, downsample);
                     // Highlight the cell if it's inside the mouse selection.
-                    if sel.is_some_and(|selection| {
+                    let selected = sel.is_some_and(|selection| {
                         selection.retained.map_or_else(
                             || selection.contains(x, y),
                             |retained| {
@@ -608,7 +609,8 @@ fn draw_one_pane(
                                 })
                             },
                         )
-                    }) {
+                    });
+                    if selected {
                         style = style.bg(t.sel_bg);
                     }
                     if copy.is_some_and(|copy| {
@@ -635,7 +637,19 @@ fn draw_one_pane(
                             .fg(t.accent)
                             .add_modifier(ratatui::style::Modifier::UNDERLINED);
                     }
-                    paint_terminal_cell(buf, content, row, col, sym, style);
+                    let width = paint_terminal_cell(f.buffer_mut(), content, row, col, sym, style);
+                    if drag && selected {
+                        // The cell painter includes a wide glyph's spacer in its highlight.
+                        if selected_run.y == y
+                            && selected_run.right() == x
+                            && !selected_run.is_empty()
+                        {
+                            selected_run.width += width;
+                        } else {
+                            f.cover_graphics(selected_run);
+                            selected_run = Rect::new(x, y, width, 1);
+                        }
+                    }
                     if let Some(uri) = hyperlink {
                         push_rendered_hyperlink(
                             context.rendered_hyperlinks,
@@ -647,6 +661,9 @@ fn draw_one_pane(
                         );
                     }
                 });
+                if !selected_run.is_empty() {
+                    f.cover_graphics(selected_run);
+                }
             }
             retained_top = engine.history_len().saturating_sub(engine.scroll_offset());
             scrolled = engine.scroll_offset();
@@ -814,9 +831,9 @@ fn paint_terminal_cell(
     column: u16,
     symbol: &str,
     style: Style,
-) {
+) -> u16 {
     if row >= content.height || column >= content.width {
-        return;
+        return 0;
     }
     // Ratatui rejects C0/C1 text. The symbol is otherwise the complete
     // grapheme cluster, including combining marks and emoji joiners.
@@ -837,6 +854,9 @@ fn paint_terminal_cell(
         let next = &mut buf[(x + 1, y)];
         next.set_symbol("");
         next.set_style(style);
+        2
+    } else {
+        1
     }
 }
 

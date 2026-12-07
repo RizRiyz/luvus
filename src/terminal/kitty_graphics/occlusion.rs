@@ -16,6 +16,13 @@ impl Occlusion {
         if rect.is_empty() || self.regions.iter().any(|r| r.intersection(rect) == rect) {
             return;
         }
+        // Consecutive full rows of a text selection consume one region.
+        if let Some(last) = self.regions.last_mut() {
+            if last.x == rect.x && last.width == rect.width && last.bottom() == rect.y {
+                *last = last.union(rect);
+                return;
+            }
+        }
         self.regions.retain(|r| rect.intersection(*r) != *r);
         if self.regions.len() == MAX_REGIONS {
             // Unusual overlay storms fail closed with one enclosing region.
