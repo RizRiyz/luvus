@@ -64,6 +64,11 @@ pub struct Config {
     /// Disabled by default because nested clients compete for terminal input.
     #[serde(default)]
     pub allow_nested: bool,
+    /// Draw direct Kitty graphics in terminal panes. Off until the user opts
+    /// in. The host is still probed; images stay hidden and child graphics
+    /// queries are not acknowledged while this is false.
+    #[serde(default)]
+    pub kitty_graphics: bool,
     /// Check `luvus.dev/latest.json` in the background for a newer release and
     /// show an indicator by the version number. A single periodic `curl`/`wget`
     /// GET; on by default, toggled in Settings → General. Notify-only — luvus
@@ -560,6 +565,7 @@ impl Default for Config {
             notifications: NotifyConfig::default(),
             session: SessionConfig::default(),
             allow_nested: false,
+            kitty_graphics: false,
             check_updates: true,
             resume_launch_flags: false,
             commander_working_policy: CommanderWorkingPolicy::AutoSend,
@@ -955,6 +961,7 @@ mod tests {
     fn defaults_and_roundtrip() {
         let c = Config::default();
         assert!(!c.allow_nested);
+        assert!(!c.kitty_graphics);
         assert_eq!(c.commander_working_policy, CommanderWorkingPolicy::AutoSend);
         assert_eq!(c.theme, "quattro-rally");
         assert!(c.layout.show_titles);
@@ -967,6 +974,7 @@ mod tests {
         let from_empty: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty.theme, "quattro-rally");
         assert!(!from_empty.allow_nested);
+        assert!(!from_empty.kitty_graphics);
         assert_eq!(
             from_empty.commander_working_policy,
             CommanderWorkingPolicy::AutoSend

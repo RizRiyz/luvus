@@ -332,6 +332,10 @@ pub struct Term<T> {
     history_cache_dirty: bool,
     deferred_history_maintenance: bool,
 
+    /// Text written where a Kitty image would be displayed on the primary
+    /// screen. `None` keeps image commands silent.
+    hidden_image_marker: Option<fn() -> &'static str>,
+
     /// Config directly for the terminal.
     config: Config,
 }
@@ -454,6 +458,7 @@ impl<T> Term<T> {
             damage,
             history_cache_dirty: false,
             deferred_history_maintenance: false,
+            hidden_image_marker: None,
             config,
             grid,
             tabs,
@@ -530,6 +535,30 @@ impl<T> Term<T> {
     /// all cold rows while the resize caller holds the terminal lock.
     pub fn set_deferred_history_maintenance(&mut self, enabled: bool) {
         self.deferred_history_maintenance = enabled;
+    }
+
+    /// Write `marker()` at the cursor when a program displays a Kitty image
+    /// that this terminal does not draw. The alternate screen stays untouched
+    /// so full-screen layouts never shift.
+    pub fn set_hidden_image_marker(&mut self, marker: Option<fn() -> &'static str>) {
+        self.hidden_image_marker = marker;
+    }
+
+    /// Write the hidden-image marker at the cursor, if one is set and the
+    /// primary screen is active.
+    pub fn write_hidden_image_marker(&mut self)
+    where
+        T: EventListener,
+    {
+        let Some(marker) = self.hidden_image_marker else {
+            return;
+        };
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        for c in marker().chars() {
+            self.input(c);
+        }
     }
 
     /// One bounded block per grid. Cursors must reset after input or resize.
@@ -710,6 +739,69 @@ impl<T> Term<T> {
     /// Mutable access to the raw grid data structure.
     pub fn grid_mut(&mut self) -> &mut Grid<Cell> {
         &mut self.grid
+    }
+
+    /// Visit graphics anchors still attached to either screen buffer.
+    ///
+    /// Placements whose rows were reset or dropped from history disappear
+    /// here, while anchors on the inactive alternate or primary grid remain.
+    pub fn for_each_graphics_anchor(&self, mut visit: impl FnMut(u64)) {
+        Self::visit_grid_anchors(&self.grid, &mut visit);
+        Self::visit_grid_anchors(&self.inactive_grid, &mut visit);
+    }
+
+    /// Inclusive line range of one screen buffer. `0` is the active grid.
+    pub fn graphics_line_span(&self, grid_index: u8) -> (i32, i32) {
+        let grid = if grid_index == 0 {
+            &self.grid
+        } else {
+            &self.inactive_grid
+        };
+        (grid.topmost_line().0, grid.bottommost_line().0)
+    }
+
+    pub fn graphics_anchor_on(&self, grid_index: u8, line: i32) -> Option<u64> {
+        let grid = if grid_index == 0 {
+            &self.grid
+        } else {
+            &self.inactive_grid
+        };
+        let (start, end) = (grid.topmost_line().0, grid.bottommost_line().0);
+        if line < start || line > end {
+            return None;
+        }
+        Some(grid[Line(line)].graphics_anchor())
+    }
+
+    pub fn take_graphics_reflow(&mut self) -> Vec<crate::grid::GraphicsReflow> {
+        let mut events = self.grid.take_graphics_reflow();
+        events.extend(self.inactive_grid.take_graphics_reflow());
+        events
+    }
+
+    pub fn replace_graphics_anchor(&mut self, from: u64, to: u64) {
+        self.grid.replace_graphics_anchor(from, to);
+        self.inactive_grid.replace_graphics_anchor(from, to);
+    }
+
+    /// Scroll-region origin added by CUP while origin mode is on, or zero.
+    pub fn origin_line(&self) -> u32 {
+        if self.mode.contains(TermMode::ORIGIN) {
+            self.scroll_region.start.0.max(0) as u32
+        } else {
+            0
+        }
+    }
+
+    fn visit_grid_anchors(grid: &Grid<Cell>, visit: &mut impl FnMut(u64)) {
+        let start = grid.topmost_line().0;
+        let end = grid.bottommost_line().0;
+        for line in start..=end {
+            let anchor = grid[Line(line)].graphics_anchor();
+            if anchor != 0 {
+                visit(anchor);
+            }
+        }
     }
 
     /// Release inactive cached rows in both the primary and alternate grids.
@@ -1689,6 +1781,11 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn substitute(&mut self) {
         trace!("[unimplemented] Substitute");
+    }
+
+    #[inline]
+    fn kitty_image_display(&mut self) {
+        self.write_hidden_image_marker();
     }
 
     /// Run LF/NL.

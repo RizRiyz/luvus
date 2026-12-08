@@ -2223,7 +2223,7 @@ impl Selection {
     }
 
     /// True only when the drag actually moved (so a plain click isn't a copy).
-    fn has_range(&self) -> bool {
+    pub(crate) fn has_range(&self) -> bool {
         self.anchor != self.cursor
             || (self.scrolled
                 && self
@@ -2643,6 +2643,13 @@ enum UiRepeatContext {
     PreviewSearch(PaneId),
     Pane(PaneId),
     Empty,
+}
+
+#[derive(Clone, Copy)]
+struct RenderDisplay {
+    graphics_ready: bool,
+    cell_width_px: u16,
+    cell_height_px: u16,
 }
 
 pub struct App {
@@ -3345,6 +3352,18 @@ pub struct App {
     /// host did not report it; auto-split then uses the documented 2:1 fallback.
     pub cell_width_px: u16,
     pub cell_height_px: u16,
+    /// Shared with pane engines. True only while Kitty graphics are enabled
+    /// and the foreground display has answered OK with a real cell size.
+    pub(crate) host_draw: Arc<std::sync::atomic::AtomicBool>,
+    /// `config.kitty_graphics`. Off skips the graphics parser entirely.
+    kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
+    /// The foreground display can draw, independent of `config.kitty_graphics`.
+    host_graphics_ready: bool,
+    /// The client whose frame is being drawn. Passive clients do not replace
+    /// the foreground answer or the shared cell size.
+    render_display: Option<RenderDisplay>,
+    /// Current foreground cell pair, shared before a worker starts its PTY.
+    pub(crate) runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     // Hit-test geometry from the last render, for mouse clicks.
     pub pane_rects: Vec<(PaneId, Rect)>,
     /// Each pane's **content** rect (inside the border/title) — maps a mouse
@@ -3517,6 +3536,14 @@ impl App {
         let name = ws_name(&cwd);
 
         let config = crate::config::load();
+        let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
+        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
+            config.kitty_graphics,
+        ));
+        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
+        let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
+        crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -3526,6 +3553,7 @@ impl App {
         let theme = theme_registry.theme_or_default(&config.theme);
         let pane_appearance = child_appearance(&theme_registry, &config.theme, &theme, None);
         let catalog = crate::i18n::by_code(&config.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let shell = crate::platform::resolve_shell(&config.shell);
         let keymap = keys::build_keymap(&config.keybindings);
@@ -3858,6 +3886,7 @@ impl App {
             diff_agent_picker: None,
             diff_menu: None,
             pending_diff_api: Vec::new(),
+            runtime_cells,
             views: HashMap::new(),
             editor_files: HashMap::new(),
             recent_files: VecDeque::new(),
@@ -3896,6 +3925,10 @@ impl App {
             last_pane_area: Rect::ZERO,
             cell_width_px: 0,
             cell_height_px: 0,
+            host_draw,
+            kitty_pipeline,
+            host_graphics_ready: false,
+            render_display: None,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -3972,6 +4005,14 @@ impl App {
 
     fn from_snapshot(mut snap: SessionSnapshot, app_tx: Sender<AppEvent>) -> Option<App> {
         let config = crate::config::load();
+        let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
+        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
+            config.kitty_graphics,
+        ));
+        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
+        let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
+        crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
         // Opting out must also reject content written by an older run. Mark the
         // restored app for an immediate save so the on-disk snapshot is scrubbed
         // while layout and native agent resume metadata remain intact.
@@ -4330,6 +4371,7 @@ impl App {
 
         crate::layout::set_gaps(config.layout.col_gap, config.layout.row_gap);
         let catalog = crate::i18n::by_code(&config.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let mut bar = crate::bar::BarState::default();
         bar.sync_modules(&modules);
@@ -4628,6 +4670,7 @@ impl App {
             diff_agent_picker: None,
             diff_menu: None,
             pending_diff_api: Vec::new(),
+            runtime_cells,
             views,
             editor_files: HashMap::new(),
             recent_files: VecDeque::new(),
@@ -4666,6 +4709,10 @@ impl App {
             last_pane_area: Rect::ZERO,
             cell_width_px: 0,
             cell_height_px: 0,
+            host_draw,
+            kitty_pipeline,
+            host_graphics_ready: false,
+            render_display: None,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -6126,6 +6173,48 @@ impl App {
     pub(crate) fn set_client_cell_pixels(&mut self, width: u16, height: u16) {
         self.cell_width_px = width;
         self.cell_height_px = height;
+        // In-flight workers and running engines share this current pair. No
+        // engine lock or passive rendering projection participates in updates.
+        self.runtime_cells.set(width, height);
+    }
+
+    /// Use one client's display for its frame only. Child graphics queries and
+    /// the cell size shared with workers stay on the foreground display.
+    pub(crate) fn set_render_display(&mut self, ready: bool, width: u16, height: u16) {
+        self.render_display = Some(RenderDisplay {
+            graphics_ready: ready,
+            cell_width_px: width,
+            cell_height_px: height,
+        });
+    }
+
+    pub(crate) fn clear_render_display(&mut self) {
+        self.render_display = None;
+    }
+
+    pub(crate) fn shown_graphics_ready(&self) -> bool {
+        self.render_display
+            .map(|display| display.graphics_ready)
+            .unwrap_or(self.host_graphics_ready)
+    }
+
+    pub(crate) fn shown_cell_pixels(&self) -> (u16, u16) {
+        self.render_display
+            .map(|display| (display.cell_width_px, display.cell_height_px))
+            .unwrap_or((self.cell_width_px, self.cell_height_px))
+    }
+
+    pub(crate) fn set_host_graphics_ready(&mut self, ready: bool) {
+        self.host_graphics_ready = ready;
+        self.refresh_host_draw();
+    }
+
+    pub(crate) fn refresh_host_draw(&self) {
+        self.kitty_pipeline.set(self.config.kitty_graphics);
+        self.host_draw.store(
+            self.host_graphics_ready && self.config.kitty_graphics,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     fn painted_cell_aspect(&self) -> f32 {

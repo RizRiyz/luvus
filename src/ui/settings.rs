@@ -993,6 +993,16 @@ fn draw_content(
                         toggle(app.config.layout.focus_follows_mouse, t),
                         t,
                     )),
+                    GeneralRow::KittyGraphics => ctls.push(ctl_row(
+                        f,
+                        area,
+                        y,
+                        i,
+                        cursor,
+                        cat.set_kitty_graphics,
+                        toggle(app.config.kitty_graphics, t),
+                        t,
+                    )),
                     GeneralRow::AgentTitle => ctls.push(ctl_row(
                         f,
                         area,
@@ -1791,6 +1801,7 @@ fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
 
 /// Dim the whole frame toward `crust` so the dialog reads as focused.
 fn dim_backdrop(f: &mut RenderTarget, area: Rect, t: &Theme) {
+    f.cover_graphics(area);
     f.dim_overlay_background(area, Some(t.overlay0), t.crust);
 }
 

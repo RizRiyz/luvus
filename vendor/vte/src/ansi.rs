@@ -291,6 +291,12 @@ impl<T: Timeout> Processor<T> {
         Self::default()
     }
 
+    /// Whether input can be handed to an external stream processor without
+    /// splitting an escape sequence, codepoint, or synchronized update.
+    pub fn is_ground(&self) -> bool {
+        !self.state.sync_state.timeout.pending_timeout() && self.parser.is_ground()
+    }
+
     /// Synchronized update timeout.
     pub fn sync_timeout(&self) -> &T {
         &self.state.sync_state.timeout
@@ -573,6 +579,9 @@ pub trait Handler {
 
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
+
+    /// A Kitty graphics command asked to display an image.
+    fn kitty_image_display(&mut self) {}
 
     /// Newline.
     fn newline(&mut self) {}
@@ -1359,6 +1368,11 @@ where
             "[unhandled hook] params={:?}, ints: {:?}, ignore: {:?}, action: {:?}",
             params, intermediates, ignore, action
         );
+    }
+
+    #[inline]
+    fn kitty_image_display(&mut self) {
+        self.handler.kitty_image_display();
     }
 
     #[inline]

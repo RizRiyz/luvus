@@ -278,6 +278,7 @@ impl App {
         let history_budget = next.scrollback_bytes();
         self.set_effective_theme(&next.theme, theme);
         self.catalog = crate::i18n::by_code(&next.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(self.catalog.image_hidden);
         self.prefix = prefix;
         self.keymap = keymap;
         self.direct_keymap = direct_keymap;
@@ -291,6 +292,7 @@ impl App {
             pane.set_history_budget(history_budget);
         }
         self.config = next;
+        self.refresh_host_draw();
         if let Some(colors) = self.host_terminal_colors.clone() {
             self.apply_terminal_colors(&colors);
         }

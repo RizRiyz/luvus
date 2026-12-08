@@ -270,6 +270,7 @@ struct ClientInput {
     route: InputRoute,
     started: bool,
     colors: std::sync::Arc<std::sync::Mutex<HostColorCache>>,
+    graphics_supported: bool,
     #[cfg(windows)]
     windows_input_mode: Option<crate::terminal::host_input::WindowsInputModeGuard>,
 }
@@ -337,8 +338,11 @@ where
         }
     }
 
-    let probe_terminal = match read_handshake_message(&mut reader)? {
-        ServerMessage::Ready { probe_terminal } => probe_terminal,
+    let (probe_terminal, probe_graphics) = match read_handshake_message(&mut reader)? {
+        ServerMessage::Ready {
+            probe_terminal,
+            probe_graphics,
+        } => (probe_terminal, probe_graphics),
         _ => return Err(anyhow!("unexpected handshake negotiation")),
     };
     let mut pending = Vec::new();
@@ -359,6 +363,32 @@ where
         // The sole input reader already owns stdin after initial attach.
         write_cached_terminal_colors(&input.route, &mut writer)?;
     }
+    // Graphics off: never ask the terminal, exactly like a build without them.
+    if probe_graphics && !input.started {
+        let (graphics, extra) = crate::terminal::theme_probe::probe_kitty_graphics();
+        input.graphics_supported = graphics == Some(true);
+        remember_graphics_supported(input.graphics_supported);
+        pending.extend(extra);
+        if crate::terminal::kitty_graphics::cell_size_query_required(
+            input.graphics_supported,
+            reported_ioctl_cells(),
+        ) {
+            let (cells, extra) = crate::terminal::theme_probe::probe_host_cell_size();
+            pending.extend(extra);
+            remember_cell_fallback(cells);
+        }
+    } else if probe_graphics {
+        // The input reader owns stdin after the first attach. Ask once; the
+        // answer arrives as input and reaches the server as `HostGraphics`.
+        let _ = crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
+        input.graphics_supported = graphics_supported();
+    }
+    protocol::write_message(
+        &mut writer,
+        &ClientMessage::HostGraphics {
+            supported: input.graphics_supported,
+        },
+    )?;
     crate::logging::event(
         crate::logging::EventKind::ClientHandshake,
         &[
@@ -434,7 +464,8 @@ where
                     frame.cursor_style,
                     host_cursor,
                     |backend| {
-                        write_hyperlink_runs(backend, &frame, truecolor, allow_local_file_links)
+                        write_hyperlink_runs(backend, &frame, truecolor, allow_local_file_links)?;
+                        write_host_graphics(backend, &frame.graphics)
                     },
                 );
                 sync_end();
@@ -459,7 +490,7 @@ where
                     &mut last_cursor,
                     diff.cursor_style,
                     host_cursor,
-                    |_| Ok(()),
+                    |backend| write_host_graphics(backend, &diff.graphics),
                 );
                 sync_end();
                 if r.is_err() {
@@ -494,6 +525,29 @@ where
                 }
             }
             Ok(ServerMessage::OpenUrl(url)) => crate::platform::open_url(&url),
+            Ok(ServerMessage::ProbeHostGraphics) => {
+                // Graphics were turned on after attach. Ask the terminal once;
+                // if this process already asked, report the answer it got.
+                let message =
+                    if crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout())
+                        .unwrap_or(false)
+                    {
+                        // A terminal that prints the unknown question as text is
+                        // healed by a full frame, as after regaining focus.
+                        crossterm::terminal::size()
+                            .ok()
+                            .map(|(cols, rows)| resize_message(cols, rows))
+                    } else {
+                        Some(ClientMessage::HostGraphics {
+                            supported: graphics_supported(),
+                        })
+                    };
+                if let Some(message) = message {
+                    input
+                        .route
+                        .send_if_generation(input.route.generation(), message);
+                }
+            }
             Ok(ServerMessage::SwitchSession { name }) => {
                 // The server retains the source for transactional clients.
                 // This legacy direct-attach path explicitly releases it before
@@ -881,6 +935,16 @@ fn input_loop(
 
     #[cfg(not(windows))]
     {
+        let reports = route.clone();
+        crate::terminal::theme_probe::set_host_report_handler(move |report| {
+            let message = match report {
+                crate::terminal::theme_probe::HostReport::Graphics(supported) => {
+                    remember_graphics_supported(supported);
+                    ClientMessage::HostGraphics { supported }
+                }
+            };
+            reports.send_if_generation(reports.generation(), message);
+        });
         crate::terminal::theme_probe::run_input_loop(
             pending,
             partial,
@@ -925,8 +989,52 @@ fn hello_message(cols: u16, rows: u16) -> ClientMessage {
     }
 }
 
+fn graphics_support_slot() -> &'static std::sync::Mutex<bool> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(false))
+}
+
+pub(crate) fn remember_graphics_supported(supported: bool) {
+    *graphics_support_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = supported;
+}
+
+pub(crate) fn graphics_supported() -> bool {
+    *graphics_support_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn cell_fallback_slot() -> &'static std::sync::Mutex<Option<(u16, u16)>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<(u16, u16)>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(super) fn remember_cell_fallback(size: Option<(u16, u16)>) {
+    *cell_fallback_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = size;
+}
+
+pub(crate) fn reported_ioctl_cells() -> Option<(u16, u16)> {
+    let (width, height) = protocol::local_cell_pixels();
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn resolved_cell_pixels() -> (u16, u16) {
+    if let Some(size) = reported_ioctl_cells() {
+        return size;
+    }
+    cell_fallback_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or((0, 0))
+}
+
 pub(super) fn cell_pixels_message() -> ClientMessage {
-    let (cell_width_px, cell_height_px) = protocol::local_cell_pixels();
+    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
     ClientMessage::CellPixels {
         cell_width_px,
         cell_height_px,
@@ -934,7 +1042,7 @@ pub(super) fn cell_pixels_message() -> ClientMessage {
 }
 
 pub(super) fn resize_message(cols: u16, rows: u16) -> ClientMessage {
-    let (cell_width_px, cell_height_px) = protocol::local_cell_pixels();
+    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
     ClientMessage::Resize {
         cols,
         rows,
@@ -1237,6 +1345,16 @@ pub(crate) struct AppliedHostCursor {
     shape_changed: bool,
     /// OSC 12 was written. OSC 112 on exit is not sent unless this is set.
     color_changed: bool,
+}
+
+pub(crate) fn write_host_graphics(
+    out: &mut impl std::io::Write,
+    graphics: &[u8],
+) -> std::io::Result<()> {
+    if graphics.is_empty() {
+        return Ok(());
+    }
+    out.write_all(graphics)
 }
 
 pub(crate) fn apply_host_cursor(
@@ -1881,6 +1999,7 @@ mod tests {
             cursor: None,
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let diff = FrameDiff {
             width: 1,
@@ -1895,6 +2014,7 @@ mod tests {
             cursor: None,
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         for truecolor in [true, false] {
             let full = frame_cells(&frame, truecolor);
@@ -1931,6 +2051,7 @@ mod tests {
             cursor: None,
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let cells = super::frame_cells(&frame, true);
         let syms: Vec<(u16, String)> = cells
@@ -2165,6 +2286,7 @@ mod tests {
         match protocol::read_message::<_, ServerMessage>(&mut reader).unwrap() {
             ServerMessage::Ready {
                 probe_terminal: true,
+                ..
             } => {}
             _ => panic!("terminal theme should request the client palette"),
         }
@@ -2642,6 +2764,7 @@ mod render_tests {
             cursor: None,
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let f1 = FrameData {
             width: 3,
@@ -2651,6 +2774,7 @@ mod render_tests {
             cursor: Some((1, 0)),
             cursor_visible: true,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
 
         let mut term = Terminal::new(TestBackend::new(3, 1)).unwrap();
@@ -2672,6 +2796,7 @@ mod render_tests {
             cursor: f1.cursor,
             cursor_visible: f1.cursor_visible,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2793,6 +2918,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: true,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut last = None;
         paint(
@@ -2820,6 +2946,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: true,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let diff = FrameDiff {
             width: 8,
@@ -2828,6 +2955,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: true,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2858,6 +2986,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: true,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut last = None;
         paint(
@@ -2884,6 +3013,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let diff = FrameDiff {
             width: 8,
@@ -2892,6 +3022,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2923,6 +3054,7 @@ mod paint_tests {
             cursor: Some((1, 4)),
             cursor_visible: true,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2956,6 +3088,7 @@ mod paint_tests {
             cursor: Some((3, 5)),
             cursor_visible: false,
             cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,

@@ -31,7 +31,7 @@ impl DecodedEvents {
 // A bare Esc or Alt+] is released quickly. The idle limit starts only after
 // the bytes match a requested reply prefix such as ESC ] 4 ; N ;.
 const PREFIX_TIMEOUT: Duration = Duration::from_millis(40);
-// Prefer normal input after an abandoned reply, as Herdr does. This is an idle
+// Prefer normal input after an abandoned reply. This is an idle
 // limit, not a startup sleep; only an unfinished reply arms the one-shot wait.
 const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 // Even continuous unterminated traffic cannot hold the input route indefinitely.
@@ -132,6 +132,43 @@ fn color_body_prefix(body: &[u8]) -> bool {
             <= 2
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportKind {
+    Color,
+    Graphics,
+    CellSize,
+}
+
+const HOST_REPORT_PREFIXES: [&[u8]; 2] = [b"\x1b_G", b"\x1b[6;"];
+
+fn is_tracked_prefix(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    super::requested_reply_prefixes().iter().any(|prefix| {
+        let prefix = prefix.as_bytes();
+        prefix.starts_with(bytes) || bytes.starts_with(prefix)
+    }) || HOST_REPORT_PREFIXES
+        .iter()
+        .enumerate()
+        .any(|(index, prefix)| {
+            (prefix.starts_with(bytes) || bytes.starts_with(prefix))
+                && super::host_reply_expected(index == 0)
+        })
+}
+
+/// Only an answer Luvus is waiting for is consumed. Any other `ESC _ G` or
+/// `ESC [ 6 ;` is typing and reaches the pane unchanged.
+fn host_report_kind(bytes: &[u8]) -> Option<ReportKind> {
+    if bytes == b"\x1b_G" && super::host_reply_expected(true) {
+        Some(ReportKind::Graphics)
+    } else if bytes == b"\x1b[6;" && super::host_reply_expected(false) {
+        Some(ReportKind::CellSize)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 enum ReplyState {
     #[default]
@@ -142,6 +179,7 @@ enum ReplyState {
     Reply {
         escape: bool,
         until: Instant,
+        kind: ReportKind,
     },
 }
 
@@ -191,10 +229,7 @@ impl ColorReplyFilter {
         }
         let mut next = self.bytes.clone();
         next.extend_from_slice(bytes);
-        super::requested_reply_prefixes().iter().any(|prefix| {
-            let prefix = prefix.as_bytes();
-            prefix.starts_with(&next) || next.starts_with(prefix)
-        })
+        is_tracked_prefix(&next)
     }
 
     /// Reconstruct only ASCII control traffic exposed by Crossterm 0.29.
@@ -216,41 +251,95 @@ impl ColorReplyFilter {
         }
         let encoded = encode_press(key);
         let bytes = encoded.as_slice();
-        if let ReplyState::Reply { escape, until } = &mut self.state {
+        if matches!(self.state, ReplyState::Reply { .. }) {
+            let (mut escape, until, kind) = match self.state {
+                ReplyState::Reply {
+                    escape,
+                    until,
+                    kind,
+                } => (escape, until, kind),
+                _ => unreachable!(),
+            };
             if bytes.is_empty() {
                 if matches!(event, Event::Resize(..)) {
                     return DecodedEvents::One(event);
                 }
+                if kind == ReportKind::Color {
+                    self.pending.push(event);
+                    return self.replay();
+                }
+                return self.passthrough(event);
+            }
+            if kind == ReportKind::Color {
+                if !reply_event_continues(&self.reply_body, bytes, escape) {
+                    let released = self.replay();
+                    let next = self.push_current(event, now);
+                    let mut events = Vec::new();
+                    released.for_each(|event| events.push(event));
+                    next.for_each(|event| events.push(event));
+                    return DecodedEvents::Many(events);
+                }
+                let mut escape_now = escape;
+                for byte in bytes {
+                    let terminate = *byte == 0x07 || (escape_now && *byte == b'\\');
+                    self.reply_body.push(*byte);
+                    if terminate {
+                        self.finish_color_reply();
+                        return DecodedEvents::None;
+                    }
+                    escape_now = *byte == 0x1b;
+                }
+                if let ReplyState::Reply { escape: slot, .. } = &mut self.state {
+                    *slot = escape_now;
+                }
                 self.pending.push(event);
-                return self.replay();
+                self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(until));
+                return DecodedEvents::None;
             }
-            if !reply_event_continues(&self.reply_body, bytes, *escape) {
-                let released = self.replay();
-                let next = self.push_current(event, now);
-                let mut events = Vec::new();
-                released.for_each(|event| events.push(event));
-                next.for_each(|event| events.push(event));
-                return DecodedEvents::Many(events);
-            }
-            let mut escape_now = *escape;
-            for byte in bytes {
-                let terminate = *byte == 0x07 || (escape_now && *byte == b'\\');
-                self.reply_body.push(*byte);
-                if terminate {
-                    self.finish_color_reply();
+            if kind == ReportKind::CellSize {
+                if bytes
+                    .iter()
+                    .any(|byte| !byte.is_ascii_digit() && !matches!(*byte, b';' | b't'))
+                {
+                    self.clear();
+                    return self.push_current(event, now);
+                }
+                self.reply_body.extend_from_slice(bytes);
+                if bytes.contains(&b't') {
+                    // Only the initial bounded raw query can establish geometry.
+                    // Crossterm discards complete late CSI t reports; event
+                    // reconstruction is not a raw path.
+                    self.clear();
                     return DecodedEvents::None;
                 }
-                escape_now = *byte == 0x1b;
+                self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(until));
+                return DecodedEvents::None;
             }
-            *escape = escape_now;
-            self.pending.push(event);
-            self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(*until));
+            for byte in bytes {
+                let terminate = *byte == 0x07 || (escape && *byte == b'\\');
+                if !terminate
+                    && (escape || (*byte == 0x1b && bytes.len() == 2 && bytes[1] != b'\\'))
+                {
+                    self.clear();
+                    return self.push_current(event, now);
+                }
+                self.reply_body.push(*byte);
+                if terminate {
+                    self.finish_host_report(kind);
+                    return DecodedEvents::None;
+                }
+                escape = *byte == 0x1b;
+            }
+            if let ReplyState::Reply { escape: slot, .. } = &mut self.state {
+                *slot = escape;
+            }
+            self.deadline = Some((now + REPLY_IDLE_TIMEOUT).min(until));
             return DecodedEvents::None;
         }
-        if self.pending.is_empty() && bytes != b"\x1b" && bytes != b"\x1b]" {
+        if self.pending.is_empty() && !is_tracked_prefix(bytes) {
             return DecodedEvents::One(event);
         }
-        if self.bytes == b"\x1b" && bytes == b"\x1b]" {
+        if self.bytes == b"\x1b" && (bytes == b"\x1b]" || bytes == b"\x1b_" || bytes == b"\x1b[") {
             // Crossterm exposes an independent Esc followed by OSC as Esc,
             // Alt+]. Release only the first key; keep framing the reply.
             let first = self.replay();
@@ -275,6 +364,18 @@ impl ColorReplyFilter {
                 self.state = ReplyState::Reply {
                     escape: false,
                     until: now + REPLY_MAX_DURATION,
+                    kind: ReportKind::Color,
+                };
+                self.deadline = Some(now + REPLY_IDLE_TIMEOUT);
+                return DecodedEvents::None;
+            }
+            if let Some(kind) = host_report_kind(&self.bytes) {
+                self.reply_prefix = std::mem::take(&mut self.bytes);
+                self.reply_body.clear();
+                self.state = ReplyState::Reply {
+                    escape: false,
+                    until: now + REPLY_MAX_DURATION,
+                    kind,
                 };
                 self.deadline = Some(now + REPLY_IDLE_TIMEOUT);
                 return DecodedEvents::None;
@@ -282,6 +383,9 @@ impl ColorReplyFilter {
             if prefixes
                 .iter()
                 .any(|prefix| prefix.as_bytes().starts_with(&self.bytes))
+                || HOST_REPORT_PREFIXES
+                    .iter()
+                    .any(|prefix| prefix.starts_with(&self.bytes))
             {
                 // A bare ESC ] is not yet \x1b]10;, \x1b]11;, or \x1b]4;N;.
                 // Hold it only for the short prefix timeout.
@@ -319,6 +423,18 @@ impl ColorReplyFilter {
         }
         self.pending.push(event);
         self.replay()
+    }
+
+    /// A finished Kitty or cell-size report is never replayed as keys.
+    fn finish_host_report(&mut self, kind: ReportKind) {
+        let mut sequence = std::mem::take(&mut self.reply_prefix);
+        sequence.append(&mut self.reply_body);
+        if kind == ReportKind::Graphics {
+            super::note_graphics_reply(&sequence);
+        }
+        // One question, one answer: later look-alikes are typing again.
+        super::set_host_reply_window(kind == ReportKind::Graphics, false);
+        self.clear();
     }
 
     /// Parse one finished OSC reply. Invalid bodies are discarded, not keyed.
@@ -1024,5 +1140,59 @@ mod tests {
             .for_each(|event| pasted.push(event));
         assert!(matches!(pasted[0], Event::Paste(_)));
         assert!(filter.take_colors().is_none(), "paste is not a host reply");
+    }
+
+    #[test]
+    fn graphics_and_cell_size_replies_do_not_become_keys() {
+        let asked = |graphics| super::super::set_host_reply_window(graphics, true);
+        asked(true);
+        let graphics = b"\x1b_Gi=1917;OK\x1b\\z";
+        assert_eq!(
+            filter_bytes(graphics),
+            super::super::decode_pending_input(b"z")
+        );
+        asked(true);
+        let refused = b"\x1b_Gi=1917;ENOTSUPPORTED\x1b\\";
+        assert!(filter_bytes(refused).is_empty());
+        asked(true);
+        let partial = b"\x1b_Gi=1917;OK";
+        assert!(filter_bytes(partial).is_empty());
+        asked(false);
+        let cell = b"\x1b[6;20;10t!";
+        assert_eq!(filter_bytes(cell), super::super::decode_pending_input(b"!"));
+        asked(false);
+        assert_eq!(
+            filter_bytes(b"\x1b[6;20;x!"),
+            super::super::decode_pending_input(b"x!")
+        );
+        asked(false);
+        let partial_cell = b"\x1b[6;20;10";
+        assert!(filter_bytes(partial_cell).is_empty());
+        super::super::set_host_reply_window(true, false);
+        super::super::set_host_reply_window(false, false);
+    }
+
+    /// Alt+_ then G is typing (bash and zsh: insert last argument). Unless
+    /// Luvus just asked the terminal, nothing that looks like an answer is held.
+    #[test]
+    fn answer_look_alikes_are_typing_unless_luvus_asked() {
+        super::super::set_host_reply_window(true, false);
+        super::super::set_host_reply_window(false, false);
+        for typed in [&b"\x1b_Gi=1917;OK\x1b\\z"[..], b"\x1b_Gx", b"\x1b[6;20;x!"] {
+            assert_eq!(
+                filter_bytes(typed),
+                super::super::decode_pending_input(typed),
+                "unasked look-alikes reach the pane unchanged"
+            );
+        }
+
+        // One question, one answer: the window closes once the answer lands.
+        super::super::set_host_reply_window(true, true);
+        assert!(filter_bytes(b"\x1b_Gi=1917;OK\x1b\\").is_empty());
+        let typed = b"\x1b_Gx";
+        assert_eq!(
+            filter_bytes(typed),
+            super::super::decode_pending_input(typed)
+        );
     }
 }

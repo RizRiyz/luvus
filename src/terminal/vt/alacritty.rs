@@ -273,7 +273,35 @@ pub struct AlacrittyEngine {
     history_maintenance_full_scan: bool,
     damage_line_indices: Vec<u16>,
     damage_rows: Vec<DamageRow>,
+    graphics: crate::terminal::kitty_graphics::PaneGraphics,
+    host_draw: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
+    kitty_generation: u64,
+    /// VTE owns a partial escape/codepoint or sync that began before enable.
+    kitty_handoff: bool,
+    /// A command split by a graphics toggle finishes without a hidden-image
+    /// marker; the marker returns at the next VTE ground state.
+    hidden_image_marker_paused: bool,
+    runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
+    /// Bytes and graphics commands held until CSI ?2026 l, in arrival order.
+    sync_hold: Option<Vec<HeldPiece>>,
+    sync_held_bytes: usize,
+    plain_prefix: Vec<u8>,
+    gc_grid: u8,
+    gc_line: i32,
+    gc_live: std::collections::HashSet<u64>,
+    gc_active: bool,
+    gc_cooldown: u8,
 }
+
+enum HeldPiece {
+    Plain(Vec<u8>),
+    Command(crate::terminal::kitty_graphics::ParsedCommand),
+}
+
+const BSU: &[u8] = b"\x1b[?2026h";
+const ESU: &[u8] = b"\x1b[?2026l";
+const SYNC_HOLD_LIMIT: usize = 2 * 1024 * 1024;
 
 const MAX_PARTIAL_DAMAGE_ROWS: usize = 8;
 const MAX_PARTIAL_DAMAGE_CELLS: usize = 2_048;
@@ -332,6 +360,11 @@ impl AlacrittyEngine {
         };
         let mut term = Term::new(config, &dims, proxy);
         term.set_deferred_history_maintenance(true);
+        // VTE only sees a Kitty image command while graphics are off: the
+        // graphics pipeline consumes them while the setting is on.
+        term.set_hidden_image_marker(Some(crate::terminal::kitty_graphics::hidden_image_marker));
+        let kitty_pipeline = crate::terminal::kitty_graphics::current_kitty_pipeline();
+        let kitty_generation = kitty_pipeline.generation();
         AlacrittyEngine {
             term,
             parser: Processor::new(),
@@ -348,10 +381,27 @@ impl AlacrittyEngine {
             history_maintenance_full_scan: false,
             damage_line_indices: Vec::new(),
             damage_rows: Vec::new(),
+            graphics: crate::terminal::kitty_graphics::PaneGraphics::default(),
+            host_draw: crate::terminal::kitty_graphics::current_host_draw(),
+            kitty_pipeline,
+            kitty_generation,
+            kitty_handoff: false,
+            hidden_image_marker_paused: false,
+            runtime_cells: crate::terminal::kitty_graphics::runtime_source(),
+            sync_hold: None,
+            sync_held_bytes: 0,
+            plain_prefix: Vec::new(),
+            gc_grid: 0,
+            gc_line: 0,
+            gc_live: std::collections::HashSet::new(),
+            gc_active: false,
+            gc_cooldown: 0,
         }
     }
 
     fn apply_history_budget(&mut self) {
+        self.gc_active = false;
+        self.gc_live.clear();
         self.history_maintenance_full_scan = true;
         self.history_maintenance_cursors = [0; 2];
         self.history_maintenance_pending = true;
@@ -600,7 +650,13 @@ impl VtEngine for AlacrittyEngine {
         self.history_maintenance_cursors = [0; 2];
         self.history_maintenance_pending = true;
         self.history_metrics_cache.set(None);
-        self.parser.advance(&mut self.term, bytes);
+        self.reconcile_kitty_pipeline();
+        if self.kitty_generation & 1 != 0 {
+            self.ingest_child_output(bytes);
+        } else {
+            self.parser.advance(&mut self.term, bytes);
+            self.resume_hidden_image_marker();
+        }
         self.output_generation = self.output_generation.wrapping_add(1);
     }
 
@@ -611,7 +667,10 @@ impl VtEngine for AlacrittyEngine {
 
     fn finish_output_batch_step(&mut self) -> bool {
         if !self.history_maintenance_pending {
-            return false;
+            if self.gc_active {
+                self.collect_graphics_garbage();
+            }
+            return self.gc_active;
         }
         self.history_metrics_cache.set(None);
         self.history_maintenance_pending = self.term.finish_output_batch_step(
@@ -620,12 +679,32 @@ impl VtEngine for AlacrittyEngine {
         );
         if !self.history_maintenance_pending {
             self.history_maintenance_full_scan = false;
+            self.collect_graphics_garbage();
         }
-        self.history_maintenance_pending
+        self.history_maintenance_pending || self.gc_active
     }
 
     fn history_maintenance_pending(&self) -> bool {
-        self.history_maintenance_pending
+        self.history_maintenance_pending || self.gc_active
+    }
+
+    fn output_deadline(&self) -> Option<std::time::Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    fn expire_output(&mut self, now: std::time::Instant) -> bool {
+        if self.output_deadline().is_none_or(|at| now < at) {
+            return false;
+        }
+        // Use VTE's existing 150ms synchronized-update clock. Our hold keeps
+        // commands ordered beside text; it does not own a second timer.
+        self.gc_active = false;
+        self.gc_live.clear();
+        self.reconcile_kitty_pipeline();
+        self.flush_sync(false);
+        self.history_maintenance_pending = true;
+        self.output_generation = self.output_generation.wrapping_add(1);
+        true
     }
 
     fn output_generation(&self) -> u64 {
@@ -633,10 +712,13 @@ impl VtEngine for AlacrittyEngine {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
+        self.gc_active = false;
+        self.gc_live.clear();
         self.term.resize(Dims {
             cols: cols.max(1) as usize,
             rows: rows.max(1) as usize,
         });
+        self.apply_graphics_reflow();
         self.apply_history_budget();
     }
 
@@ -1738,6 +1820,536 @@ impl VtEngine for AlacrittyEngine {
         }
         out
     }
+
+    fn has_kitty_graphics(&self) -> bool {
+        self.graphics.has_placements()
+    }
+
+    #[cfg(test)]
+    fn host_graphics_ready(&self) -> bool {
+        self.host_draw.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_runtime_cell_pixels(&mut self, width: u16, height: u16) {
+        self.runtime_cells.set(width, height);
+    }
+
+    fn retained_kitty_images(&self) -> Vec<(u32, u64)> {
+        self.graphics.retained_images()
+    }
+
+    fn kitty_visible_placements(
+        &self,
+        cell_width_px: u16,
+        cell_height_px: u16,
+    ) -> Vec<crate::terminal::kitty_graphics::VisiblePlacement> {
+        if !self.graphics.has_placements() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        // Recent history stays addressable. A tall image can start further
+        // above the viewport than that, while its lower rows are still visible.
+        let lookback = self
+            .graphics
+            .lookback_rows(u32::from(cell_width_px), u32::from(cell_height_px))
+            .max(256);
+        let (start, end) = crate::terminal::kitty_graphics::anchor_scan_range(
+            grid.topmost_line().0,
+            display_offset,
+            grid.screen_lines() as i32,
+            lookback,
+        );
+        let mut anchors = Vec::new();
+        for line in start..end {
+            let anchor = grid[Line(line)].graphics_anchor();
+            if anchor != 0 {
+                anchors.push((
+                    anchor,
+                    crate::terminal::kitty_graphics::viewport_line(line, display_offset),
+                ));
+            }
+        }
+        self.graphics.visible(
+            &anchors,
+            u32::from(cell_width_px),
+            u32::from(cell_height_px),
+            grid.display_offset() as u32,
+        )
+    }
+}
+
+impl AlacrittyEngine {
+    fn reconcile_kitty_pipeline(&mut self) {
+        let generation = self.kitty_pipeline.generation();
+        if generation == self.kitty_generation {
+            return;
+        }
+        self.kitty_generation = generation;
+        self.gc_active = false;
+        self.gc_live.clear();
+        // Leave VTE's existing sync deadline armed. Hand the held text to its
+        // buffer, but drop commands from the previous setting generation.
+        if let Some(held) = self.sync_hold.take() {
+            self.sync_held_bytes = 0;
+            for piece in held {
+                if let HeldPiece::Plain(bytes) = piece {
+                    self.feed_terminal(&bytes);
+                }
+            }
+        }
+        let prefix = std::mem::take(&mut self.plain_prefix);
+        self.feed_terminal(&prefix);
+        let pending = self.graphics.abandon_stream();
+        self.feed_terminal(&pending);
+        self.kitty_handoff = !self.parser.is_ground();
+        if self.kitty_handoff {
+            self.hidden_image_marker_paused = true;
+            self.term.set_hidden_image_marker(None);
+        }
+    }
+
+    fn resume_hidden_image_marker(&mut self) {
+        if self.hidden_image_marker_paused && self.parser.is_ground() {
+            self.hidden_image_marker_paused = false;
+            self.term.set_hidden_image_marker(Some(
+                crate::terminal::kitty_graphics::hidden_image_marker,
+            ));
+        }
+    }
+
+    fn ingest_child_output(&mut self, mut bytes: &[u8]) {
+        // A later read can move rows. Drop an in-progress anchor scan first.
+        self.gc_active = false;
+        self.gc_live.clear();
+        if self
+            .output_deadline()
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            let _ = self.expire_output(std::time::Instant::now());
+            // Expiry also reconciles the setting in case it changed since
+            // advance loaded the generation.
+            if self.kitty_generation & 1 == 0 {
+                self.parser.advance(&mut self.term, bytes);
+                self.resume_hidden_image_marker();
+                return;
+            }
+        }
+        // A sync or partial VT sequence that started while disabled must
+        // finish in VTE. Resume graphics processing at the first ground
+        // boundary, including in the middle of this read.
+        if self.kitty_handoff {
+            while !self.parser.is_ground() {
+                let Some((byte, rest)) = bytes.split_first() else {
+                    return;
+                };
+                self.feed_terminal(std::slice::from_ref(byte));
+                bytes = rest;
+            }
+            self.kitty_handoff = false;
+            self.resume_hidden_image_marker();
+        }
+        if self.sync_hold.is_none()
+            && self.plain_prefix.is_empty()
+            && !self.graphics.parser_holds_text()
+            && !crate::terminal::kitty_graphics::chunk_needs_graphics_path(bytes)
+        {
+            let tail = crate::terminal::kitty_graphics::trailing_graphics_prefix(bytes);
+            self.feed_terminal(&bytes[..bytes.len() - tail]);
+            let suffix = &bytes[bytes.len() - tail..];
+            if matches!(suffix, b"\x1b" | b"\x1b_") {
+                // The undecided APC introducer belongs to GraphicsParser,
+                // not the downstream sync-marker scanner.
+                let events = self.graphics.drain(suffix);
+                debug_assert!(events.is_empty());
+            } else {
+                self.plain_prefix.extend_from_slice(suffix);
+            }
+            return;
+        }
+        // Output may move/reset rows. Never commit a mixed-generation scan.
+        self.gc_active = false;
+        self.gc_live.clear();
+        self.graphics
+            .set_queries_enabled(self.host_draw.load(std::sync::atomic::Ordering::Acquire));
+        let events = self.graphics.drain(bytes);
+        for event in events {
+            match event {
+                crate::terminal::kitty_graphics::StreamEvent::Plain(plain) => {
+                    self.push_plain(plain);
+                }
+                crate::terminal::kitty_graphics::StreamEvent::Command(command) => {
+                    self.push_command(command)
+                }
+            }
+        }
+    }
+
+    /// Recognize sync markers before holding text so nested markers can never
+    /// restart VTE while replaying cursor moves beside graphics commands.
+    fn push_plain(&mut self, mut chunk: Vec<u8>) {
+        if !self.plain_prefix.is_empty() {
+            let mut prefix = std::mem::take(&mut self.plain_prefix);
+            prefix.append(&mut chunk);
+            chunk = prefix;
+        }
+        let mut start = 0;
+        let mut i = 0;
+        while i < chunk.len() {
+            let begin = chunk[i..].starts_with(BSU);
+            let end = chunk[i..].starts_with(ESU);
+            if begin || end {
+                self.push_sync_text(chunk[start..i].to_vec());
+                if begin {
+                    // A nested BSU refreshes the existing VTE 150ms deadline,
+                    // but never feeds held cursor/text into VTE's own buffer.
+                    if self.sync_hold.is_some() {
+                        self.parser.stop_sync(&mut self.term);
+                    }
+                    self.feed_terminal(BSU);
+                    if self.output_deadline().is_some() {
+                        self.sync_hold.get_or_insert_with(Vec::new);
+                    }
+                } else if self.sync_hold.is_some() {
+                    self.flush_sync(false);
+                } else {
+                    self.feed_terminal(ESU);
+                }
+                i += BSU.len();
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        let tail = &chunk[start..];
+        let keep = trailing_prefix(tail, BSU).max(trailing_prefix(tail, ESU));
+        self.push_sync_text(tail[..tail.len() - keep].to_vec());
+        self.plain_prefix
+            .extend_from_slice(&tail[tail.len() - keep..]);
+    }
+
+    fn push_sync_text(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.sync_hold.is_some() {
+            self.hold_plain(bytes);
+        } else {
+            self.feed_terminal(&bytes);
+        }
+    }
+
+    fn reserve_sync_piece(&mut self, bytes: usize) -> bool {
+        // Vec growth can retain spare capacity for pieces/plain data. Charge
+        // headroom too, so the accounting bounds allocation, not just lengths.
+        let cost = bytes
+            .saturating_add(std::mem::size_of::<HeldPiece>())
+            .saturating_mul(2);
+        if self.sync_hold.is_some() && self.sync_held_bytes.saturating_add(cost) > SYNC_HOLD_LIMIT {
+            self.flush_sync(false);
+        }
+        if self.sync_hold.is_none() {
+            return false;
+        }
+        self.sync_held_bytes = self.sync_held_bytes.saturating_add(cost);
+        true
+    }
+
+    fn push_command(&mut self, command: crate::terminal::kitty_graphics::ParsedCommand) {
+        if command.is_query() {
+            // Capability queries do not depend on cursor/grid state and may
+            // be awaited by a child before it sends ESU. Do not interrupt a
+            // pending transfer or reorder queued mutation commands.
+            let action = self.graphics.immediate_query(&command);
+            self.apply_graphics_action(action);
+            return;
+        }
+        if self.reserve_sync_piece(command.held_bytes()) {
+            self.sync_hold
+                .as_mut()
+                .expect("bounded hold")
+                .push(HeldPiece::Command(command));
+        } else {
+            self.apply_command(command);
+        }
+    }
+
+    fn hold_plain(&mut self, chunk: Vec<u8>) {
+        if chunk.capacity() > SYNC_HOLD_LIMIT / 2 {
+            for bytes in chunk.chunks(64 * 1024) {
+                self.push_plain(bytes.to_vec());
+            }
+            return;
+        }
+        if !self.reserve_sync_piece(chunk.capacity()) {
+            // The previous hold was committed before this piece; preserve order.
+            self.push_plain(chunk);
+            return;
+        }
+        let hold = self.sync_hold.as_mut().expect("sync hold");
+        if let Some(HeldPiece::Plain(existing)) = hold.last_mut() {
+            existing.extend_from_slice(&chunk);
+        } else if !chunk.is_empty() {
+            hold.push(HeldPiece::Plain(chunk));
+        }
+
+        if self.sync_held_bytes >= SYNC_HOLD_LIMIT {
+            self.flush_sync(false);
+        }
+    }
+
+    /// Commit marker-free held pieces in arrival order on ESU, size limit or
+    /// the existing VTE timeout. No replay can reopen a nested VTE hold.
+    fn flush_sync(&mut self, _closed: bool) {
+        let held = self.sync_hold.take().unwrap_or_default();
+        self.parser.stop_sync(&mut self.term);
+        self.sync_held_bytes = 0;
+        for piece in held {
+            match piece {
+                HeldPiece::Command(command) => self.apply_command(command),
+                HeldPiece::Plain(bytes) => self.feed_terminal(&bytes),
+            }
+        }
+    }
+
+    fn apply_command(&mut self, command: crate::terminal::kitty_graphics::ParsedCommand) {
+        for action in self.graphics.apply(command) {
+            self.apply_graphics_action(action);
+        }
+    }
+
+    fn apply_graphics_reflow(&mut self) {
+        use alacritty_terminal::grid::{GraphicsReflowKind, GRAPHICS_TEMP_ANCHOR};
+        let events = self.term.take_graphics_reflow();
+        let mut remap = std::collections::HashMap::new();
+        for mut event in events {
+            // Later split events can refer to the destination of an earlier
+            // split. Apply them to its real identity, not the retired temporary.
+            // A zero mapping means an empty row, not a real anchor zero: keep
+            // its temporary identity so a later destination can allocate it.
+            let resolve = |anchor| {
+                remap
+                    .get(&anchor)
+                    .copied()
+                    .filter(|id| *id != 0)
+                    .unwrap_or(anchor)
+            };
+            event.anchor = resolve(event.anchor);
+            event.dest_anchor = resolve(event.dest_anchor);
+            let mapped = match event.kind {
+                GraphicsReflowKind::MovePrefix { entire } => self.graphics.reflow_move_prefix(
+                    event.anchor,
+                    event.at,
+                    event.dest_column.max(0) as u32,
+                    event.dest_anchor,
+                    entire,
+                ),
+                GraphicsReflowKind::MoveSuffix => {
+                    self.graphics
+                        .reflow_move_suffix(event.anchor, event.at, event.dest_anchor)
+                }
+                GraphicsReflowKind::Shift => {
+                    self.graphics.reflow_shift(event.anchor, event.dest_column);
+                    None
+                }
+            };
+            if let Some((from, to)) = mapped {
+                if from >= GRAPHICS_TEMP_ANCHOR {
+                    remap.insert(from, to);
+                }
+            }
+        }
+        for (from, to) in remap {
+            self.term.replace_graphics_anchor(from, to);
+            if to != 0 && self.gc_active {
+                self.gc_live.insert(to);
+            }
+        }
+    }
+
+    fn feed_terminal(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.parser.advance(&mut self.term, bytes);
+        }
+    }
+
+    fn apply_graphics_action(&mut self, action: crate::terminal::kitty_graphics::GraphicsAction) {
+        use crate::terminal::kitty_graphics::GraphicsAction;
+        let (runtime_width, runtime_height) = self.runtime_cells.get();
+        match action {
+            GraphicsAction::None => {}
+            GraphicsAction::Reply(bytes) => {
+                let _ = self.response_tx.send(InputAction::Bytes(bytes));
+            }
+            GraphicsAction::DeleteVisible { free_image } => {
+                let (cw, ch) = (runtime_width, runtime_height);
+                let grid = self.term.grid();
+                let start = grid
+                    .topmost_line()
+                    .0
+                    .max(-self.graphics.lookback_rows(u32::from(cw), u32::from(ch)));
+                let mut anchors = Vec::new();
+                for line in start..grid.screen_lines() as i32 {
+                    let anchor = grid[Line(line)].graphics_anchor();
+                    if anchor != 0 {
+                        anchors.push((anchor, line));
+                    }
+                }
+                let ids = self
+                    .graphics
+                    .visible(&anchors, u32::from(cw), u32::from(ch), 0)
+                    .into_iter()
+                    .filter(|p| {
+                        p.viewport_row < grid.screen_lines() as i32
+                            && p.viewport_row
+                                .saturating_add(p.grid_rows.min(i32::MAX as u32) as i32)
+                                > 0
+                            && p.viewport_col < grid.columns() as i32
+                    })
+                    .map(|p| (p.image_id, p.placement_id))
+                    .collect();
+                self.graphics.delete_visible(&ids, free_image);
+            }
+            GraphicsAction::DeleteCursor { free_image } => {
+                let point = self.term.grid().cursor.point;
+                let cell_h = u32::from(runtime_height);
+                let lookback = self
+                    .graphics
+                    .lookback_rows(u32::from(runtime_width), cell_h)
+                    .max(1);
+                let top = self.term.grid().topmost_line().0;
+                let start = point.line.0.saturating_sub(lookback).max(top);
+                let mut anchors = Vec::new();
+                for line in start..=point.line.0 {
+                    let anchor = self.term.grid()[Line(line)].graphics_anchor();
+                    if anchor != 0 {
+                        anchors.push((line, anchor));
+                    }
+                }
+                self.graphics.delete_covering(
+                    point.line.0,
+                    point.column.0 as u16,
+                    &anchors,
+                    (u32::from(runtime_width), cell_h),
+                    free_image,
+                );
+            }
+            GraphicsAction::Place(placement) => {
+                let mut move_cursor = placement.move_cursor;
+                let mut columns = placement.columns;
+                let mut rows = placement.rows;
+                if move_cursor && (columns == 0 || rows == 0) {
+                    match self.graphics.cursor_span(
+                        &placement,
+                        u32::from(runtime_width),
+                        u32::from(runtime_height),
+                    ) {
+                        Some((span_cols, span_rows)) => {
+                            columns = span_cols;
+                            rows = span_rows;
+                        }
+                        None => move_cursor = false,
+                    }
+                }
+                let point = self.term.grid().cursor.point;
+                let column = point.column.0 as u16;
+                let current = self.term.grid()[point.line].graphics_anchor();
+                let anchor = self.graphics.alloc_anchor(current);
+                if current == 0 {
+                    self.term.grid_mut()[point.line].set_graphics_anchor(anchor);
+                }
+                if self.gc_active {
+                    self.gc_live.insert(anchor);
+                }
+                self.graphics.record(anchor, column, placement);
+                if move_cursor {
+                    self.move_cursor_after_image(
+                        column as u32,
+                        point.line.0.max(0) as u32,
+                        columns,
+                        rows,
+                    );
+                }
+            }
+        }
+    }
+
+    fn move_cursor_after_image(&mut self, column: u32, row: u32, columns: u32, rows: u32) {
+        let width = self.term.grid().columns().max(1) as u32;
+        let (next_column, next_row) =
+            crate::terminal::kitty_graphics::cursor_after_image(column, row, width, columns, rows);
+        // Child spans are validated, but may exceed a screen or scroll region.
+        // Linefeed applies the terminal's actual margin/origin semantics; CUP
+        // would clamp instead of scrolling and CHA can add origin twice.
+        let mut down = next_row.saturating_sub(row) as usize;
+        const NEWLINES: [u8; 64] = [b'\n'; 64];
+        while down > 0 {
+            let count = down.min(NEWLINES.len());
+            self.feed_terminal(&NEWLINES[..count]);
+            down -= count;
+        }
+        self.feed_terminal(b"\r");
+        if next_column > 0 {
+            let bytes = format!("\x1b[{next_column}C");
+            self.feed_terminal(bytes.as_bytes());
+        }
+    }
+
+    fn collect_graphics_garbage(&mut self) {
+        const STEP: i32 = 128;
+        if !self.graphics.has_placements() {
+            self.gc_active = false;
+            self.gc_live.clear();
+            self.gc_cooldown = 0;
+            return;
+        }
+        if !self.gc_active {
+            self.gc_cooldown = self.gc_cooldown.saturating_add(1);
+            let due = self.graphics.take_gc() || self.gc_cooldown >= 32;
+            if !due {
+                return;
+            }
+            self.gc_cooldown = 0;
+            self.gc_active = true;
+            self.gc_grid = 0;
+            self.gc_line = self.term.graphics_line_span(0).0;
+            self.gc_live.clear();
+        }
+        for _ in 0..STEP {
+            let (start, end) = self.term.graphics_line_span(self.gc_grid);
+            if self.gc_line < start {
+                self.gc_line = start;
+            }
+            if self.gc_line > end {
+                if self.gc_grid == 0 {
+                    self.gc_grid = 1;
+                    self.gc_line = self.term.graphics_line_span(1).0;
+                    continue;
+                }
+                self.graphics.retain_anchors(&self.gc_live);
+                self.gc_active = false;
+                self.gc_live.clear();
+                return;
+            }
+            if let Some(anchor) = self.term.graphics_anchor_on(self.gc_grid, self.gc_line) {
+                if anchor != 0 {
+                    self.gc_live.insert(anchor);
+                }
+            }
+            self.gc_line += 1;
+        }
+    }
+}
+
+fn trailing_prefix(hay: &[u8], needle: &[u8]) -> usize {
+    let max = needle.len().saturating_sub(1).min(hay.len());
+    for len in (1..=max).rev() {
+        if hay.ends_with(&needle[..len]) {
+            return len;
+        }
+    }
+    0
 }
 
 fn sgr(fg: Color, bg: Color, m: Modifier) -> String {
@@ -1830,6 +2442,16 @@ mod tests {
     use crate::terminal::keyboard::{KeyboardProtocol, KittyKeyboardFlags};
     use crate::terminal::pty::KeyEncodingModes;
 
+    fn open_engine(
+        cols: u16,
+        rows: u16,
+        tx: std::sync::mpsc::Sender<crate::terminal::pty::InputAction>,
+        budget: usize,
+    ) -> AlacrittyEngine {
+        crate::terminal::kitty_graphics::set_kitty_pipeline(true);
+        AlacrittyEngine::new(cols, rows, tx, budget)
+    }
+
     fn feed_lines(e: &mut AlacrittyEngine, n: usize) {
         for i in 0..n {
             e.advance(format!("line{i}\r\n").as_bytes());
@@ -1843,7 +2465,7 @@ mod tests {
     #[test]
     fn history_metrics_cache_tracks_storage_changes_and_live_scroll() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         feed_lines(&mut engine, 800);
         let dense = engine.history_metrics();
         assert_eq!(engine.history_metrics_cache.get(), Some(dense));
@@ -1885,7 +2507,7 @@ mod tests {
         let max_rows = history_rows_for_budget(crate::config::SCROLLBACK_BYTES_MAX, 80);
         for rows in [1_000, 3_413, 10_000, 50_000, max_rows] {
             let (tx, _rx) = channel();
-            let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, rows));
+            let mut engine = open_engine(80, 24, tx, budget_for_rows(80, rows));
             let padding = "x".repeat(64);
             for row in 0..rows + 24 {
                 engine.advance(format!("line{row:05} {padding}\r\n").as_bytes());
@@ -1937,7 +2559,7 @@ mod tests {
             let mut engines = Vec::new();
             for _ in 0..count {
                 let (tx, _rx) = channel();
-                let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 10_000));
+                let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 10_000));
                 feed_lines(&mut engine, 10_024);
                 engine.finish_output_batch();
                 engines.push(engine);
@@ -1987,7 +2609,7 @@ mod tests {
             }
             for trial in 1..=3 {
                 let (tx, _rx) = channel();
-                let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 10_000));
+                let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 10_000));
                 engine.advance(&corpus);
                 let start = Instant::now();
                 let mut steps = Vec::new();
@@ -2015,7 +2637,7 @@ mod tests {
             rows
         }
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 10_000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 10_000));
         for i in 0..1024 {
             engine.advance(format!("row {i} cafe\u{301} 界\r\n").as_bytes());
         }
@@ -2065,7 +2687,7 @@ mod tests {
     #[test]
     fn title_changes_force_full_damage_until_matching_acknowledgement() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(24, 4, tx, budget_for_rows(24, 20));
+        let mut engine = open_engine(24, 4, tx, budget_for_rows(24, 20));
         assert!(engine.acknowledge_damage(engine.output_generation()));
         engine.advance(b"\x1b[22;0t\x1b]2;review\x07");
         let changed = engine.damage_snapshot();
@@ -2085,7 +2707,7 @@ mod tests {
     fn snapshot_replays_live_unicode_cells_independent_of_scroll() {
         for cols in [8, 24] {
             let (tx, _rx) = channel();
-            let mut source = AlacrittyEngine::new(cols, 4, tx, budget_for_rows(cols as usize, 40));
+            let mut source = open_engine(cols, 4, tx, budget_for_rows(cols as usize, 40));
             feed_lines(&mut source, 15);
             source.advance("\x1b[2J\x1b[H界Aé e\u{301}\r\n♥\u{fe0f}X\r\n👩\u{200d}💻Z\r\n\x1b[1;3;4;8;9;38;2;2;3;4;48;5;12m界B\x1b[0m".as_bytes());
             let snapshot = source.snapshot_ansi();
@@ -2099,7 +2721,7 @@ mod tests {
             assert!(!snapshot.contains("line"), "history must not be serialized");
 
             let (tx, _rx) = channel();
-            let mut replay = AlacrittyEngine::new(cols, 4, tx, budget_for_rows(cols as usize, 40));
+            let mut replay = open_engine(cols, 4, tx, budget_for_rows(cols as usize, 40));
             replay.advance(snapshot.as_bytes());
             for line in 0..4 {
                 for col in 0..cols {
@@ -2119,12 +2741,12 @@ mod tests {
     #[test]
     fn snapshot_preserves_right_edge_and_blank_rows_after_resize() {
         let (tx, _rx) = channel();
-        let mut source = AlacrittyEngine::new(8, 4, tx, budget_for_rows(8, 20));
+        let mut source = open_engine(8, 4, tx, budget_for_rows(8, 20));
         source.advance("123456界\r\n\r\nlast".as_bytes());
         source.resize(12, 4);
         let snapshot = source.snapshot_ansi();
         let (tx, _rx) = channel();
-        let mut replay = AlacrittyEngine::new(12, 4, tx, budget_for_rows(12, 20));
+        let mut replay = open_engine(12, 4, tx, budget_for_rows(12, 20));
         replay.advance(snapshot.as_bytes());
         assert_eq!(replay.snapshot_ansi(), snapshot);
         // ED2 retains the initial blank cursor row; replay adds no scrolling.
@@ -2134,7 +2756,7 @@ mod tests {
     #[test]
     fn visible_rows_retain_osc8_targets_and_spans() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(24, 2, tx, budget_for_rows(24, 20));
+        let mut engine = open_engine(24, 2, tx, budget_for_rows(24, 20));
         engine.advance(
             b"before \x1b]8;id=claude;file:///repo/src/main.rs\x1b\\main.rs\x1b]8;;\x1b\\ after",
         );
@@ -2162,7 +2784,7 @@ mod tests {
     #[test]
     fn partial_damage_carries_sparse_osc8_spans() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 2, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 2, tx, budget_for_rows(40, 20));
         let initial = engine.damage_snapshot();
         assert!(engine.acknowledge_damage(initial.generation));
         engine.recycle_damage_snapshot(initial);
@@ -2186,7 +2808,7 @@ mod tests {
     #[test]
     fn screen_rows_ignore_the_scrollback_viewport() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(24, 3, tx, budget_for_rows(24, 40));
+        let mut engine = open_engine(24, 3, tx, budget_for_rows(24, 40));
         engine.advance(b"old prompt\r\n");
         for i in 0..10 {
             engine.advance(format!("line {i}\r\n").as_bytes());
@@ -2210,7 +2832,7 @@ mod tests {
     #[test]
     fn damage_snapshot_is_owned_bounded_and_generation_safe() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(8, 3, tx, budget_for_rows(8, 20));
+        let mut engine = open_engine(8, 3, tx, budget_for_rows(8, 20));
 
         let initial = engine.damage_snapshot();
         assert_eq!(initial.kind, DamageKind::Full);
@@ -2252,7 +2874,7 @@ mod tests {
     #[test]
     fn partial_damage_reuses_row_and_cell_storage() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 20));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 20));
 
         let initial = engine.damage_snapshot();
         assert!(engine.acknowledge_damage(initial.generation));
@@ -2283,7 +2905,7 @@ mod tests {
     #[test]
     fn structural_terminal_changes_force_full_damage() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(8, 3, tx, budget_for_rows(8, 20));
+        let mut engine = open_engine(8, 3, tx, budget_for_rows(8, 20));
 
         let initial = engine.damage_snapshot();
         assert!(engine.acknowledge_damage(initial.generation));
@@ -2330,7 +2952,7 @@ mod tests {
     #[test]
     fn scrollback_limit_is_honored_and_shrinks_live() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 100));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 100));
         feed_lines(&mut e, 400);
         assert_eq!(
             e.history_len(),
@@ -2367,7 +2989,7 @@ mod tests {
         let (tx, _rx) = channel();
         // Size the budget for the wider post-reflow grid so width-dependent
         // history accounting does not intentionally evict the oldest rows.
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(80, 500));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(80, 500));
         e.advance(b"\x1b[38;2;12;200;155mCOLOR\x1b[0m cafe\xcc\x81 \x1b]8;;https://luvus.dev\x1b\\LINK\x1b]8;;\x1b\\\r\n");
         assert!(e.detection_text(100).contains("cafe\u{301}"));
         feed_lines(&mut e, 300);
@@ -2422,7 +3044,7 @@ mod tests {
     #[test]
     fn dense_history_width_reflow_preserves_oldest_feature_row() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 500));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 500));
         e.advance(b"OLDEST FEATURE\r\n");
         // Stay below the cold-packing threshold so this remains the dense
         // representation control for the packed-history test above.
@@ -2440,7 +3062,7 @@ mod tests {
     #[test]
     fn selection_and_capture_cross_packed_and_hot_history() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 1_000));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 1_000));
         e.advance(b"PACKED START\r\n");
         feed_lines(&mut e, 300);
         e.advance(b"HOT END\r\n");
@@ -2472,7 +3094,7 @@ mod tests {
     #[test]
     fn shrinking_history_releases_packed_blocks() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 1_000));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 1_000));
         feed_lines(&mut e, 300);
         e.finish_output_batch();
         assert!(e.history_metrics().packed_blocks.unwrap_or(0) > 0);
@@ -2487,7 +3109,7 @@ mod tests {
     #[test]
     fn output_generation_advances_only_with_parser_input() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 20));
         assert_eq!(e.output_generation(), 0);
         e.advance(b"hello");
         assert_eq!(e.output_generation(), 1);
@@ -2518,7 +3140,7 @@ mod tests {
 
         for sample in samples {
             let (tx, _rx) = channel();
-            let mut engine = AlacrittyEngine::new(80, 3, tx, budget_for_rows(80, 20));
+            let mut engine = open_engine(80, 3, tx, budget_for_rows(80, 20));
             engine.advance(format!("\x1b[H\x1b[2J{sample}").as_bytes());
             let row = (0..engine.retained_row_count())
                 .find(|row| engine.retained_row_text(*row).as_deref() == Some(sample))
@@ -2536,7 +3158,7 @@ mod tests {
     #[test]
     fn retained_selection_uses_visual_columns_for_mixed_cjk_text() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 4, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 4, tx, budget_for_rows(40, 20));
         engine.advance("\x1b[H\x1b[2J你好，hello.\r\nمرحبا world".as_bytes());
         let first = (0..engine.retained_row_count())
             .find(|row| engine.retained_row_text(*row).as_deref() == Some("你好，hello."))
@@ -2572,7 +3194,7 @@ mod tests {
     #[test]
     fn retained_selection_uses_linear_cells_across_hard_lines() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 5, tx, budget_for_rows(40, 20));
         engine.advance(b"\x1b[H\x1b[2J - first\r\n - second\r\n - third");
         let mut rows = Vec::new();
         engine.for_each_retained_row(&mut |row, text| {
@@ -2594,7 +3216,7 @@ mod tests {
     #[test]
     fn retained_selection_preserves_selected_indentation() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 6, tx, budget_for_rows(40, 20));
         engine.advance(
             b"\x1b[H\x1b[2J    first\r\n    second\r\n      nested\r\nprefix chosen\r\nstarts-left",
         );
@@ -2635,7 +3257,7 @@ mod tests {
     #[test]
     fn retained_selection_preserves_wide_whitespace_cells() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 4, tx, budget_for_rows(40, 20));
+        let mut engine = open_engine(40, 4, tx, budget_for_rows(40, 20));
         engine.advance("\x1b[H\x1b[2J　first\r\n　second".as_bytes());
         let mut rows = Vec::new();
         engine.for_each_retained_row(&mut |row, text| {
@@ -2656,7 +3278,7 @@ mod tests {
     #[test]
     fn retained_selection_joins_soft_wraps_and_keeps_hard_breaks() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(5, 4, tx, budget_for_rows(5, 20));
+        let mut engine = open_engine(5, 4, tx, budget_for_rows(5, 20));
         engine.advance(b"abcdefghij\r\nnext");
 
         let mut rows = Vec::new();
@@ -2687,7 +3309,7 @@ mod tests {
     #[test]
     fn scrolled_back_still_renders_and_copies_history() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         e.advance(b"OLDEST\r\n");
         feed_lines(&mut e, 40);
 
@@ -2718,7 +3340,7 @@ mod tests {
     #[test]
     fn retained_row_visitor_stops_when_requested() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut engine = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         feed_lines(&mut engine, 40);
         let mut visited = 0usize;
 
@@ -2737,7 +3359,7 @@ mod tests {
     #[test]
     fn rows_text_dumps_full_history_oldest_first() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         feed_lines(&mut e, 40); // line0..line39; only ~6 fit the live screen
         let mut rows = Vec::new();
         e.for_each_retained_row(&mut |_index, line| rows.push(line.to_string()));
@@ -2761,7 +3383,7 @@ mod tests {
     #[test]
     fn scroll_to_lands_and_clamps() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 6, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 6, tx, budget_for_rows(40, 2_000));
         feed_lines(&mut e, 40);
         let hist = e.history_len();
         assert!(hist > 0, "there is history to land in");
@@ -2776,7 +3398,7 @@ mod tests {
     #[test]
     fn for_each_cell_emits_the_whole_grapheme_cluster() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 3, tx, budget_for_rows(40, 200));
+        let mut e = open_engine(40, 3, tx, budget_for_rows(40, 200));
         // 🖥️ = U+1F5A5 (desktop computer) + U+FE0F (VS16). Alacritty stores the
         // VS16 as a `zerowidth` attachment on the base cell; emitting only the
         // base char rendered a bare monochrome glyph or a tofu box.
@@ -2804,7 +3426,7 @@ mod tests {
     #[test]
     fn detection_text_ignores_scrollback_offset() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 5, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 5, tx, budget_for_rows(40, 2_000));
         // An old turn that was working, now scrolled far above the live screen.
         e.advance(b"\xE2\xA0\xB9 Thinking... (esc to interrupt)\r\n");
         feed_lines(&mut e, 40);
@@ -2844,7 +3466,7 @@ mod tests {
     #[test]
     fn non_empty_detection_reaches_prompts_above_blank_footer_rows() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(60, 8, tx, budget_for_rows(60, 2_000));
+        let mut engine = open_engine(60, 8, tx, budget_for_rows(60, 2_000));
         engine.advance(b"Hermes needs your approval\r\nEnter to confirm");
 
         assert!(
@@ -2860,7 +3482,7 @@ mod tests {
     #[test]
     fn scrollback_offset_moves_clamps_and_resets() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000)); // 5 visible rows
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000)); // 5 visible rows
         feed_lines(&mut e, 50); // 50 lines → ~45 in scrollback
 
         assert_eq!(e.scroll_offset(), 0, "starts live at the bottom");
@@ -2890,7 +3512,7 @@ mod tests {
     #[test]
     fn alt_screen_retains_bounded_capture_history_without_host_scrolling() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 20));
         e.advance(b"\x1b[?1049h"); // enter the alternate screen
         assert!(e.alt_screen());
         for i in 0..20 {
@@ -2925,7 +3547,7 @@ mod tests {
     #[test]
     fn packed_alternate_history_is_reclaimed_on_exit() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 500));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 500));
         e.advance(b"\x1b[?1049h");
         feed_lines(&mut e, 300);
         e.finish_output_batch();
@@ -2941,7 +3563,7 @@ mod tests {
     #[test]
     fn alternate_history_displaces_primary_rows_only_as_it_grows() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         feed_lines(&mut engine, 30);
         let primary_before = engine.history_len();
         assert_eq!(primary_before, 20);
@@ -2969,7 +3591,7 @@ mod tests {
     #[test]
     fn alternate_scroll_mode_is_reported() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
         // Alacritty follows the terminal default: alternate scrolling starts
         // enabled, and an application can explicitly turn it off.
         assert!(e.alternate_scroll());
@@ -2982,7 +3604,7 @@ mod tests {
     #[test]
     fn nested_keyboard_modes_are_tracked_across_config_updates() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
         assert_eq!(e.keyboard_protocol(), KeyboardProtocol::Legacy);
 
         e.advance(b"\x1b[=31u");
@@ -3031,7 +3653,7 @@ mod tests {
     #[test]
     fn mouse_tracking_modes_are_detected() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
         assert!(!e.mouse_report(), "no tracking by default");
         assert!(!e.sgr_mouse());
         // A TUI agent enabling normal + SGR mouse reporting (DECSET 1000, 1006).
@@ -3056,7 +3678,7 @@ mod tests {
     #[test]
     fn pi_fullscreen_mouse_modes_are_detected() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 2_000));
+        let mut e = open_engine(20, 5, tx, budget_for_rows(20, 2_000));
 
         // Pi fullscreen enters the alternate screen, disables autowrap, and
         // enables normal, button-motion, focus, and SGR mouse reporting.
@@ -3070,7 +3692,7 @@ mod tests {
     #[test]
     fn codex_composer_region_finds_the_real_default_background_layout() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 8, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 8, tx, budget_for_rows(40, 2_000));
         // Codex leaves one blank padding row above and below its `›` prompt.
         e.advance("\x1b[2;1H› Write tests".as_bytes());
 
@@ -3088,7 +3710,7 @@ mod tests {
     #[test]
     fn claude_composer_requires_live_input_between_solid_rails() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 10, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
 
         // Claude Code 2.1.283 hides the terminal cursor while drawing its own.
@@ -3115,7 +3737,7 @@ mod tests {
     #[test]
     fn claude_composer_marks_a_typed_divider_as_ambiguous() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 10, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
         e.advance(format!("\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[4;1H{rail}\x1b[5;3Hmore input\x1b[8;1H{rail}\x1b[5;13H").as_bytes());
         assert_eq!(
@@ -3143,7 +3765,7 @@ mod tests {
     #[test]
     fn claude_composer_accepts_tall_multiline_input() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 40, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 40, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
         e.advance(format!("\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[38;1H{rail}").as_bytes());
         for cursor_row in [2, 18, 19, 35] {
@@ -3165,7 +3787,7 @@ mod tests {
     #[test]
     fn claude_composer_rejects_disconnected_stale_prompt_and_rail() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 40, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 40, tx, budget_for_rows(40, 2_000));
         let rail = "─".repeat(40);
 
         // Rows 1-3 are a completed old composer. The cursor and later rail
@@ -3186,7 +3808,7 @@ mod tests {
     #[test]
     fn opencode_composer_requires_live_cursor_and_complete_box() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 20, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 20, tx, budget_for_rows(40, 2_000));
         e.advance(b"\x1b[?1049h\x1b[2J\x1b[11;8H");
         assert!(!e.opencode_composer_ready(), "startup is blank");
 
@@ -3213,7 +3835,7 @@ mod tests {
     #[test]
     fn opencode_composer_rejects_a_short_border() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(40, 20, tx, budget_for_rows(40, 2_000));
+        let mut e = open_engine(40, 20, tx, budget_for_rows(40, 2_000));
         e.advance("\x1b[10;5H┃\x1b[11;5H┃\x1b[12;5H┃\x1b[13;5H┃\x1b[14;5H╹▀▀\x1b[11;8H".as_bytes());
         assert!(!e.opencode_composer_ready());
     }
@@ -3221,7 +3843,7 @@ mod tests {
     #[test]
     fn opencode_composer_accepts_a_centered_box_in_a_wide_pty() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(120, 32, tx, budget_for_rows(120, 2_000));
+        let mut e = open_engine(120, 32, tx, budget_for_rows(120, 2_000));
         // Captured from OpenCode 2.0.3 at 120 columns. The prompt is centered,
         // not anchored to the first few columns of the terminal.
         for row in 18..=21 {
@@ -3237,7 +3859,7 @@ mod tests {
     #[test]
     fn opencode_composer_rejects_an_unproven_blank_edge() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 2_000));
+        let mut e = open_engine(80, 24, tx, budget_for_rows(80, 2_000));
         for row in 12..=15 {
             e.advance(format!("\x1b[{row};12H┃").as_bytes());
         }
@@ -3251,7 +3873,7 @@ mod tests {
     #[test]
     fn backend_capture_is_bounded_and_never_replays_unsafe_controls() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(30, 4, tx, budget_for_rows(30, 200));
+        let mut engine = open_engine(30, 4, tx, budget_for_rows(30, 200));
         engine.advance(b"\x1b[31mred\x1b[0m\r\n\x1b]52;c;SECRET\x1b\\safe\r\n");
 
         let ansi = engine.backend_capture(CaptureMode::Visible, 4, true, 512);
@@ -3272,7 +3894,7 @@ mod tests {
     #[test]
     fn recent_capture_joins_soft_wrapped_rows() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(5, 3, tx, budget_for_rows(5, 200));
+        let mut engine = open_engine(5, 3, tx, budget_for_rows(5, 200));
         engine.advance(b"abcdefghij\r\nnext\r\n");
         let capture = engine.backend_capture(CaptureMode::RecentUnwrapped, 3, false, 512);
         assert!(capture.text.contains("abcdefghij"), "{:?}", capture.text);
@@ -3283,7 +3905,7 @@ mod tests {
     #[test]
     fn backend_capture_cursor_tracks_normalized_visible_and_unwrapped_text() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(5, 3, tx, budget_for_rows(5, 200));
+        let mut engine = open_engine(5, 3, tx, budget_for_rows(5, 200));
         engine.advance(b"abcdefghij\r\nxy");
 
         let visible = engine.backend_capture(CaptureMode::Visible, 3, false, 512);
@@ -3308,7 +3930,7 @@ mod tests {
         );
 
         let (tx, _rx) = channel();
-        let mut wide = AlacrittyEngine::new(5, 3, tx, budget_for_rows(5, 200));
+        let mut wide = open_engine(5, 3, tx, budget_for_rows(5, 200));
         wide.advance("界".as_bytes());
         let capture = wide.backend_capture(CaptureMode::Visible, 3, false, 512);
         assert_eq!(capture.cursor_padding_cells, 0);
@@ -3318,7 +3940,7 @@ mod tests {
     #[test]
     fn recent_capture_drops_cleared_rows_below_the_live_cursor() {
         let (tx, _rx) = channel();
-        let mut engine = AlacrittyEngine::new(20, 8, tx, budget_for_rows(20, 200));
+        let mut engine = open_engine(20, 8, tx, budget_for_rows(20, 200));
         engine.advance(b"old output\r\nmore output");
         engine.advance(b"\x1b[2J\x1b[H$ ");
 
@@ -3329,11 +3951,482 @@ mod tests {
         assert_eq!(capture.cursor_padding_cells, 1);
     }
 
+    #[test]
+    fn kitty_png_validation_keeps_rejected_images_and_cursor_out_of_grid() {
+        fn command(data: &[u8]) -> Vec<u8> {
+            const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = b"\x1b_Ga=T,f=100,s=1,v=1,i=37;".to_vec();
+            for bytes in data.chunks(3) {
+                let n = (u32::from(bytes[0]) << 16)
+                    | (u32::from(*bytes.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*bytes.get(2).unwrap_or(&0));
+                out.extend([
+                    B64[(n >> 18) as usize],
+                    B64[((n >> 12) & 63) as usize],
+                    if bytes.len() > 1 {
+                        B64[((n >> 6) & 63) as usize]
+                    } else {
+                        b'='
+                    },
+                    if bytes.len() > 2 {
+                        B64[(n & 63) as usize]
+                    } else {
+                        b'='
+                    },
+                ]);
+            }
+            out.extend_from_slice(b"\x1b\\");
+            out
+        }
+        let (tx, rx) = channel();
+        let mut e = open_engine(20, 10, tx, 64 * 1024);
+        e.set_runtime_cell_pixels(1, 1);
+        let mut bad = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bad.extend(u32::MAX.to_be_bytes());
+        bad.extend(u32::MAX.to_be_bytes());
+        e.advance(&command(&bad));
+        assert_eq!((e.cursor().x, e.cursor().y), (0, 0));
+        assert!(e.kitty_visible_placements(1, 1).is_empty());
+        assert!(
+            matches!(rx.try_recv().unwrap(),InputAction::Bytes(bytes) if String::from_utf8_lossy(&bytes).contains("i=37;EINVAL"))
+        );
+        let png = crate::clipboard_image::encode_rgba_png(3, 2, |_, _| [1, 2, 3, 255]).unwrap();
+        e.advance(&command(&png));
+        assert_eq!((e.cursor().x, e.cursor().y), (3, 2));
+        let visible = e.kitty_visible_placements(1, 1);
+        assert_eq!(visible.len(), 1);
+        assert_eq!((visible[0].grid_cols, visible[0].grid_rows), (3, 2));
+    }
+
+    #[test]
+    fn kitty_tall_placement_scrolls_its_entire_height_before_text() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        e.advance(&kitty_command("c=1,r=10"));
+        e.advance(b"after");
+        let p = e.kitty_visible_placements(10, 10);
+        assert_eq!(p.len(), 1);
+        let text_row = e.cursor().y as i32;
+        assert!(
+            p[0].viewport_row + p[0].grid_rows as i32 <= text_row,
+            "image at {} must end before text at {text_row}",
+            p[0].viewport_row
+        );
+    }
+
+    #[test]
+    fn kitty_scroll_region_and_c1_preserve_cursor_policy() {
+        for origin in [false, true] {
+            let (tx, _rx) = channel();
+            let mut e = open_engine(20, 6, tx, 64 * 1024);
+            e.advance(b"[2;5r");
+            if origin {
+                e.advance(b"[?6h");
+            } else {
+                e.advance(b"[2;1H");
+            }
+            e.advance(&kitty_command("c=1,r=10"));
+            assert_eq!((e.cursor().x, e.cursor().y), (1, 4));
+            let before = e.cursor();
+            e.advance(&kitty_command("c=1,r=10,C=1"));
+            assert_eq!((e.cursor().x, e.cursor().y), (before.x, before.y));
+        }
+    }
+
+    #[test]
+    fn kitty_apc_introducer_survives_every_split_after_text_and_csi() {
+        let upload = kitty_command("c=1,r=1,C=1");
+        let query = b"\x1b_Ga=q,i=9;AAAA\x1b\\";
+        for command in [upload.as_slice(), query.as_slice()] {
+            for split in 0..=command.len() {
+                let (tx, rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.host_draw = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                e.advance(b"a\x1b[3;");
+                let mut first = b"4H".to_vec();
+                first.extend_from_slice(&command[..split]);
+                e.advance(&first);
+                let mut second = command[split..].to_vec();
+                second.push(b'Z');
+                e.advance(&second);
+                assert_eq!((e.cursor().x, e.cursor().y), (4, 2), "split {split}");
+                assert!(e.screen_rows()[2].starts_with("   Z"));
+                if command == upload.as_slice() {
+                    let p = e.kitty_visible_placements(10, 10);
+                    assert_eq!(p.len(), 1, "split {split}");
+                    assert_eq!((p[0].viewport_col, p[0].viewport_row), (3, 2));
+                } else {
+                    let crate::terminal::pty::InputAction::Bytes(reply) = rx.try_recv().unwrap()
+                    else {
+                        panic!("query reply at split {split}");
+                    };
+                    assert_eq!(reply, b"\x1b_Gi=9;OK\x1b\\");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_setting_toggle_preserves_sync_until_esu() {
+        for initially_enabled in [false, true] {
+            for split in 0..=ESU.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(BSU);
+                e.advance(b"A\x1b[3;");
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(b"4HB");
+                assert!(!e.screen_rows().join("").contains(['A', 'B']));
+                e.advance(&ESU[..split]);
+                if split < ESU.len() {
+                    assert!(!e.screen_rows().join("").contains(['A', 'B']));
+                }
+                let mut rest = ESU[split..].to_vec();
+                rest.push(b'C');
+                e.advance(&rest);
+                assert!(e.output_deadline().is_none());
+                assert!(e.screen_rows()[0].starts_with('A'));
+                assert!(e.screen_rows()[2].starts_with("   BC"));
+                assert_eq!((e.cursor().x, e.cursor().y), (5, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_setting_toggle_preserves_partial_sync_markers_and_discards_held_commands() {
+        for initially_enabled in [false, true] {
+            for split in 1..BSU.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(&BSU[..split]);
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(&BSU[split..]);
+                e.advance(b"A");
+                assert!(!e.screen_rows()[0].contains('A'));
+                e.advance(ESU);
+                assert!(e.screen_rows()[0].starts_with('A'));
+                assert!(e.output_deadline().is_none());
+            }
+            for split in 1..ESU.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(BSU);
+                e.advance(b"A");
+                e.advance(&kitty_command("c=1,r=1"));
+                e.advance(b"B");
+                e.advance(&ESU[..split]);
+                assert!(!e.screen_rows()[0].contains('A'));
+                e.kitty_pipeline.set(!initially_enabled);
+                let mut rest = ESU[split..].to_vec();
+                rest.push(b'C');
+                e.advance(&rest);
+                assert!(e.screen_rows()[0].starts_with("ABC"));
+                assert!(!e.has_kitty_graphics());
+                assert!(e.output_deadline().is_none());
+            }
+            let (tx, _rx) = channel();
+            let mut e = open_engine(20, 5, tx, 64 * 1024);
+            e.kitty_pipeline.set(initially_enabled);
+            e.advance(BSU);
+            e.advance(b"A");
+            e.advance(&kitty_command("c=1,r=1"));
+            e.advance(b"B");
+            let deadline = e.output_deadline().unwrap();
+            e.kitty_pipeline.set(!initially_enabled);
+            assert!(e.expire_output(deadline));
+            assert!(e.screen_rows()[0].starts_with("AB"));
+            assert!(!e.has_kitty_graphics());
+        }
+    }
+
+    #[test]
+    fn kitty_setting_toggle_discards_partial_apc_and_transfer_but_preserves_text() {
+        let command = kitty_command("c=1,r=1,C=1");
+        for initially_enabled in [false, true] {
+            for split in 1..command.len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                e.advance(&command[..split]);
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(&command[split..]);
+                e.advance(b"X");
+                assert!(e.screen_rows()[0].starts_with('X'), "split {split}");
+                assert!(!e.has_kitty_graphics(), "split {split}");
+            }
+            for split in 1.."日".len() {
+                let (tx, _rx) = channel();
+                let mut e = open_engine(20, 5, tx, 64 * 1024);
+                e.kitty_pipeline.set(initially_enabled);
+                // Force the graphics slow path when enabled, including UTF8 carry.
+                let mut first = b"\x1b_Ga=d,q=2;\x1b\\".to_vec();
+                first.extend_from_slice(&"日".as_bytes()[..split]);
+                e.advance(&first);
+                e.kitty_pipeline.set(!initially_enabled);
+                e.advance(&"日".as_bytes()[split..]);
+                e.advance(b"X");
+                assert!(e.screen_rows()[0].starts_with("日X"));
+            }
+        }
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        e.advance(b"\x1b_Ga=T,f=24,s=2,v=1,i=5,c=1,r=1,C=1,q=2,m=1;AAAA\x1b\\");
+        let generation = e.kitty_pipeline.generation();
+        e.kitty_pipeline.set(true);
+        assert_eq!(e.kitty_pipeline.generation(), generation);
+        e.kitty_pipeline.set(false);
+        e.kitty_pipeline.set(true);
+        e.advance(b"\x1b_Gm=0;AAAA\x1b\\");
+        assert!(!e.has_kitty_graphics());
+        e.advance(&command);
+        assert!(e.has_kitty_graphics());
+    }
+
+    #[test]
+    fn kitty_nested_bsu_keeps_graphics_and_cursor_order_across_reads() {
+        for split in 0..=BSU.len() {
+            let (tx, _rx) = channel();
+            let mut e = open_engine(20, 5, tx, 64 * 1024);
+            e.advance(BSU);
+            e.advance(&BSU[..split]);
+            let mut rest = BSU[split..].to_vec();
+            rest.extend_from_slice(b"\x1b[3;4H");
+            e.advance(&rest);
+            e.advance(&kitty_command("c=1,r=1,C=1"));
+            e.advance(&ESU[..split]);
+            let mut tail = ESU[split..].to_vec();
+            tail.push(b'Z');
+            e.advance(&tail);
+            let p = e.kitty_visible_placements(10, 10);
+            assert_eq!(
+                (p[0].viewport_col, p[0].viewport_row),
+                (3, 2),
+                "split {split}"
+            );
+            assert_eq!((e.cursor().x, e.cursor().y), (4, 2));
+            assert!(e.output_deadline().is_none());
+        }
+    }
+
+    #[test]
+    fn kitty_crop_and_sync_query_use_effective_state() {
+        let (tx, rx) = channel();
+        let mut e = open_engine(20, 8, tx, 64 * 1024);
+        e.set_runtime_cell_pixels(10, 10);
+        e.advance(BSU);
+        e.advance(b"\x1b_Ga=q,i=3;AAAA\x1b\\");
+        assert!(rx.try_recv().is_ok(), "query replies before ESU/timeout");
+        assert!(e.output_deadline().is_some());
+        e.advance(ESU);
+        // 4000 raw bytes encode to 5336 bytes (two trailing pads).
+        // Build valid payload without depending on a public base64 API.
+        let header = b"\x1b_Ga=T,f=32,s=100,v=10,i=5,x=90,w=10,q=2;";
+        let mut cmd = header.to_vec();
+        cmd.extend(std::iter::repeat_n(b'A', 5334));
+        cmd.extend_from_slice(b"==\x1b\\");
+        e.advance(&cmd);
+        let p = e.kitty_visible_placements(10, 10);
+        assert_eq!((p[0].grid_cols, p[0].grid_rows), (1, 1));
+        assert_eq!((e.cursor().x, e.cursor().y), (1, 1));
+    }
+
+    #[test]
+    fn kitty_visible_delete_preserves_scrollback_and_retransmit_unplaces() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        e.advance(&kitty_command("c=1,r=1,C=1"));
+        e.advance(b"\n\n\n\n\n");
+        e.advance(b"\x1b_Ga=p,i=4,c=1,r=1,C=1,q=2;\x1b\\");
+        e.advance(b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+        let p = e.kitty_visible_placements(10, 10);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].viewport_row < 0);
+        assert_eq!(e.graphics.retained_images().len(), 1);
+        e.advance(&kitty_command("c=1,r=1,C=1"));
+        let p = e.kitty_visible_placements(10, 10);
+        assert_eq!(
+            p.len(),
+            1,
+            "a=T replaces placements, then creates one new placement"
+        );
+        assert!(p[0].viewport_row >= 0);
+    }
+
+    #[test]
+    fn kitty_worker_observes_geometry_before_accept_and_each_output_batch() {
+        for old in [(0, 0), (20, 20)] {
+            let cells = crate::terminal::kitty_graphics::current_runtime_cells();
+            let (tx, _rx) = channel();
+            let mut e = open_engine(20, 8, tx, 64 * 1024);
+            e.set_runtime_cell_pixels(old.0, old.1);
+            // Simulate the worker waiting after creating an engine but before
+            // the app accepts it. It already shares the foreground source.
+            crate::terminal::kitty_graphics::install_runtime_cells((10, 10));
+            let mut payload = Vec::new();
+            // 20x10 RGBA = 800 bytes, represented by 1068 base64 bytes.
+            payload.extend(std::iter::repeat_n(b'A', 1067));
+            payload.push(b'=');
+            let mut cmd = b"\x1b_Ga=T,f=32,s=20,v=10,i=5,q=2;".to_vec();
+            cmd.extend(payload);
+            cmd.extend_from_slice(b"\x1b\\");
+            e.advance(&cmd);
+            assert_eq!((e.cursor().x, e.cursor().y), (2, 1));
+            crate::terminal::kitty_graphics::install_runtime_cells((5, 5));
+            e.advance(&cmd);
+            assert_eq!((e.cursor().x, e.cursor().y), (6, 3));
+            crate::terminal::kitty_graphics::install_runtime_cells(cells);
+        }
+    }
+
+    #[test]
+    fn kitty_reflow_resolves_dependent_temporary_anchors() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(24, 8, tx, 64 * 1024);
+        e.advance(b"abcdefghijklmnopqrst");
+        e.advance(&kitty_command("c=1,r=1,C=1"));
+        e.advance(b"uvwx");
+        e.resize(8, 8);
+        let placed = e.kitty_visible_placements(10, 10);
+        assert_eq!(placed.len(), 1);
+        assert_eq!((placed[0].viewport_col, placed[0].viewport_row), (4, 0));
+        assert!(e.visible_rows()[0].starts_with("qrstuvwx"));
+    }
+
+    #[test]
+    fn kitty_wide_reflow_tracks_actual_source_cell_boundary() {
+        // Q wraps onto the next source row, exercising the buffered-suffix
+        // path as well as the newly allocated row path.
+        for tail in ["", "Q"] {
+            let (tx, _rx) = channel();
+            let mut e = open_engine(12, 8, tx, 64 * 1024);
+            e.advance(b"abcdefg");
+            e.advance(&kitty_command("c=1,r=1,C=1"));
+            e.advance(format!("界xyz{tail}").as_bytes());
+            e.resize(8, 8);
+            let placed = e.kitty_visible_placements(10, 10);
+            assert_eq!(placed[0].viewport_col, 0, "tail {tail}");
+            assert!(e.visible_rows().iter().any(|row| row.starts_with("界xyz")));
+            e.resize(12, 8);
+            let placed = e.kitty_visible_placements(10, 10);
+            assert_eq!(placed[0].viewport_col, 7, "tail {tail}");
+        }
+    }
+
+    #[test]
+    fn kitty_grow_wide_boundary_keeps_unmoved_anchor_column() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(8, 8, tx, 64 * 1024);
+        e.advance(b"abcdefghX");
+        e.advance(&kitty_command("c=1,r=1,C=1"));
+        e.advance("界yz".as_bytes());
+        e.resize(10, 8);
+        let placed = e.kitty_visible_placements(10, 10);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].viewport_col, 0);
+    }
+
+    #[test]
+    fn kitty_unfinished_sync_uses_vte_deadline_without_more_output() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        assert!(e.output_deadline().is_none());
+        e.advance(b"\x1b[?2026h\x1b[3;4Hprompt");
+        assert!(!e.screen_rows().join("").contains("prompt"));
+        let deadline = e.output_deadline().expect("VTE sync timeout is armed");
+        assert!(!e.expire_output(deadline - std::time::Duration::from_millis(1)));
+        assert!(e.expire_output(deadline));
+        assert!(e.screen_rows().join("").contains("prompt"));
+        assert!(e.output_deadline().is_none());
+        assert!(!e.expire_output(deadline));
+    }
+
+    fn kitty_command(extra: &str) -> Vec<u8> {
+        format!("\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,{extra};AAAAAA==\x1b\\").into_bytes()
+    }
+
+    #[test]
+    fn kitty_sync_hold_bounds_payload_and_zero_payload_commands() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        e.advance(b"\x1b[?2026h\x1b[3;4H");
+        for _ in 0..20_000 {
+            e.advance(b"\x1b_Ga=d,q=2;\x1b\\");
+            assert!(e.sync_held_bytes <= SYNC_HOLD_LIMIT);
+        }
+        e.advance(&kitty_command("c=1,r=1,C=1"));
+        // The bounded hold must have committed in arrival order even without ESU.
+        assert!(e.sync_hold.is_none());
+        let placements = e.kitty_visible_placements(10, 10);
+        assert_eq!(
+            (placements[0].viewport_col, placements[0].viewport_row),
+            (3, 2)
+        );
+    }
+
+    #[test]
+    fn kitty_sync_hold_counts_payload_metadata_and_preserves_order() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 64 * 1024);
+        e.advance(b"\x1b[?2026h\x1b[3;4H");
+        let mut command = b"\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,C=1;".to_vec();
+        command.extend(std::iter::repeat_n(b'A', SYNC_HOLD_LIMIT * 2));
+        command.extend_from_slice(b"\x1b\\");
+        e.advance(&command);
+        assert!(
+            e.sync_hold.is_none(),
+            "oversized decoded payload flushes before append"
+        );
+        e.advance(b"X");
+        assert_eq!((e.cursor().x, e.cursor().y), (4, 2));
+        e.advance(b"\x1b[?2026h");
+        let mut metadata = b"\x1b_Ga=d,q=2,Z=".to_vec();
+        metadata.extend(std::iter::repeat_n(b'1', SYNC_HOLD_LIMIT));
+        metadata.extend_from_slice(b";\x1b\\");
+        e.advance(&metadata);
+        assert!(e.sync_hold.is_none(), "metadata is not free");
+        assert_eq!(e.sync_held_bytes, 0);
+    }
+
+    #[test]
+    fn kitty_gc_never_commits_a_scan_across_scroll() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(20, 5, tx, 8 * 1024 * 1024);
+        e.advance(&vec![b'\n'; 400]);
+        // Put an anchor just past the first bounded scan step in retained history.
+        let anchor_line = e.term.grid().topmost_line().0 + 130;
+        let mut placements = e.graphics.drain(&kitty_command("c=1,r=400,C=1"));
+        for event in placements.drain(..) {
+            if let crate::terminal::kitty_graphics::StreamEvent::Command(command) = event {
+                for action in e.graphics.apply(command) {
+                    if let crate::terminal::kitty_graphics::GraphicsAction::Place(placement) =
+                        action
+                    {
+                        let anchor = e.graphics.alloc_anchor(0);
+                        e.term.grid_mut()[Line(anchor_line)].set_graphics_anchor(anchor);
+                        e.graphics.record(anchor, 0, placement);
+                    }
+                }
+            }
+        }
+        e.collect_graphics_garbage();
+        e.advance(&[b'\n'; 10]);
+        for _ in 0..10 {
+            e.collect_graphics_garbage();
+        }
+        assert!(
+            e.graphics.has_placements(),
+            "moving rows invalidates the old scan"
+        );
+    }
+
     /// Pi alt-screen `doRender`: 2026 + row writes + CUP to fake caret + hide.
     #[test]
     fn pi_sync_frame_cursor_follows_final_cup_not_row_tail() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 4, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 4, tx, budget_for_rows(20, 20));
         // Row 0 full of x (last cell col 19). Row 1: "> " + reverse space + pad.
         // Then CUP to row 1 col 2 (1-based 2;3) and hide — Pi marker after prompt.
         e.advance(
@@ -3363,7 +4456,7 @@ mod tests {
     #[test]
     fn pi_sync_frame_without_closing_esu_does_not_apply_row_writes() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 4, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 4, tx, budget_for_rows(20, 20));
         e.advance(b"\x1b[2;3H\x1b[?25h");
         let before = e.cursor();
         e.advance(b"\x1b[?2026h\x1b[1;1H\x1b[2Kxxxxxxxxxxxxxxxxxxxx");
@@ -3378,7 +4471,7 @@ mod tests {
     #[test]
     fn pi_cursor_marker_apc_is_not_a_grid_cell() {
         let (tx, _rx) = channel();
-        let mut e = AlacrittyEngine::new(20, 3, tx, budget_for_rows(20, 20));
+        let mut e = open_engine(20, 3, tx, budget_for_rows(20, 20));
         e.advance(b"> \x1b_pi:c\x07\x1b[7m \x1b[27mhi");
         let text = e.visible_rows().join("");
         assert!(
@@ -3396,7 +4489,7 @@ mod tests {
         assert_eq!(reversed[0].1, 2);
     }
 
-    fn appearance_engine(
+    fn appearance_open_engine(
         background: [u8; 3],
         scheme: ColorScheme,
     ) -> (AlacrittyEngine, std::sync::mpsc::Receiver<InputAction>) {
@@ -3422,7 +4515,7 @@ mod tests {
     #[test]
     fn osc11_query_replies_with_theme_background_for_bel_and_st() {
         let bg = [0x1e, 0x20, 0x30];
-        let (mut engine, rx) = appearance_engine(bg, ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine(bg, ColorScheme::Dark);
         engine.advance(b"\x1b]11;?\x07");
         let bel = recv_bytes(&rx);
         assert_eq!(bel, b"\x1b]11;rgb:1e1e/2020/3030\x07");
@@ -3437,7 +4530,7 @@ mod tests {
 
     #[test]
     fn osc11_set_color_does_not_reply_or_print_the_payload() {
-        let (mut engine, rx) = appearance_engine([0x11, 0x22, 0x33], ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine([0x11, 0x22, 0x33], ColorScheme::Dark);
         engine.advance(b"\x1b]11;rgb:aa/bb/cc\x07hello");
         assert!(
             rx.try_recv().is_err(),
@@ -3448,7 +4541,7 @@ mod tests {
 
     #[test]
     fn mode_2031_queries_and_notifications_follow_engine_appearance() {
-        let (mut engine, rx) = appearance_engine([0x1e, 0x20, 0x30], ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine([0x1e, 0x20, 0x30], ColorScheme::Dark);
 
         engine.advance(b"\x1b[?2031$p\x1b[?996n");
         assert_eq!(recv_bytes(&rx), b"\x1b[?2031;2$y");
@@ -3485,7 +4578,7 @@ mod tests {
             palette,
             palette_mask: 1 << 1,
         };
-        let (mut engine, rx) = appearance_engine(host.bg, ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine(host.bg, ColorScheme::Dark);
         engine.set_appearance(PaneAppearance::from_terminal_colors(&host));
         engine.advance(b"\x1b[?2031h");
         assert!(
@@ -3573,7 +4666,7 @@ mod tests {
             palette,
             palette_mask: 1 << 1,
         };
-        let (mut engine, rx) = appearance_engine(host.bg, ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine(host.bg, ColorScheme::Dark);
         engine.set_appearance(PaneAppearance::from_terminal_colors(&host));
 
         assert_eq!(parse_hash_rgb("#000000"), Some([0, 0, 0]));
@@ -3663,7 +4756,7 @@ mod tests {
 
     #[test]
     fn clearing_host_appearance_keeps_child_default_colors() {
-        let (mut engine, rx) = appearance_engine([0x11, 0x11, 0x11], ColorScheme::Dark);
+        let (mut engine, rx) = appearance_open_engine([0x11, 0x11, 0x11], ColorScheme::Dark);
         engine.advance(b"\x1b]10;rgb:aa/bb/cc\x07\x1b]11;rgb:01/02/03\x07");
         engine.set_appearance(PaneAppearance {
             background: [0x1e, 0x20, 0x30],
@@ -3679,7 +4772,7 @@ mod tests {
     #[test]
     fn osc7501_reports_are_coalesced_and_query_echoes_terminator() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(
             b"\x1b]7501;state=working:app=build:progress=40\x07\x1b]7501;state=done:app=build\x1b\\",
         );
@@ -3699,7 +4792,7 @@ mod tests {
     #[test]
     fn osc7501_prompt_and_invalid_control_clear_transient_state() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=working\x07");
         assert!(engine.take_pending_program_status().is_some());
         engine.advance(b"\x1b]133;A\x07");
@@ -3714,7 +4807,7 @@ mod tests {
     #[test]
     fn osc7501_snapshot_reduces_bursts_without_losing_clears() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         for i in 0..256 {
             engine.advance(format!("\x1b]7501;state=working:id=worker/{i}\x07").as_bytes());
         }
@@ -3736,7 +4829,7 @@ mod tests {
     #[test]
     fn osc7501_non_utf8_ids_cannot_clear_root() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=working\x07");
         engine.take_pending_program_status();
         engine.advance(b"\x1b]7501;state=clear:id=\xff\x07");
@@ -3755,7 +4848,7 @@ mod tests {
     fn osc7501_reset_prompt_alternate_and_exit_lifetimes() {
         use crate::terminal::program_status::ProgramState;
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=done:id=result\x07\x1b]7501;state=blocked:id=work\x07");
         engine.take_pending_program_status();
         engine.advance(b"\x1b[?1049h\x1b[?1049l\x1b[!p");
@@ -3781,7 +4874,7 @@ mod tests {
     fn osc7501_wire_limits_fragmentation_and_control_pairs() {
         use crate::terminal::program_status::ProgramState;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=done\x1b");
         assert!(engine.take_pending_program_status().is_none());
         engine.advance(b"\\");
@@ -3824,7 +4917,7 @@ mod tests {
     #[test]
     fn osc7501_command_start_discards_only_previous_command_results() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]7501;state=done:id=old\x07\x1b]133;A\x07\x1b]7501;state=error:id=fresh\x07\x1b]133;C\x07");
         let store = engine.take_pending_program_status().unwrap();
         assert_eq!(store.records().count(), 1);
@@ -3836,7 +4929,7 @@ mod tests {
     #[test]
     fn osc52_large_clipboard_is_not_limited_by_osc7501() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         let text = "clipboard".repeat(1000);
         let sequence = format!("\x1b]52;c;{}\x07", crate::base64_encode(text.as_bytes()));
         engine.advance(sequence.as_bytes());
@@ -3849,7 +4942,7 @@ mod tests {
     #[test]
     fn osc52_store_forwards_clipboard_text() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 24, tx, budget_for_rows(80, 1000));
+        let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
         engine.advance(b"\x1b]52;c;aGVsbG8tb3NjNTI=\x07");
         assert_eq!(
             engine.take_pending_clipboard().as_deref(),
@@ -3861,7 +4954,7 @@ mod tests {
     #[test]
     fn decscusr_and_osc12_reach_the_host_cursor_without_moving_it() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         engine.advance(b"hi");
         assert!(!engine.cursor().appearance.explicit);
         engine.advance(b"\x1b[5 q\x1b]12;#ffffff\x1b\\");
@@ -3877,7 +4970,7 @@ mod tests {
     #[test]
     fn explicit_steady_block_is_distinct_from_an_unset_cursor() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         let unset = engine.cursor();
         assert!(!unset.appearance.explicit);
         assert_eq!(unset.appearance.shape, super::CursorShape::Block);
@@ -3893,7 +4986,7 @@ mod tests {
     #[test]
     fn blinking_cursor_query_does_not_request_a_style() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(20, 5, tx, budget_for_rows(20, 20));
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
         engine.advance(b"hi");
         let before = engine.cursor();
         engine.advance(b"\x1b[?12$p");

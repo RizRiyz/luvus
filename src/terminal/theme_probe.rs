@@ -164,6 +164,313 @@ pub fn probe() -> ProbeResult {
     ProbeResult::default()
 }
 
+#[cfg(unix)]
+const GRAPHICS_QUERY: &[u8] = b"\x1b_Gi=1917,a=q,t=d,f=24,s=1,v=1;AAAA\x1b\\";
+#[cfg(unix)]
+const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t";
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostReport {
+    Graphics(bool),
+}
+
+#[cfg(unix)]
+type HostReportHandler = Box<dyn Fn(HostReport) + Send>;
+
+#[cfg(unix)]
+fn host_report_slot() -> &'static std::sync::Mutex<Option<HostReportHandler>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<HostReportHandler>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(unix)]
+pub(crate) fn set_host_report_handler(handler: impl Fn(HostReport) + Send + 'static) {
+    *host_report_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(handler));
+}
+
+#[cfg(unix)]
+fn notify_host_report(report: HostReport) {
+    let handler = host_report_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(handler) = handler {
+        handler(report);
+        *host_report_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(handler);
+    }
+}
+
+/// The one-pixel query is `i=1917`. Other Kitty replies are still swallowed so
+/// they cannot become keys, but only this id changes host support.
+#[cfg(any(unix, test))]
+pub(crate) fn parse_probe_graphics(data: &[u8]) -> Option<bool> {
+    let marker = b"\x1b_Gi=1917;";
+    let start = data
+        .windows(marker.len())
+        .position(|window| window == marker)?;
+    let body = &data[start + marker.len()..];
+    let end = body
+        .iter()
+        .position(|byte| *byte == 0x07)
+        .or_else(|| body.windows(2).position(|window| window == b"\x1b\\"))?;
+    let body = &body[..end];
+    if body.starts_with(b"OK") {
+        Some(true)
+    } else if body.is_empty() {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// `CSI 6 ; height ; width t`. Zero and implausible sizes are not a cell size.
+#[cfg(any(unix, test))]
+pub(crate) fn parse_cell_size_report(data: &[u8]) -> Option<(u16, u16)> {
+    let marker = b"\x1b[6;";
+    let start = data
+        .windows(marker.len())
+        .position(|window| window == marker)?;
+    let body = &data[start + marker.len()..];
+    let end = body.iter().position(|byte| *byte == b't')?;
+    let text = std::str::from_utf8(&body[..end]).ok()?;
+    let mut parts = text.split(';');
+    let height: u16 = parts.next()?.parse().ok()?;
+    let width: u16 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    Some((width, height))
+}
+
+#[cfg(unix)]
+pub(crate) fn note_graphics_reply(bytes: &[u8]) {
+    if let Some(supported) = parse_probe_graphics(bytes) {
+        notify_host_report(HostReport::Graphics(supported));
+    }
+}
+
+/// A Graphics or cell-size answer is recognised in keyboard input only for this
+/// long after the question was written. Outside that window `ESC _ G` and
+/// `ESC [ 6 ;` are ordinary keys, so typing can never be taken for an answer.
+#[cfg(unix)]
+const HOST_REPLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+static GRAPHICS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `[graphics, cell size]` answer deadlines. The probe writes from the
+/// handshake or render thread while the input thread reads, so production
+/// shares one slot per process. Tests run filters in parallel threads.
+#[cfg(unix)]
+type ReplyWindows = std::sync::Mutex<[Option<std::time::Instant>; 2]>;
+
+#[cfg(all(unix, not(test)))]
+fn with_reply_windows<R>(visit: impl FnOnce(&ReplyWindows) -> R) -> R {
+    static WINDOWS: ReplyWindows = std::sync::Mutex::new([None, None]);
+    visit(&WINDOWS)
+}
+
+#[cfg(all(unix, test))]
+fn with_reply_windows<R>(visit: impl FnOnce(&ReplyWindows) -> R) -> R {
+    thread_local! {
+        static WINDOWS: ReplyWindows = const { std::sync::Mutex::new([None, None]) };
+    }
+    WINDOWS.with(visit)
+}
+
+/// Accept a late answer of this kind until the window closes. `false` closes it.
+#[cfg(unix)]
+pub(crate) fn set_host_reply_window(graphics: bool, open: bool) {
+    with_reply_windows(|windows| {
+        windows.lock().unwrap_or_else(|error| error.into_inner())[usize::from(!graphics)] =
+            open.then(|| std::time::Instant::now() + HOST_REPLY_WINDOW);
+    });
+}
+
+/// Whether keyboard input may currently contain this kind of answer.
+#[cfg(unix)]
+pub(crate) fn host_reply_expected(graphics: bool) -> bool {
+    with_reply_windows(|windows| {
+        windows.lock().unwrap_or_else(|error| error.into_inner())[usize::from(!graphics)]
+            .is_some_and(|until| std::time::Instant::now() < until)
+    })
+}
+
+/// Terminals known to lack Kitty graphics are never asked. macOS Terminal
+/// prints the unknown query as text. Windows Terminal, which also hosts WSL
+/// shells and sets no `TERM_PROGRAM`, does not draw Kitty images.
+#[cfg(unix)]
+fn host_lacks_kitty_graphics(read_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    match read_env("TERM_PROGRAM") {
+        Some(program) => program == "Apple_Terminal",
+        None => read_env("WT_SESSION").is_some(),
+    }
+}
+
+/// Ask about Kitty graphics after the input reader owns stdin. The answer
+/// arrives as input and is reported through [`set_host_report_handler`].
+/// Returns `false` when nothing was written because this process already
+/// asked, runs nested inside Luvus, or cannot draw graphics.
+pub(crate) fn request_kitty_graphics(out: &mut impl std::io::Write) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        if GRAPHICS_ASKED.swap(true, std::sync::atomic::Ordering::AcqRel)
+            || std::env::var_os("LUVUS_ENV").is_some()
+            || host_lacks_kitty_graphics(|name| std::env::var_os(name))
+        {
+            return Ok(false);
+        }
+        set_host_reply_window(true, true);
+        out.write_all(GRAPHICS_QUERY)?;
+        out.flush()?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = out;
+        Ok(false)
+    }
+}
+
+/// Ask this display whether it draws Kitty graphics. `None` means there was no
+/// answer. Pending events are ordinary input that arrived beside the reply.
+pub fn probe_kitty_graphics() -> (Option<bool>, Vec<Event>) {
+    #[cfg(unix)]
+    {
+        GRAPHICS_ASKED.store(true, std::sync::atomic::Ordering::Release);
+        if host_lacks_kitty_graphics(|name| std::env::var_os(name)) {
+            return (None, Vec::new());
+        }
+        let Some(bytes) =
+            read_host_query(GRAPHICS_QUERY, |data| parse_probe_graphics(data).is_some())
+        else {
+            return (None, Vec::new());
+        };
+        let answer = parse_probe_graphics(&bytes);
+        let input = strip_completed_host_response(&bytes, true);
+        // A slow terminal may answer after the bounded wait. Strip a completed
+        // answer before closing the window, so an immediate reply cannot become
+        // typing when the persistent filter sees it later.
+        set_host_reply_window(true, answer.is_none());
+        (answer, decode_pending_input(&input))
+    }
+    #[cfg(not(unix))]
+    {
+        (None, Vec::new())
+    }
+}
+
+/// Measure cell pixels. Call this only when graphics are available and ioctl
+/// reported no size. This does not guess a size.
+pub fn probe_host_cell_size() -> (Option<(u16, u16)>, Vec<Event>) {
+    #[cfg(unix)]
+    {
+        let Some(bytes) = read_host_query(CELL_SIZE_QUERY, |data| {
+            parse_cell_size_report(data).is_some()
+        }) else {
+            return (None, Vec::new());
+        };
+        let size = parse_cell_size_report(&bytes);
+        let input = strip_completed_host_response(&bytes, false);
+        set_host_reply_window(false, size.is_none());
+        (size, decode_pending_input(&input))
+    }
+    #[cfg(not(unix))]
+    {
+        (None, Vec::new())
+    }
+}
+
+#[cfg(any(unix, test))]
+fn strip_completed_host_response(data: &[u8], graphics: bool) -> Vec<u8> {
+    let marker = if graphics {
+        b"\x1b_Gi=1917;".as_slice()
+    } else {
+        b"\x1b[6;".as_slice()
+    };
+    let Some(start) = data
+        .windows(marker.len())
+        .position(|window| window == marker)
+    else {
+        return data.to_vec();
+    };
+    let body_start = start + marker.len();
+    let body = &data[body_start..];
+    let body_len = if graphics {
+        // The reply ends at its first terminator. A later BEL is typing.
+        let bel = body
+            .iter()
+            .position(|byte| *byte == 0x07)
+            .map(|index| index + 1);
+        let st = body
+            .windows(2)
+            .position(|window| window == b"\x1b\\")
+            .map(|index| index + 2);
+        match (bel, st) {
+            (Some(bel), Some(st)) => Some(bel.min(st)),
+            (bel, st) => bel.or(st),
+        }
+    } else {
+        body.iter().position(|byte| *byte == b't').map(|i| i + 1)
+    };
+    let Some(body_len) = body_len else {
+        return data.to_vec();
+    };
+    let response_end = body_start + body_len;
+    let mut input = Vec::with_capacity(data.len().saturating_sub(response_end));
+    input.extend_from_slice(&data[..start]);
+    input.extend_from_slice(&data[response_end..]);
+    input
+}
+
+#[cfg(unix)]
+fn read_host_query(query: &[u8], settled: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os("LUVUS_ENV").is_some() {
+        return None;
+    }
+    let stdin_fd = std::io::stdin().as_raw_fd();
+    if fd_readable(stdin_fd, 0) {
+        return None;
+    }
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(query).is_err() || stdout.flush().is_err() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
+    let mut bytes = Vec::new();
+    while bytes.len() < 4096 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        if !fd_readable(stdin_fd, wait_ms) {
+            break;
+        }
+        let mut chunk = [0u8; 256];
+        match std::io::stdin().read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if settled(&bytes) {
+                    break;
+                }
+            }
+        }
+    }
+    Some(bytes)
+}
+
 #[cfg(any(unix, test))]
 fn is_color_response_start(data: &[u8]) -> bool {
     requested_reply_prefixes()
@@ -312,6 +619,26 @@ fn accumulate_osc_responses(data: &[u8]) -> ColorAccumulator {
         i += 1;
     }
     colors
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn terminals_without_kitty_graphics_are_never_asked() {
+    let lacks = |vars: &[(&str, &str)]| {
+        host_lacks_kitty_graphics(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        })
+    };
+    assert!(lacks(&[("TERM_PROGRAM", "Apple_Terminal")]));
+    assert!(lacks(&[("WT_SESSION", "0b8c")]), "Windows Terminal and WSL");
+    assert!(!lacks(&[("TERM_PROGRAM", "ghostty")]));
+    assert!(!lacks(&[
+        ("TERM_PROGRAM", "WezTerm"),
+        ("WT_SESSION", "0b8c")
+    ]));
+    assert!(!lacks(&[]), "unknown terminals may still answer");
 }
 
 #[cfg(test)]
@@ -552,6 +879,46 @@ fn xterm_modifiers(value: u16) -> KeyModifiers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_probe_and_cell_size_reports_are_explicit() {
+        assert_eq!(parse_probe_graphics(b"\x1b_Gi=1917;OK\x1b\\"), Some(true));
+        assert_eq!(
+            parse_probe_graphics(b"\x1b_Gi=1917;ENOTSUPPORTED\x07"),
+            Some(false)
+        );
+        assert_eq!(parse_probe_graphics(b"\x1b_Gi=1917;OK"), None);
+        assert_eq!(parse_probe_graphics(b"\x1b_Gi=4;OK\x1b\\"), None);
+        assert_eq!(parse_cell_size_report(b"\x1b[6;20;10t"), Some((10, 20)));
+        assert_eq!(parse_cell_size_report(b"\x1b[6;0;10t"), None);
+        assert_eq!(parse_cell_size_report(b"\x1b[6;20;10"), None);
+        assert_eq!(
+            strip_completed_host_response(b"\x1b_Gi=1917;OK\x1b\\x", true),
+            b"x"
+        );
+        assert_eq!(
+            strip_completed_host_response(b"a\x1b_Gi=1917;OK\x07b", true),
+            b"ab"
+        );
+        assert_eq!(
+            strip_completed_host_response(b"\x1b_Gi=1917;OK\x1b\\typed\x07", true),
+            b"typed\x07",
+            "typing and a later Ctrl+G stay input"
+        );
+        assert_eq!(
+            strip_completed_host_response(b"\x1b[6;20;10t!", false),
+            b"!"
+        );
+        assert!(decode_pending_input(&strip_completed_host_response(
+            b"\x1b_Gi=1917;OK\x1b\\",
+            true,
+        ))
+        .is_empty());
+        assert!(
+            decode_pending_input(&strip_completed_host_response(b"\x1b[6;20;10t", false,))
+                .is_empty()
+        );
+    }
 
     #[test]
     fn color_query_covers_the_shared_inventory_without_dec_2031() {

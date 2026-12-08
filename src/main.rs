@@ -1586,6 +1586,10 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     if let Some(colors) = probe.colors.as_ref() {
         app.apply_terminal_colors(colors);
     }
+    // --local has no host placement encoder, so it never asks the terminal
+    // about graphics and never advertises child drawing support.
+    app.host_draw
+        .store(false, std::sync::atomic::Ordering::Release);
     #[cfg(not(windows))]
     let partial = probe.partial;
     let pending = probe.pending;

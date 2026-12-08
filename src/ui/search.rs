@@ -39,6 +39,7 @@ fn modal_rect(area: Rect) -> Rect {
 }
 
 pub(super) fn draw_search(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+    f.cover_graphics(area);
     f.dim_overlay_background(area, None, t.crust);
 
     let modal = modal_rect(area);

@@ -73,6 +73,10 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_pending_st: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    apc: ApcScan,
+    apc_action: u8,
+    apc_placeholder: bool,
+    apc_display: bool,
 }
 
 impl Parser {
@@ -104,6 +108,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline]
     fn intermediates(&self) -> &[u8] {
         &self.intermediates[..self.intermediate_idx]
+    }
+
+    /// Whether a caller can switch stream processors without splitting a VT
+    /// escape or an incomplete UTF-8 codepoint.
+    pub fn is_ground(&self) -> bool {
+        self.state == State::Ground && self.partial_utf8_len == 0
     }
 
     /// Advance the parser state.
@@ -195,7 +205,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
-            State::SosPmApcString => self.anywhere(performer, byte),
+            State::SosPmApcString => self.advance_sos_pm_apc_string(performer, byte),
             State::Ground => unreachable!(),
         }
     }
@@ -367,6 +377,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             self.osc_raw.clear();
             self.osc_num_params = 0;
         }
+        // A Kitty image counts only once its string terminator is complete.
+        let apc_display = core::mem::take(&mut self.apc_display);
         match byte {
             0x00..=0x17 | 0x19 | 0x1C..=0x1F => performer.execute(byte),
             0x20..=0x2F => {
@@ -385,7 +397,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             },
-            0x58 => self.state = State::SosPmApcString,
+            0x58 => self.enter_sos_pm_apc_string(false),
             0x59..=0x5A => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -395,6 +407,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.state = State::CsiEntry
             },
             0x5C => {
+                if apc_display {
+                    performer.kitty_image_display();
+                }
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             },
@@ -407,7 +422,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.osc_pending_st = false;
                 self.state = State::OscString
             },
-            0x5E..=0x5F => self.state = State::SosPmApcString,
+            0x5E => self.enter_sos_pm_apc_string(false),
+            0x5F => self.enter_sos_pm_apc_string(true),
             0x60..=0x7E => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -493,6 +509,51 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             _ => {
                 if !self.osc_overflowed { self.action_osc_put(byte); }
             },
+        }
+    }
+
+    fn enter_sos_pm_apc_string(&mut self, apc: bool) {
+        self.apc = if apc { ApcScan::Start } else { ApcScan::Off };
+        self.apc_action = b't';
+        self.apc_placeholder = false;
+        self.state = State::SosPmApcString;
+    }
+
+    /// SOS, PM, and APC strings are ignored. Only the control keys of a Kitty
+    /// graphics APC (`ESC _ G <key>=<value>,...;<payload> ESC \`) are read, so a
+    /// terminal that does not draw images can still say where one was sent.
+    #[inline(always)]
+    fn advance_sos_pm_apc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        match (self.apc, byte) {
+            (ApcScan::Off | ApcScan::Payload, 0x20..=0xFF) => {},
+            (_, 0x1B) => {
+                let scanned = core::mem::replace(&mut self.apc, ApcScan::Off);
+                self.apc_display = scanned != ApcScan::Off
+                    && scanned != ApcScan::Start
+                    && matches!(self.apc_action, b'T' | b'p')
+                    && !self.apc_placeholder;
+                self.reset_params();
+                self.state = State::Escape
+            },
+            (_, 0x00..=0x1F) => {
+                self.apc = ApcScan::Off;
+                self.anywhere(performer, byte)
+            },
+            (ApcScan::Start, b'G') => self.apc = ApcScan::Key,
+            (ApcScan::Key | ApcScan::Skip, b';') => self.apc = ApcScan::Payload,
+            (ApcScan::Key, key) => self.apc = ApcScan::Equals(key),
+            (ApcScan::Equals(key), b'=') => self.apc = ApcScan::Value(key),
+            (ApcScan::Value(key), value) => {
+                match key {
+                    b'a' => self.apc_action = value,
+                    b'U' => self.apc_placeholder = value != b'0',
+                    _ => {},
+                }
+                self.apc = ApcScan::Skip
+            },
+            (ApcScan::Skip, b',') => self.apc = ApcScan::Key,
+            (ApcScan::Skip, _) => {},
+            _ => self.apc = ApcScan::Off,
         }
     }
 
@@ -847,6 +908,20 @@ enum State {
     Ground,
 }
 
+/// Progress through the control keys of a Kitty graphics APC.
+#[derive(PartialEq, Eq, Debug, Default, Copy, Clone)]
+enum ApcScan {
+    /// SOS, PM, another APC, or a malformed graphics command.
+    #[default]
+    Off,
+    Start,
+    Key,
+    Equals(u8),
+    Value(u8),
+    Skip,
+    Payload,
+}
+
 /// Performs actions requested by the Parser
 ///
 /// Actions in this case mean, for example, handling a CSI escape sequence
@@ -904,6 +979,10 @@ pub trait Perform {
     /// The previously selected handler should be notified that the DCS has
     /// terminated.
     fn unhook(&mut self) {}
+
+    /// A Kitty graphics APC asked to display an image (`a=T` or `a=p`) without
+    /// Unicode placeholders. The parser does not decode or store the image.
+    fn kitty_image_display(&mut self) {}
 
     /// Dispatch an operating system command.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
@@ -994,6 +1073,56 @@ mod tests {
         let mut performer = Batch::default();
         assert_eq!(parser.advance_until_terminated(&mut performer, b"abc\ndef"), 4);
         assert_eq!(performer.runs, vec![b"abc".to_vec()]);
+    }
+
+    #[test]
+    fn kitty_image_display_reports_only_display_commands() {
+        #[derive(Default)]
+        struct Images {
+            shown: usize,
+            text: std::string::String,
+        }
+        impl Perform for Images {
+            fn kitty_image_display(&mut self) {
+                self.shown += 1;
+            }
+            fn print(&mut self, c: char) {
+                self.text.push(c);
+            }
+        }
+        let count = |chunks: &[&[u8]]| {
+            let mut parser = Parser::new();
+            let mut images = Images::default();
+            for chunk in chunks {
+                parser.advance(&mut images, chunk);
+            }
+            (images.shown, images.text)
+        };
+        // Display actions, including a split read and a chunked transfer whose
+        // continuation carries no action.
+        assert_eq!(count(&[b"\x1b_Ga=T,f=100;AAAA\x1b\\"]).0, 1);
+        assert_eq!(count(&[b"\x1b_Gi=3,a=p\x1b\\"]).0, 1);
+        assert_eq!(count(&[b"\x1b_G", b"a=", b"T;AA", b"\x1b", b"\\"]).0, 1);
+        assert_eq!(count(&[b"\x1b_Ga=T,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\"]).0, 1);
+        // Transmit-only, queries, deletes, Unicode placeholders, and other
+        // strings stay silent.
+        for silent in [
+            &b"\x1b_Gf=100;AAAA\x1b\\"[..],
+            b"\x1b_Ga=t,i=3;AAAA\x1b\\",
+            b"\x1b_Ga=q,i=9;AAAA\x1b\\",
+            b"\x1b_Ga=d\x1b\\",
+            b"\x1b_Ga=T,U=1;AAAA\x1b\\",
+            b"\x1b_Xa=T;AAAA\x1b\\",
+            b"\x1b^Ga=T;AAAA\x1b\\",
+            b"\x1bXGa=T;AAAA\x1b\\",
+            b"\x1b_Ga=T;AA\x18",
+            b"\x1b_G\x1b\\",
+            b"\x1b_Ga=T;AAAA\x1b[0m",
+        ] {
+            assert_eq!(count(&[silent]).0, 0, "{silent:?}");
+        }
+        // The string is still consumed, and text after it prints normally.
+        assert_eq!(count(&[b"x\x1b_Ga=T;AAAA\x1b\\y"]), (1, "xy".into()));
     }
 
     const OSC_BYTES: &[u8] = &[

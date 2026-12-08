@@ -153,6 +153,7 @@ pub(super) fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub(super) fn dim_backdrop(f: &mut RenderTarget, area: Rect, t: &Theme) {
+    f.cover_graphics(area);
     f.dim_overlay_background(area, Some(t.overlay0), t.crust);
 }
 
