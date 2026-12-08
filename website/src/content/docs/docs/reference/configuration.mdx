@@ -27,17 +27,21 @@ cleanly across versions because unknown fields get defaults.
 | Key | Effect |
 |---|---|
 | `theme` | active bundled, installed, or virtual theme ID. A missing installed ID falls back visually without erasing the stored value. |
+| `theme_follow` | optional `{ auto_switch, dark, light }`. Off by default. When `auto_switch` is true, Luvus selects the named dark or light theme as the host terminal appearance changes. Empty or unknown names do not replace the current theme. |
 | `session.persist_pane_screen` | persist each pane's visible terminal screen for instant restart rendering; defaults to `true`. Set to `false` to retain layout, cwd, and agent resume metadata without writing terminal content to `session.json`. Existing saved screens are ignored and removed when the session starts. Scrollback outside the visible screen is never stored. |
 | `allow_nested` | allow opening an interactive Luvus client from a Luvus pane; defaults to `false` because nested clients compete for terminal input |
+| `kitty_graphics` | draw direct Kitty graphics placements in terminal panes; defaults to `false`. While it is `false`, clients never ask the host terminal about graphics, images stay hidden (a main-screen image leaves a short localized note in its place), and child graphics queries are not acknowledged. Toggle it in **Settings → General**. (See [Scrollback](/docs/guides/scrollback/).) |
 | `layout.scrollback_bytes` | approximate memory budget per pane's retained history; defaults to `10485760` (10 MiB). The legacy `layout.scrollback` line count is read for compatibility. (See [Scrollback](/docs/guides/scrollback/).) |
 | `layout.mobile_width` | inclusive viewport width for automatic mobile presentation; defaults to `64`, and `0` disables it. The legacy `layout.compact_width` key is accepted and migrated. (See [Mobile Sessions](/docs/guides/mobile/).) |
 | `layout.show_titles` | show pane identities in lone-pane headers and split-pane borders |
 | `layout.pane_title_path` | append each terminal's live working directory to its explicit pane name or `p<ID>` fallback |
+| `layout.focus_follows_mouse` | focus a pane when the pointer moves over it; defaults to `false` and can be toggled in **Settings → General** |
 | `layout.resume_in_new_workspace` | resume a session into its own workspace instead of a new tab |
 | `layout.file_open` | which viewer opens a file: `readonly` (default) or an editor command such as `vim` (see [Browsing & Opening Files](/docs/guides/files/)) |
 | `layout.file_click` | what a plain click in the FILES dock does: `preview` (default) reuses one read-only preview pane, `tab` opens a whole tab through `layout.file_open`. Only `tab` can launch an editor. |
 | `layout.workspace_paths` | show the cwd line beneath WORKSPACES rows; defaults to `true` and can be toggled from any workspace row menu |
 | `layout.agent_paths` | show the workspace/path detail line beneath AGENTS rows; defaults to `true` and can be toggled from any agent row menu |
+| `layout.diff_provider` | native DIFF presentation: `git` (default) or experimental `difftastic`; requires `difft` on the server PATH. Independent of Git `diff.tool`. |
 | `layout.diff_layout` | default native DIFF layout: `auto`, `split`, or `stack` |
 | `layout.diff_wrap` | wrap long rows in an explicitly selected Stack layout; Split and Auto always wrap at every responsive width |
 | `layout.diff_context_lines` | unchanged Git context lines per hunk, from `0` to `20` |

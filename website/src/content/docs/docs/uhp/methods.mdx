@@ -590,6 +590,19 @@ owner renews with another report or calls `agent.release`. This lets unfamiliar
 agents integrate immediately without weakening process-based fallback detection
 or leaving stale state after an adapter crashes.
 
+A program can also report its own state from inside the pane with OSC 7501
+(see [Program status](/docs/uhp/terminal/#program-status)). Those panes report
+`state_source: "program_status"` with `state_confidence: "authoritative"`, and
+`agent.explain` adds a `program_status` array of the raw records (`id`, `state`
+including `error`, `kind`, `progress`, `app`, `effective_app`, `title`,
+`message`), or `null` when the pane has none. An active `agent.report` lease
+still wins over OSC 7501. `agent.list` also lists such panes, so each row
+carries `is_agent` (whether the pane is a native or manifest agent) and
+`display_agent` (the label Luvus draws; an `app` that matches an agent id or
+identity string is shown as `program`). `agent` remains the trusted
+process-derived identity; target agent methods by that, never by
+`display_agent`. Older servers omit both fields.
+
 The normative schemas and fixtures live under `protocol/uhp/v1` and are
 embedded in packaged binaries. Print that exact contract with `luvus uhp schema`.
 
@@ -868,7 +881,9 @@ active tab and changes when focus moves to another split. Both
 current position or use the stable ID and separately verify where it appears in
 the sidebar.
 Missing or malformed parameters return `invalid_request`, while an out-of-range
-workspace returns `not_found` without changing state.
+workspace returns `not_found` without changing state. `workspace.focus`, and
+`workspace.open` with focus, return `invalid_request` for a workspace that has no
+tabs and leave the active workspace unchanged.
 
 After the final project workspace closes, the server and client remain available
 and Luvus immediately creates a neutral workspace with one terminal rooted at
@@ -884,6 +899,7 @@ Public tab positions are 1-based.
 |---|---|---|
 | `pane.move` | `{pane?, tab}` | `{type:"pane_move", pane, workspace, tab}` |
 | `pane.move` | `{pane?, new_tab:true}` | `{type:"pane_move", pane, workspace, tab}` |
+| `pane.move` | `{pane?, target_pane, direction?}` where direction is `"right"` (default) or `"down"` | `{type:"pane_move", pane, workspace, tab}` |
 | `tab.focus` | `{tab}` | `{type:"ok"}` |
 | `tab.move` | `{tab, to}` | `{type:"tab_move", from, to, active}` |
 | `tab.move` | `{direction, tab?}` where direction is `"left"` or `"right"` | `{type:"tab_move", from, to, active}` |
@@ -894,7 +910,10 @@ Public tab positions are 1-based.
 pane's workspace. The pane's process and PTY stay alive, focus follows it, and
 an empty source tab is removed. `tab` must name another ordinary pane tab;
 Git, orchestration, and Mission Control dashboards are not valid destinations.
-Pass exactly one of `tab` or `new_tab:true`. The result's `workspace` is the
+`target_pane` splits that pane and places the moved pane to its right or below
+it; it must be another pane in an ordinary pane tab of the same workspace, in any
+tab. Pass exactly one of `tab`, `new_tab:true`, or `target_pane`; `direction`
+is accepted only with `target_pane`. The result's `workspace` is the
 same zero-based workspace index used by the other workspace API results; its
 `tab` is the pane's final 1-based position after any empty source tab is removed.
 
@@ -975,11 +994,12 @@ remain available for compatibility.
 
 | Method | Params | Result |
 |---|---|---|
-| `agent.fork` | `{target, name?, focus?}` | `{type:"agent_fork", from, pane, agent, name, workspace, tab, focused}` |
+| `agent.fork` | `{target, direction?, name?, focus?}` | `{type:"agent_fork", from, pane, agent, name, workspace, tab, focused}` |
 
 `target` is a live alias, numeric pane ID, or a unique agent kind. Luvus uses
 the agent's native fork command and creates the sibling to the right of the
-source pane in that pane's own workspace and tab. The parent stays running.
+source pane, or below it when `direction` is `"down"`, in that pane's own
+workspace and tab. The parent stays running.
 `name` optionally assigns the new fork a live alias. `focus` defaults to `true`;
 when false, the current workspace, tab, pane focus, and zoom state are preserved.
 

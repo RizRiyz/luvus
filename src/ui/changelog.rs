@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::changelog::{classify, Block as CBlock, Seg, CHANGELOG};
-use ratatui::widgets::{Borders, Clear};
+use ratatui::widgets::Borders;
 
 /// How many releases the modal shows. The rest are a click away on the website:
 /// every shipped release is still embedded in the binary, this is purely how many
@@ -36,7 +36,7 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
         centered_rect(area, w, h)
     };
     app.changelog_modal_rect = Some(modal);
-    f.render_widget(Clear, modal);
+    f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.border_focus).bg(t.surface0))
@@ -464,14 +464,8 @@ fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn dim_backdrop(f: &mut RenderTarget, area: Rect, t: &Theme) {
-    let buf = f.buffer_mut();
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.set_fg(t.overlay0);
-            cell.set_bg(t.crust);
-        }
-    }
+    f.cover_graphics(area);
+    f.dim_overlay_background(area, Some(t.overlay0), t.crust);
 }
 
 fn hline(f: &mut RenderTarget, x: u16, y: u16, w: u16, t: &Theme) {

@@ -88,6 +88,11 @@ fn agent_list_labels_a_pane_with_its_node_name() {
     // Rename the node so its label and its cwd basename can't coincide.
     app.workspaces[0].name = "renamed-node".into();
     app.workspaces[0].branch = Some("feat/x".into());
+    app.workspaces[0].worktree = Some(crate::git::WorktreeMembership {
+        common_dir: "/test/repo/.git".into(),
+        directory_identity: None,
+        linked: false,
+    });
 
     // Make the one existing pane look like a live agent.
     let pane = app.layout().focus;
@@ -116,6 +121,9 @@ fn agent_list_labels_a_pane_with_its_node_name() {
     assert_eq!(row["branch"], "feat/x");
     // A plain node is not a linked worktree.
     assert_eq!(row["worktree"], false);
+    app.workspaces[0].worktree.as_mut().unwrap().linked = true;
+    let linked = app.dispatch("agent.list", &json!({})).unwrap();
+    assert_eq!(linked["agents"][0]["worktree"], true);
     // Nothing has reported a session for this pane, so it is explicitly
     // unbound rather than guessed — `agent.list` never invents one.
     assert!(row["session"].is_null(), "unbound session is null");
@@ -341,6 +349,38 @@ fn agent_fork_api_targets_an_inactive_tab_and_can_preserve_focus() {
 }
 
 #[test]
+fn agent_fork_api_forks_below_when_direction_is_down() {
+    let _env = crate::persist::test_env("agent-fork-api-down");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let source = app.layout().focus;
+    {
+        let status = app.status.get_mut(&source).unwrap();
+        status.agent = "claude".into();
+        status.agent_session = Some(AgentSession {
+            agent: "claude".into(),
+            session_id: "sess-api-fork-down".into(),
+        });
+    }
+    let out = app
+        .dispatch(
+            "agent.fork",
+            &json!({"target": source.0.to_string(), "direction": "down"}),
+        )
+        .expect("known Claude session forks downward");
+    let fork = PaneId(out["pane"].as_str().unwrap().parse().unwrap());
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    let rs = app.layout().pane_rect(area, source).unwrap();
+    let rf = app.layout().pane_rect(area, fork).unwrap();
+    assert_eq!(
+        (rf.x, rf.width),
+        (rs.x, rs.width),
+        "fork shares the source's column"
+    );
+    assert!(rf.y > rs.y, "fork sits below the source");
+}
+
+#[test]
 fn agent_fork_api_reports_validation_and_capability_errors() {
     let _env = crate::persist::test_env("agent-fork-api-errors");
     let (tx, _rx) = std::sync::mpsc::channel();
@@ -352,6 +392,8 @@ fn agent_fork_api_reports_validation_and_capability_errors() {
     for params in [
         json!({"target": target, "focus": "no"}),
         json!({"target": target, "name": "Bad Name"}),
+        json!({"target": target, "direction": "left"}),
+        json!({"target": target, "direction": 1}),
     ] {
         let err = app
             .dispatch("agent.fork", &params)

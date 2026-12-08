@@ -95,12 +95,15 @@ pub enum Cmd {
     FocusBack,
     FocusForward,
     NextAttention,
+    NextWorkingAgent,
     NextDoneAgent,
+    PaneMenu,
     SplitRight,
     SplitDown,
     SplitAuto,
     TransposePane,
     ForkSession,
+    ForkSessionDown,
     ClosePane,
     ZoomPane,
     ResizeMode,
@@ -148,12 +151,15 @@ impl Cmd {
         Cmd::FocusBack,
         Cmd::FocusForward,
         Cmd::NextAttention,
+        Cmd::NextWorkingAgent,
         Cmd::NextDoneAgent,
+        Cmd::PaneMenu,
         Cmd::SplitRight,
         Cmd::SplitDown,
         Cmd::SplitAuto,
         Cmd::TransposePane,
         Cmd::ForkSession,
+        Cmd::ForkSessionDown,
         Cmd::ClosePane,
         Cmd::ZoomPane,
         Cmd::ResizeMode,
@@ -205,12 +211,15 @@ impl Cmd {
             Cmd::FocusBack => "focus_back",
             Cmd::FocusForward => "focus_forward",
             Cmd::NextAttention => "next_attention",
+            Cmd::NextWorkingAgent => "next_working_agent",
             Cmd::NextDoneAgent => "next_done_agent",
+            Cmd::PaneMenu => "pane_menu",
             Cmd::SplitRight => "split_right",
             Cmd::SplitDown => "split_down",
             Cmd::SplitAuto => "split_auto",
             Cmd::TransposePane => "transpose_pane",
             Cmd::ForkSession => "fork_session",
+            Cmd::ForkSessionDown => "fork_session_down",
             Cmd::ClosePane => "close_pane",
             Cmd::ZoomPane => "zoom_pane",
             Cmd::ResizeMode => "resize_mode",
@@ -267,12 +276,15 @@ impl Cmd {
             Cmd::FocusBack => cat.cmd_focus_back,
             Cmd::FocusForward => cat.cmd_focus_forward,
             Cmd::NextAttention => cat.cmd_next_attention,
+            Cmd::NextWorkingAgent => cat.cmd_next_working_agent,
             Cmd::NextDoneAgent => cat.cmd_next_done_agent,
+            Cmd::PaneMenu => cat.cmd_pane_menu,
             Cmd::SplitRight => cat.cmd_split_right,
             Cmd::SplitDown => cat.cmd_split_down,
             Cmd::SplitAuto => cat.cmd_split_auto,
             Cmd::TransposePane => cat.menu_transpose,
             Cmd::ForkSession => cat.cmd_fork_session,
+            Cmd::ForkSessionDown => cat.cmd_fork_session_down,
             Cmd::ClosePane => cat.cmd_close_pane,
             Cmd::ZoomPane => cat.cmd_zoom_pane,
             Cmd::ResizeMode => cat.cmd_resize_mode,
@@ -318,12 +330,15 @@ impl Cmd {
             | Cmd::FocusBack
             | Cmd::FocusForward
             | Cmd::NextAttention
+            | Cmd::NextWorkingAgent
             | Cmd::NextDoneAgent
+            | Cmd::PaneMenu
             | Cmd::SplitRight
             | Cmd::SplitDown
             | Cmd::SplitAuto
             | Cmd::TransposePane
             | Cmd::ForkSession
+            | Cmd::ForkSessionDown
             | Cmd::ClosePane
             | Cmd::ZoomPane
             | Cmd::ResizeMode
@@ -364,13 +379,19 @@ impl Cmd {
             Cmd::NextPane => ";",
             Cmd::FocusBack => "[",
             Cmd::FocusForward => "]",
+            // Right-hand cluster on the period key: `.` is Blocked, `'` is
+            // Working and needs no Shift, and `>` is Shift+. for Done.
             Cmd::NextAttention => ".",
+            Cmd::NextWorkingAgent => "'",
             Cmd::NextDoneAgent => ">",
+            // The pane menu is the unshifted key above Tab.
+            Cmd::PaneMenu => "`",
             Cmd::SplitRight => "v",
             Cmd::SplitDown => "s",
             Cmd::SplitAuto => "+",
             Cmd::TransposePane => "T",
             Cmd::ForkSession => "f",
+            Cmd::ForkSessionDown => "F",
             Cmd::ClosePane => "x",
             Cmd::ZoomPane => "z",
             Cmd::ResizeMode => "r",
@@ -971,7 +992,9 @@ impl App {
             Cmd::FocusBack => self.focus_history_back(),
             Cmd::FocusForward => self.focus_history_forward(),
             Cmd::NextAttention => self.focus_next_attention(),
+            Cmd::NextWorkingAgent => self.focus_next_working_agent(),
             Cmd::NextDoneAgent => self.focus_next_done_agent(),
+            Cmd::PaneMenu => self.open_focused_pane_menu(),
             Cmd::SplitRight => self.split(Axis::Col),
             Cmd::SplitDown => self.split(Axis::Row),
             Cmd::SplitAuto => self.split_auto(),
@@ -989,6 +1012,9 @@ impl App {
             // isn't a fork-capable agent).
             Cmd::ForkSession => {
                 self.fork_pane(self.layout().focus);
+            }
+            Cmd::ForkSessionDown => {
+                self.fork_pane_toward(self.layout().focus, Axis::Row);
             }
             Cmd::ClosePane => {
                 // A git tab / orchestration board has no real pane — close the
@@ -1070,8 +1096,7 @@ impl App {
             for tab in &ws.tabs {
                 for id in tab.layout.leaves() {
                     if let Some(status) = self.status.get(&id) {
-                        let is_agent = self.manifests.is_agent(&status.agent)
-                            || status.agent_session.is_some();
+                        let is_agent = self.is_status_reporter_pane(id);
                         if is_agent && status.state == state {
                             matches.push(id);
                         }
@@ -1096,6 +1121,14 @@ impl App {
         self.focus_next_agent_in_state(
             crate::ui::theme::State::Blocked,
             self.catalog.no_agents_waiting,
+        );
+    }
+
+    /// Jump to the next agent that is currently working.
+    pub fn focus_next_working_agent(&mut self) {
+        self.focus_next_agent_in_state(
+            crate::ui::theme::State::Working,
+            self.catalog.no_agents_working,
         );
     }
 
@@ -1127,7 +1160,9 @@ mod tests {
         assert_eq!(m.get("["), Some(&Cmd::FocusBack));
         assert_eq!(m.get("]"), Some(&Cmd::FocusForward));
         assert_eq!(m.get("."), Some(&Cmd::NextAttention));
+        assert_eq!(m.get("'"), Some(&Cmd::NextWorkingAgent));
         assert_eq!(m.get(">"), Some(&Cmd::NextDoneAgent));
+        assert_eq!(m.get("`"), Some(&Cmd::PaneMenu));
         assert_eq!(m.get("M"), Some(&Cmd::Switcher));
         assert_eq!(m.get("w"), Some(&Cmd::FocusWorkspaces));
         assert_eq!(m.get("u"), Some(&Cmd::NextWorkspace));
@@ -1193,6 +1228,7 @@ mod tests {
         let _env = crate::persist::test_env("jump-workspace-display-order");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
+        app.workspaces[0].worktree = None;
         let focus = app.layout().focus;
         for position in 2..=3 {
             app.workspaces.push(Workspace {
@@ -1828,6 +1864,8 @@ mod tests {
         assert_eq!(app.sidebar_focus, Some(SidebarListFocus::Agents));
         assert!(!app.agents_active_only, "focus does not change the filter");
 
+        app.handle_agents_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE));
+        assert!(!app.agents_active_only, "Shift+F is not the state filter");
         app.handle_agents_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
         assert!(app.agents_active_only);
         assert_eq!(app.agents_scroll, 0);
@@ -1843,11 +1881,338 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_text_filter_keeps_identity_and_swallows_editing_keys() {
+        let _env = crate::persist::test_env("sidebar-text-filter");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        app.config
+            .direct_keybindings
+            .insert("j".into(), "next_pane".into());
+        app.direct_keymap = build_direct_keymap(&app.config.direct_keybindings);
+        let cwd = std::env::current_dir().unwrap();
+        for name in ["one", "two", "three"] {
+            app.workspaces.push(Workspace {
+                id: crate::ids::public_id("workspace"),
+                name: name.into(),
+                cwd: cwd.clone(),
+                branch: Some(format!("{name}-branch")),
+                git_ahead_behind: None,
+                worktree: None,
+                tabs: vec![Tab::panes(TileLayout::new(app.layout().focus))],
+                active_tab: 0,
+                pinned: false,
+            });
+        }
+        let focused = app.layout().focus;
+        app.run_cmd(Cmd::FocusWorkspaces);
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            !app.workspace_query.editing(),
+            "f is not the workspace text filter"
+        );
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.workspace_query.editing());
+        assert!(!app.workspace_search.editing());
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.workspace_query.text(), "j");
+        assert_eq!(
+            app.layout().focus,
+            focused,
+            "editing does not leak to the pane"
+        );
+        app.handle_event(crate::event::AppEvent::Paste("t\u{0001}hree".into()));
+        assert_eq!(app.workspace_query.text(), "jthree");
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.workspace_query.text(), "");
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('你'),
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        )));
+        for ch in ['t', 'h', 'r', 'e', 'e'] {
+            app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(!app.workspace_query.editing());
+        assert_eq!(app.active_ws, 0, "committing the query does not switch");
+        app.handle_workspaces_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.workspaces[0].name = "tent".into();
+        app.handle_workspaces_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_workspaces_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.workspaces[app.active_ws].name, "three");
+
+        app.run_cmd(Cmd::ToggleAgents);
+        let mut repeat = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+        repeat.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+        app.handle_agents_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(app.agents_active_only);
+        app.handle_agents_key(repeat);
+        assert!(app.agents_active_only, "a repeated f does not toggle again");
+        app.handle_agents_key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::NONE));
+        app.handle_event(crate::event::AppEvent::Paste("f/s".into()));
+        assert_eq!(app.agent_query.text(), "f/s");
+        assert!(!app.agent_search.editing());
+        assert!(app.sidebar_focus.is_some());
+        app.handle_agents_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            app.agent_query.text(),
+            "",
+            "editing Esc restores the checkpoint"
+        );
+        assert!(app.sidebar_focus.is_some());
+    }
+
+    #[test]
+    fn slash_text_filter_does_not_capture_pty_scroll_or_prefix_search() {
+        let _env = crate::persist::test_env("slash-filter-priority");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_input_sender_for_test(input_tx);
+        let key = |code| crate::event::AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        app.handle_event(key(KeyCode::Char('/')));
+        let crate::terminal::pty::InputAction::Bytes(bytes) = input_rx.try_recv().unwrap() else {
+            panic!("normal / must reach the pty");
+        };
+        assert_eq!(bytes, b"/");
+        app.handle_event(key(KeyCode::Char('\\')));
+        let crate::terminal::pty::InputAction::Bytes(bytes) = input_rx.try_recv().unwrap() else {
+            panic!("normal \\ must reach the pty");
+        };
+        assert_eq!(bytes, b"\\");
+        assert!(!app.workspace_query.editing());
+        assert!(!app.workspace_search.editing());
+        assert!(app.file_tree.filter.is_none());
+
+        app.run_cmd(Cmd::FocusWorkspaces);
+        let before_rows = app.filtered_workspace_rows().len();
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.workspace_search.editing());
+        assert!(!app.workspace_query.editing());
+        assert!(input_rx.try_recv().is_err());
+        app.workspace_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.workspace_query.editing());
+        assert_eq!(app.filtered_workspace_rows().len(), before_rows);
+        app.workspace_query.cancel_edit();
+        app.sidebar_focus = None;
+
+        app.run_cmd(Cmd::ToggleAgents);
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.agent_search.editing());
+        assert!(!app.agents_active_only, "/ does not toggle All/Active");
+        app.agent_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.agent_query.editing());
+        app.agent_query.cancel_edit();
+        app.sidebar_focus = None;
+
+        app.files_focused = true;
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(
+            app.file_search.editing(),
+            "FILES / searches and does not hide"
+        );
+        assert!(app.file_tree.filter.is_none());
+        app.file_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.file_tree.filter.is_some());
+        app.file_tree.clear_filter();
+        app.files_mode = crate::diff::FilesMode::Diff;
+        let before = app.diff.filter;
+        app.handle_event(key(KeyCode::Char('f')));
+        assert_ne!(app.diff.filter, before, "DIFF f still cycles state");
+        let cycled = app.diff.filter;
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.diff.list_search.editing());
+        assert_eq!(app.diff.filter, cycled, "DIFF / does not cycle state");
+        app.diff.list_search.cancel_edit();
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.diff.list_query.editing());
+        assert_eq!(app.diff.filter, cycled);
+        app.diff.list_query.cancel_edit();
+        assert!(app.file_tree.filter.is_none());
+        app.files_focused = false;
+
+        app.scroll_pane = Some(pane);
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(
+            app.pane_search.is_some(),
+            "scroll / stays pane history search"
+        );
+        assert!(app.search.is_none());
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(
+            app.pane_search.is_some(),
+            "scroll \\ does not leave history search"
+        );
+        assert!(!app.workspace_query.editing());
+        app.scroll_pane = None;
+        app.pane_search = None;
+
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::CONTROL,
+        )));
+        app.handle_event(key(KeyCode::Char('/')));
+        assert!(app.search.is_some(), "prefix / stays the global finder");
+        assert!(!app.workspace_query.editing());
+        assert!(!app.workspace_search.editing());
+        assert!(app.file_tree.filter.is_none());
+    }
+
+    #[test]
+    fn slash_searches_without_hiding_and_backslash_filters_inside_scope() {
+        let _env = crate::persist::test_env("slash-search-vs-filter");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        app.workspaces[0].worktree = None;
+        app.workspaces[0].name = "root".into();
+        let pane = app.layout().focus;
+        for name in ["beta-one", "beta-two", "gamma"] {
+            app.workspaces.push(Workspace {
+                id: crate::ids::public_id("workspace"),
+                name: name.into(),
+                cwd: std::path::PathBuf::from(format!("/{name}")),
+                branch: None,
+                git_ahead_behind: None,
+                worktree: None,
+                tabs: vec![Tab::panes(TileLayout::new(pane))],
+                active_tab: 0,
+                pinned: false,
+            });
+        }
+        let total = app.filtered_workspace_rows().len();
+        app.run_cmd(Cmd::FocusWorkspaces);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_workspaces_key(key(KeyCode::Char('\\')));
+        for ch in ['b', 'e', 't', 'a'] {
+            app.handle_workspaces_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.workspace_query.text(),
+            "betan",
+            "n is text while editing"
+        );
+        app.handle_workspaces_key(key(KeyCode::Backspace));
+        app.handle_workspaces_key(key(KeyCode::Enter));
+        let filtered = app.filtered_workspace_rows();
+        assert!(filtered.len() < total);
+        assert!(filtered
+            .iter()
+            .all(|(index, _)| app.workspaces[*index].name.contains("beta")));
+        app.handle_workspaces_key(key(KeyCode::Esc));
+        assert!(!app.workspace_query.active());
+        assert_eq!(app.filtered_workspace_rows().len(), total);
+
+        app.handle_workspaces_key(key(KeyCode::Char('/')));
+        for ch in ['b', 'e', 't', 'a'] {
+            app.handle_workspaces_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_workspaces_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.filtered_workspace_rows().len(),
+            total,
+            "search keeps every row"
+        );
+        let selected = app.workspace_selected_id.clone().unwrap();
+        let selected_name = app
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == selected)
+            .unwrap()
+            .name
+            .clone();
+        assert!(selected_name.contains("beta"), "{selected_name}");
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        let next = app.workspace_selected_id.clone().unwrap();
+        assert_ne!(next, selected);
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.workspace_selected_id.as_deref(),
+            Some(selected.as_str())
+        );
+        app.handle_workspaces_key(key(KeyCode::Char('N')));
+        assert_eq!(app.workspace_selected_id.as_deref(), Some(next.as_str()));
+        let stayed = app.workspace_selected_id.clone();
+        app.handle_workspaces_key(key(KeyCode::Char('/')));
+        for ch in ['z', 'z', 'z'] {
+            app.handle_workspaces_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.workspace_search_miss);
+        assert_eq!(
+            app.workspace_selected_id, stayed,
+            "a miss does not retarget"
+        );
+        app.handle_workspaces_key(key(KeyCode::Esc));
+        assert_eq!(app.workspace_search.text(), "beta");
+
+        app.workspace_query.begin();
+        app.workspace_query.append("gamma");
+        app.workspace_query.commit();
+        let hidden = app.filtered_workspace_rows();
+        assert!(hidden
+            .iter()
+            .all(|(index, _)| app.workspaces[*index].name.contains("gamma")));
+        app.handle_workspaces_key(key(KeyCode::Char('n')));
+        assert!(
+            app.workspace_search_miss,
+            "beta search cannot select hidden beta rows"
+        );
+        app.handle_workspaces_key(key(KeyCode::Home));
+        let remove = app
+            .workspaces
+            .iter()
+            .position(|workspace| {
+                app.workspace_selected_id
+                    .as_ref()
+                    .is_some_and(|id| workspace.id == *id)
+            })
+            .unwrap();
+        app.workspaces.remove(remove);
+        app.handle_workspaces_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.active_ws, 0,
+            "search must not activate the row that slid in"
+        );
+    }
+
+    #[test]
     fn workspace_focus_navigates_without_switching_until_enter() {
         let _env = crate::persist::test_env("focus-workspaces-command");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         let pane = app.layout().focus;
+        // This checkout may itself be a linked worktree. The test is about
+        // creation order, so clear that grouping before adding the next row.
+        app.workspaces[0].worktree = None;
         app.workspaces.push(Workspace {
             id: crate::ids::public_id("workspace"),
             name: "second".into(),
@@ -2043,6 +2408,544 @@ mod tests {
             first,
             "new navigation clears forward history"
         );
+    }
+
+    #[test]
+    fn next_working_agent_cycles_only_running_agents() {
+        let _env = crate::persist::test_env("next-working-agent");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.run_cmd(Cmd::SplitRight);
+        app.run_cmd(Cmd::SplitDown);
+        let ids = app.layout().leaves();
+        assert_eq!(ids.len(), 3, "splits gave three panes");
+        for (index, id) in ids.iter().enumerate() {
+            let mut status = PaneStatus::new("claude".to_string());
+            status.state = if index == 1 {
+                crate::ui::theme::State::Done
+            } else {
+                crate::ui::theme::State::Working
+            };
+            app.status.insert(*id, status);
+        }
+
+        let origin = app.layout().focus;
+        app.run_cmd(Cmd::NextWorkingAgent);
+        let running = app.layout().focus;
+        assert_ne!(running, origin);
+        assert_ne!(running, ids[1], "done agents are not running panes");
+        app.run_cmd(Cmd::FocusBack);
+        assert_eq!(app.layout().focus, origin);
+
+        for id in ids {
+            app.status.get_mut(&id).unwrap().state = crate::ui::theme::State::Blocked;
+        }
+        let before = app.layout().focus;
+        app.focus_next_working_agent();
+        assert_eq!(app.layout().focus, before, "blocked agents are not running");
+    }
+
+    #[test]
+    fn next_working_agent_includes_program_status_but_skips_plain_panes() {
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+
+        let _env = crate::persist::test_env("next-working-program-status");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let plain = app.layout().focus;
+        app.run_cmd(Cmd::SplitRight);
+        let reporter = app.layout().focus;
+        for id in [plain, reporter] {
+            let mut status = PaneStatus::new("sh".to_string());
+            status.state = crate::ui::theme::State::Working;
+            app.status.insert(id, status);
+            assert!(!app.is_agent_pane(id));
+        }
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=working:app=build").unwrap());
+        app.status.get_mut(&reporter).unwrap().program_status = Some(store);
+        assert!(app.is_status_reporter_pane(reporter));
+        assert!(app.status[&plain].program_status.is_none());
+        assert!(!app.is_status_reporter_pane(plain));
+        app.focus_pane_global(plain);
+
+        app.run_cmd(Cmd::NextWorkingAgent);
+        assert_eq!(app.layout().focus, reporter, "working program is included");
+        app.run_cmd(Cmd::NextWorkingAgent);
+        assert_eq!(
+            app.layout().focus,
+            reporter,
+            "plain pane is skipped on wrap"
+        );
+    }
+
+    #[test]
+    fn pane_menu_opens_from_the_prefix_and_runs_the_selected_action() {
+        let _env = crate::persist::test_env("pane-menu-key");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let before = app.layout().leaves().len();
+        app.run_cmd(Cmd::PaneMenu);
+        assert!(app.pane_menu.is_some(), "the focused pane menu opens");
+        assert_eq!(
+            app.pane_menu.as_ref().and_then(|menu| menu.selected),
+            Some(0)
+        );
+        app.handle_pane_menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.pane_menu.is_none(),
+            "choosing an action closes the menu"
+        );
+        assert_eq!(
+            app.layout().leaves().len(),
+            before + 1,
+            "the first row splits"
+        );
+
+        app.run_cmd(Cmd::PaneMenu);
+        app.handle_pane_menu_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.pane_menu.is_none());
+    }
+
+    #[test]
+    fn pointer_motion_releases_a_keyboard_selected_pane_menu() {
+        let _env = crate::persist::test_env("pane-menu-pointer");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.run_cmd(Cmd::PaneMenu);
+        assert!(app.pane_menu.as_ref().unwrap().selected.is_some());
+        app.handle_event(crate::event::AppEvent::Mouse(
+            ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Moved,
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+        ));
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert!(menu.selected.is_none());
+        assert!(menu.move_selected.is_none());
+    }
+
+    fn visible_pane_popup(app: &App) -> ratatui::layout::Rect {
+        let rects: Vec<ratatui::layout::Rect> = app
+            .pane_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(_, rect)| *rect)
+            .filter(|rect| rect.height > 0)
+            .collect();
+        assert!(!rects.is_empty(), "the pane menu drew no rows");
+        let top = rects[0];
+        let bottom = *rects.last().unwrap();
+        ratatui::layout::Rect::new(
+            top.x.saturating_sub(1),
+            top.y.saturating_sub(1),
+            top.width.saturating_add(2),
+            bottom.bottom().saturating_sub(top.y).saturating_add(2),
+        )
+    }
+
+    fn rect_center(rect: ratatui::layout::Rect) -> (u16, u16) {
+        (
+            rect.x.saturating_add(rect.width / 2),
+            rect.y.saturating_add(rect.height / 2),
+        )
+    }
+
+    #[test]
+    fn keyboard_pane_menu_is_centered_on_its_pane() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-center");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let pane = app.layout().focus;
+        let pane_rect = app
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .expect("focused pane geometry")
+            .1;
+
+        app.run_cmd(Cmd::PaneMenu);
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let popup = visible_pane_popup(&app);
+        assert_eq!(
+            rect_center(popup),
+            rect_center(pane_rect),
+            "the keyboard menu is centered on the pane, not hung from its center"
+        );
+        assert!(popup.right() <= 120 && popup.bottom() <= 40);
+
+        app.pane_menu = None;
+        let click = (pane_rect.x.saturating_add(1), pane_rect.y.saturating_add(1));
+        app.open_pane_menu(pane, click.0, click.1);
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let popup = visible_pane_popup(&app);
+        assert_eq!(
+            (popup.x, popup.y),
+            click,
+            "a right-click menu still starts at the click"
+        );
+
+        app.pane_menu = None;
+        app.pane_rects = vec![(pane, ratatui::layout::Rect::new(0, 0, 6, 4))];
+        app.open_focused_pane_menu();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let popup = visible_pane_popup(&app);
+        assert_eq!((popup.x, popup.y), (0, 0));
+        assert!(popup.right() <= 120 && popup.bottom() <= 40);
+        assert_ne!(
+            (popup.x, popup.y),
+            (3, 2),
+            "an edge menu is clamped as a whole, not by its top-left"
+        );
+    }
+
+    fn open_scrollable_pane_menu(app: &mut App) -> crate::ids::PaneId {
+        app.run_cmd(Cmd::SplitRight);
+        let pane = app.layout().focus;
+        app.open_pane_menu(pane, 2, 2);
+        app.pane_menu.as_mut().unwrap().module_actions = (0..16)
+            .map(|index| crate::app::ModuleMenuAction {
+                module_id: format!("module-{index}"),
+                action_id: format!("action-{index}"),
+                title: format!("Action {index}"),
+            })
+            .collect();
+        pane
+    }
+
+    fn move_to_tab_rect(app: &App) -> ratatui::layout::Rect {
+        app.pane_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find(|(item, _)| *item == crate::app::PaneMenuItem::MoveToTab)
+            .expect("Move to Tab row")
+            .1
+    }
+
+    fn scroll_move_to_tab_offscreen(
+        app: &mut App,
+        term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) {
+        use ratatui::crossterm::event::MouseEventKind;
+
+        for _ in 0..40 {
+            term.draw(|frame| crate::ui::render(frame, app)).unwrap();
+            if move_to_tab_rect(app).height == 0 {
+                return;
+            }
+            let row = app
+                .pane_menu
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .find(|(_, rect)| rect.height > 0)
+                .expect("a visible menu row")
+                .1;
+            app.handle_event(AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: row.x.saturating_add(1),
+                row: row.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        panic!("Move to Tab stayed on screen");
+    }
+
+    #[test]
+    fn undrawn_move_to_tab_parent_does_not_move_on_enter() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-hidden-parent");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 16, tx).unwrap();
+        let pane = open_scrollable_pane_menu(&mut app);
+        let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        scroll_move_to_tab_offscreen(&mut app, &mut term);
+        assert!(app.pane_menu.as_ref().unwrap().selected.is_none());
+        assert_eq!(move_to_tab_rect(&app).height, 0);
+
+        let menu = app.pane_menu.as_mut().unwrap();
+        menu.move_open = true;
+        menu.move_selected = Some(0);
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert!(
+            !menu.move_open && menu.move_selected.is_none() && menu.tab_rects.is_empty(),
+            "a hidden parent closes the submenu"
+        );
+
+        let menu = app.pane_menu.as_mut().unwrap();
+        menu.move_open = true;
+        menu.move_selected = Some(0);
+        app.hover = None;
+        let tabs = app.ws().tabs.len();
+        let active = app.ws().active_tab;
+        app.handle_pane_menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.ws().tabs.len(),
+            tabs,
+            "Enter does not use an undrawn tab"
+        );
+        assert_eq!(app.ws().active_tab, active);
+        assert!(app.layout().leaves().contains(&pane));
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert!(!menu.move_open);
+        assert!(menu.move_selected.is_none());
+    }
+
+    #[test]
+    fn keyboard_selection_reveals_move_to_tab_before_drawing_submenu() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-reveal-parent");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 16, tx).unwrap();
+        open_scrollable_pane_menu(&mut app);
+        let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        scroll_move_to_tab_offscreen(&mut app, &mut term);
+        let parent = app
+            .pane_menu_items()
+            .iter()
+            .position(|item| *item == crate::app::PaneMenuItem::MoveToTab)
+            .unwrap();
+        let menu = app.pane_menu.as_mut().unwrap();
+        menu.selected = Some(parent);
+        menu.move_open = true;
+        menu.move_selected = Some(0);
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            move_to_tab_rect(&app).height > 0,
+            "selection brings the parent back"
+        );
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert!(menu.move_open);
+        assert_eq!(menu.move_selected, Some(0));
+        assert!(
+            menu.tab_rects.iter().any(|(_, rect)| rect.height > 0),
+            "the submenu is drawn only after its parent is visible"
+        );
+    }
+
+    #[test]
+    fn queued_down_keeps_the_hidden_move_submenu_while_its_parent_stays_selected() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-queued-submenu");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 16, tx).unwrap();
+        app.run_cmd(Cmd::SplitRight);
+        app.run_cmd(Cmd::NewTab);
+        app.focus_tab(0).unwrap();
+        app.open_pane_menu(app.layout().focus, 2, 2);
+        app.pane_menu.as_mut().unwrap().module_actions = (0..16)
+            .map(|index| crate::app::ModuleMenuAction {
+                module_id: format!("module-{index}"),
+                action_id: format!("action-{index}"),
+                title: format!("Action {index}"),
+            })
+            .collect();
+        assert!(
+            app.pane_menu.as_ref().unwrap().move_targets.len() >= 2,
+            "Down needs another submenu row to land on"
+        );
+        let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        scroll_move_to_tab_offscreen(&mut app, &mut term);
+        let parent = app
+            .pane_menu_items()
+            .iter()
+            .position(|item| *item == crate::app::PaneMenuItem::MoveToTab)
+            .unwrap();
+        let menu = app.pane_menu.as_mut().unwrap();
+        menu.selected = Some(parent);
+        menu.move_open = true;
+        menu.move_selected = Some(0);
+        assert_eq!(move_to_tab_rect(&app).height, 0);
+
+        app.handle_pane_menu_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert_eq!(
+            menu.selected,
+            Some(parent),
+            "Down stays out of the main menu"
+        );
+        assert!(menu.move_open);
+        assert_eq!(menu.move_selected, Some(1), "Down moves inside the submenu");
+    }
+
+    #[test]
+    fn pane_menu_same_row_motion_redraws_only_when_selection_is_cleared() {
+        use ratatui::{backend::TestBackend, crossterm::event::MouseEventKind, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-same-row");
+        for submenu in [false, true] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(120, 40, tx).unwrap();
+            app.run_cmd(Cmd::SplitRight);
+            app.run_cmd(Cmd::PaneMenu);
+            if submenu {
+                let menu = app.pane_menu.as_mut().unwrap();
+                menu.selected = None;
+                menu.move_open = true;
+                menu.move_selected = Some(0);
+            }
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            let menu = app.pane_menu.as_ref().unwrap();
+            let rect = if submenu {
+                menu.tab_rects[0].1
+            } else {
+                menu.items[1].1
+            };
+            assert!(rect.width > 2 && rect.height > 0);
+            app.hover = Some((rect.x, rect.y));
+            let motion = AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(app.handle_event(motion), "clearing selection must redraw");
+            let menu = app.pane_menu.as_ref().unwrap();
+            assert!(menu.selected.is_none());
+            assert!(menu.move_selected.is_none());
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            assert!(
+                !app.handle_event(AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: rect.x + 2,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                })),
+                "unchanged hover and selection need no redraw"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_menu_enter_activates_hover_after_pointer_clears_selection() {
+        use ratatui::{backend::TestBackend, crossterm::event::MouseEventKind, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-hover-enter");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.run_cmd(Cmd::PaneMenu);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let rect = app
+            .pane_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find(|(item, _)| *item == crate::app::PaneMenuItem::RenamePane)
+            .unwrap()
+            .1;
+        app.handle_event(AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(app.pane_menu.as_ref().unwrap().selected.is_none());
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.pane_menu.is_none());
+        assert!(
+            app.pane_rename.is_some(),
+            "Enter runs the hovered rename row"
+        );
+    }
+
+    #[test]
+    fn pane_menu_submenu_enter_activates_hover_after_pointer_clears_selection() {
+        use ratatui::{backend::TestBackend, crossterm::event::MouseEventKind, Terminal};
+
+        let _env = crate::persist::test_env("pane-menu-submenu-hover-enter");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.run_cmd(Cmd::SplitRight);
+        let pane = app.layout().focus;
+        app.run_cmd(Cmd::NewTab);
+        app.focus_tab(0).unwrap();
+        app.run_cmd(Cmd::PaneMenu);
+        let parent = app
+            .pane_menu_items()
+            .iter()
+            .position(|item| *item == crate::app::PaneMenuItem::MoveToTab)
+            .unwrap();
+        app.pane_menu.as_mut().unwrap().selected = Some(parent);
+        app.handle_pane_menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let rect = app
+            .pane_menu
+            .as_ref()
+            .unwrap()
+            .tab_rects
+            .iter()
+            .find(|(target, _)| *target == crate::app::MoveTarget::NewTab)
+            .unwrap()
+            .1;
+        app.handle_event(AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert!(menu.selected.is_none());
+        assert!(menu.move_selected.is_none());
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.pane_menu.is_none());
+        assert_eq!(app.ws().tabs.len(), 3, "Enter runs the hovered New Tab row");
+        assert_eq!(app.layout().focus, pane);
+        assert_eq!(app.ws().active_tab, 2);
+    }
+
+    #[test]
+    fn leaving_move_to_tab_by_keyboard_keeps_the_parent_selected() {
+        let _env = crate::persist::test_env("pane-menu-back-to-parent");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.run_cmd(Cmd::SplitRight);
+        app.run_cmd(Cmd::PaneMenu);
+        let parent = app
+            .pane_menu_items()
+            .iter()
+            .position(|item| *item == crate::app::PaneMenuItem::MoveToTab)
+            .expect("a split pane can move to a new tab");
+        app.pane_menu.as_mut().unwrap().selected = None;
+        app.pane_menu.as_mut().unwrap().move_open = true;
+        app.pane_menu.as_mut().unwrap().move_selected = Some(0);
+        app.handle_pane_menu_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        let menu = app.pane_menu.as_ref().unwrap();
+        assert!(!menu.move_open);
+        assert!(menu.move_selected.is_none());
+        assert_eq!(menu.selected, Some(parent));
     }
 
     #[test]

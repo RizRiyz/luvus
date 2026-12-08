@@ -43,7 +43,9 @@ pub use params::{Params, ParamsIter};
 
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
-const MAX_OSC_RAW: usize = 1024;
+// Sized for legal OSC 7501 reports in no-std builds. The std parser retains
+// its existing behavior for other OSCs (notably large OSC 52 clipboard writes).
+const MAX_OSC_RAW: usize = 4096;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
@@ -65,8 +67,16 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
     ignoring: bool,
+    osc_overflowed: bool,
+    osc_invalid: bool,
+    osc_wire_len: usize,
+    osc_pending_st: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    apc: ApcScan,
+    apc_action: u8,
+    apc_placeholder: bool,
+    apc_display: bool,
 }
 
 impl Parser {
@@ -98,6 +108,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline]
     fn intermediates(&self) -> &[u8] {
         &self.intermediates[..self.intermediate_idx]
+    }
+
+    /// Whether a caller can switch stream processors without splitting a VT
+    /// escape or an incomplete UTF-8 codepoint.
+    pub fn is_ground(&self) -> bool {
+        self.state == State::Ground && self.partial_utf8_len == 0
     }
 
     /// Advance the parser state.
@@ -189,7 +205,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
-            State::SosPmApcString => self.anywhere(performer, byte),
+            State::SosPmApcString => self.advance_sos_pm_apc_string(performer, byte),
             State::Ground => unreachable!(),
         }
     }
@@ -348,6 +364,21 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline(always)]
     fn advance_esc<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        if self.osc_pending_st {
+            self.osc_pending_st = false;
+            if byte == b'\\' {
+                self.osc_wire_len = self.osc_wire_len.saturating_add(1);
+                self.osc_end(performer, 0x1B);
+                self.state = State::Ground;
+                return;
+            }
+            // An escape other than ST aborts a program-status report. Do not
+            // accept a report whose terminator was split across PTY reads.
+            self.osc_raw.clear();
+            self.osc_num_params = 0;
+        }
+        // A Kitty image counts only once its string terminator is complete.
+        let apc_display = core::mem::take(&mut self.apc_display);
         match byte {
             0x00..=0x17 | 0x19 | 0x1C..=0x1F => performer.execute(byte),
             0x20..=0x2F => {
@@ -366,7 +397,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             },
-            0x58 => self.state = State::SosPmApcString,
+            0x58 => self.enter_sos_pm_apc_string(false),
             0x59..=0x5A => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -376,15 +407,23 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.state = State::CsiEntry
             },
             0x5C => {
+                if apc_display {
+                    performer.kitty_image_display();
+                }
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             },
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                self.osc_overflowed = false;
+                self.osc_invalid = false;
+                self.osc_wire_len = 2;
+                self.osc_pending_st = false;
                 self.state = State::OscString
             },
-            0x5E..=0x5F => self.state = State::SosPmApcString,
+            0x5E => self.enter_sos_pm_apc_string(false),
+            0x5F => self.enter_sos_pm_apc_string(true),
             0x60..=0x7E => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -415,32 +454,106 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline(always)]
     fn advance_osc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        self.osc_wire_len = self.osc_wire_len.saturating_add(1);
+        let program_status = self.is_program_status();
+        // A missing/late separator must not turn a malformed 7501 candidate
+        // into an unbounded generic OSC allocation. Keep other OSC behavior,
+        // especially large clipboard payloads, unchanged.
+        let program_status_candidate = program_status
+            || (self.osc_num_params == 0 && self.osc_raw.starts_with(b"7501"));
+        if program_status_candidate && self.osc_wire_len > 4096 {
+            self.osc_overflowed = true;
+        }
         match byte {
-            0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1C..=0x1F => (),
+            0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1C..=0x1F => {
+                if program_status && !self.osc_overflowed {
+                    // Preserve bad-value evidence for the pair parser, rather
+                    // than repairing `wo<control>rking` into `working`.
+                    self.action_osc_put(byte);
+                } else if self.osc_num_params == 0 {
+                    self.osc_invalid = true;
+                }
+            },
             0x07 => {
                 self.osc_end(performer, byte);
                 self.state = State::Ground
             },
             0x18 | 0x1A => {
+                if program_status { self.osc_invalid = true; }
                 self.osc_end(performer, byte);
                 performer.execute(byte);
                 self.state = State::Ground
             },
             0x1B => {
-                self.osc_end(performer, byte);
+                if program_status {
+                    self.osc_pending_st = true;
+                } else {
+                    self.osc_end(performer, byte);
+                }
                 self.reset_params();
                 self.state = State::Escape
             },
             0x3B => {
                 #[cfg(not(feature = "std"))]
-                {
-                    if self.osc_raw.is_full() {
-                        return;
+                if self.osc_raw.is_full() { self.osc_overflowed = true; return; }
+                if !self.osc_overflowed {
+                    if program_status {
+                        // Keep malformed body pairs intact so the OSC 7501
+                        // parser can skip them without dropping valid pairs.
+                        self.action_osc_put(byte);
+                    } else {
+                        self.action_osc_put_param();
                     }
                 }
-                self.action_osc_put_param()
             },
-            _ => self.action_osc_put(byte),
+            _ => {
+                if !self.osc_overflowed { self.action_osc_put(byte); }
+            },
+        }
+    }
+
+    fn enter_sos_pm_apc_string(&mut self, apc: bool) {
+        self.apc = if apc { ApcScan::Start } else { ApcScan::Off };
+        self.apc_action = b't';
+        self.apc_placeholder = false;
+        self.state = State::SosPmApcString;
+    }
+
+    /// SOS, PM, and APC strings are ignored. Only the control keys of a Kitty
+    /// graphics APC (`ESC _ G <key>=<value>,...;<payload> ESC \`) are read, so a
+    /// terminal that does not draw images can still say where one was sent.
+    #[inline(always)]
+    fn advance_sos_pm_apc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        match (self.apc, byte) {
+            (ApcScan::Off | ApcScan::Payload, 0x20..=0xFF) => {},
+            (_, 0x1B) => {
+                let scanned = core::mem::replace(&mut self.apc, ApcScan::Off);
+                self.apc_display = scanned != ApcScan::Off
+                    && scanned != ApcScan::Start
+                    && matches!(self.apc_action, b'T' | b'p')
+                    && !self.apc_placeholder;
+                self.reset_params();
+                self.state = State::Escape
+            },
+            (_, 0x00..=0x1F) => {
+                self.apc = ApcScan::Off;
+                self.anywhere(performer, byte)
+            },
+            (ApcScan::Start, b'G') => self.apc = ApcScan::Key,
+            (ApcScan::Key | ApcScan::Skip, b';') => self.apc = ApcScan::Payload,
+            (ApcScan::Key, key) => self.apc = ApcScan::Equals(key),
+            (ApcScan::Equals(key), b'=') => self.apc = ApcScan::Value(key),
+            (ApcScan::Value(key), value) => {
+                match key {
+                    b'a' => self.apc_action = value,
+                    b'U' => self.apc_placeholder = value != b'0',
+                    _ => {},
+                }
+                self.apc = ApcScan::Skip
+            },
+            (ApcScan::Skip, b',') => self.apc = ApcScan::Key,
+            (ApcScan::Skip, _) => {},
+            _ => self.apc = ApcScan::Off,
         }
     }
 
@@ -555,17 +668,37 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         #[cfg(not(feature = "std"))]
         {
             if self.osc_raw.is_full() {
+                if self.is_program_status()
+                    || (self.osc_num_params == 0 && self.osc_raw.starts_with(b"7501"))
+                {
+                    self.osc_overflowed = true;
+                }
                 return;
             }
         }
         self.osc_raw.push(byte);
     }
 
+    fn is_program_status(&self) -> bool {
+        self.osc_num_params > 0 && self.osc_params[0] == (0, 4)
+            && self.osc_raw.get(..4) == Some(b"7501")
+    }
+
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
-        self.action_osc_put_param();
-        self.osc_dispatch(performer, byte);
+        let program_status = self.is_program_status();
+        let program_status_candidate = program_status
+            || (self.osc_num_params == 0 && self.osc_raw.starts_with(b"7501"));
+        if !(program_status_candidate && self.osc_overflowed)
+            && !(program_status && (self.osc_invalid || self.osc_wire_len > 4096)) {
+            self.action_osc_put_param();
+            self.osc_dispatch(performer, byte);
+        }
         self.osc_raw.clear();
         self.osc_num_params = 0;
+        self.osc_overflowed = false;
+        self.osc_invalid = false;
+        self.osc_wire_len = 0;
+        self.osc_pending_st = false;
     }
 
     /// Reset escape sequence parameters and intermediates.
@@ -775,6 +908,20 @@ enum State {
     Ground,
 }
 
+/// Progress through the control keys of a Kitty graphics APC.
+#[derive(PartialEq, Eq, Debug, Default, Copy, Clone)]
+enum ApcScan {
+    /// SOS, PM, another APC, or a malformed graphics command.
+    #[default]
+    Off,
+    Start,
+    Key,
+    Equals(u8),
+    Value(u8),
+    Skip,
+    Payload,
+}
+
 /// Performs actions requested by the Parser
 ///
 /// Actions in this case mean, for example, handling a CSI escape sequence
@@ -832,6 +979,10 @@ pub trait Perform {
     /// The previously selected handler should be notified that the DCS has
     /// terminated.
     fn unhook(&mut self) {}
+
+    /// A Kitty graphics APC asked to display an image (`a=T` or `a=p`) without
+    /// Unicode placeholders. The parser does not decode or store the image.
+    fn kitty_image_display(&mut self) {}
 
     /// Dispatch an operating system command.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
@@ -922,6 +1073,56 @@ mod tests {
         let mut performer = Batch::default();
         assert_eq!(parser.advance_until_terminated(&mut performer, b"abc\ndef"), 4);
         assert_eq!(performer.runs, vec![b"abc".to_vec()]);
+    }
+
+    #[test]
+    fn kitty_image_display_reports_only_display_commands() {
+        #[derive(Default)]
+        struct Images {
+            shown: usize,
+            text: std::string::String,
+        }
+        impl Perform for Images {
+            fn kitty_image_display(&mut self) {
+                self.shown += 1;
+            }
+            fn print(&mut self, c: char) {
+                self.text.push(c);
+            }
+        }
+        let count = |chunks: &[&[u8]]| {
+            let mut parser = Parser::new();
+            let mut images = Images::default();
+            for chunk in chunks {
+                parser.advance(&mut images, chunk);
+            }
+            (images.shown, images.text)
+        };
+        // Display actions, including a split read and a chunked transfer whose
+        // continuation carries no action.
+        assert_eq!(count(&[b"\x1b_Ga=T,f=100;AAAA\x1b\\"]).0, 1);
+        assert_eq!(count(&[b"\x1b_Gi=3,a=p\x1b\\"]).0, 1);
+        assert_eq!(count(&[b"\x1b_G", b"a=", b"T;AA", b"\x1b", b"\\"]).0, 1);
+        assert_eq!(count(&[b"\x1b_Ga=T,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\"]).0, 1);
+        // Transmit-only, queries, deletes, Unicode placeholders, and other
+        // strings stay silent.
+        for silent in [
+            &b"\x1b_Gf=100;AAAA\x1b\\"[..],
+            b"\x1b_Ga=t,i=3;AAAA\x1b\\",
+            b"\x1b_Ga=q,i=9;AAAA\x1b\\",
+            b"\x1b_Ga=d\x1b\\",
+            b"\x1b_Ga=T,U=1;AAAA\x1b\\",
+            b"\x1b_Xa=T;AAAA\x1b\\",
+            b"\x1b^Ga=T;AAAA\x1b\\",
+            b"\x1bXGa=T;AAAA\x1b\\",
+            b"\x1b_Ga=T;AA\x18",
+            b"\x1b_G\x1b\\",
+            b"\x1b_Ga=T;AAAA\x1b[0m",
+        ] {
+            assert_eq!(count(&[silent]).0, 0, "{silent:?}");
+        }
+        // The string is still consumed, and text after it prints normally.
+        assert_eq!(count(&[b"x\x1b_Ga=T;AAAA\x1b\\y"]), (1, "xy".into()));
     }
 
     const OSC_BYTES: &[u8] = &[
@@ -1104,6 +1305,33 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn small_program_status_buffer_rejects_targeted_clear_atomically() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::<15>::new_with_size();
+        parser.advance(&mut dispatcher, b"\x1b]7501;state=clear:id=task\x07");
+        assert!(dispatcher.dispatched.is_empty());
+        parser.advance(&mut dispatcher, b"\x1b]7501;?\x07");
+        assert!(matches!(&dispatcher.dispatched[..], [Sequence::Osc(_, true)]));
+    }
+
+    #[test]
+    fn malformed_program_status_prefix_has_bounded_storage() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        parser.advance(&mut dispatcher, b"\x1b]7501");
+        for _ in 0..16 {
+            parser.advance(&mut dispatcher, &[b'x'; 4096]);
+        }
+        assert!(parser.osc_raw.len() <= 4096);
+        assert!(parser.osc_overflowed);
+        parser.advance(&mut dispatcher, b";state=done\x07");
+        assert!(dispatcher.dispatched.is_empty());
+        parser.advance(&mut dispatcher, b"\x1b]7501;state=idle\x07");
+        assert!(matches!(&dispatcher.dispatched[..], [Sequence::Osc(_, true)]));
+    }
+
     #[test]
     fn exceed_max_buffer_size() {
         const NUM_BYTES: usize = MAX_OSC_RAW + 100;
@@ -1122,15 +1350,15 @@ mod tests {
         // Terminate escape for dispatch
         parser.advance(&mut dispatcher, INPUT_END);
 
+        // Generic OSC behavior remains unchanged; OSC 7501 applies its own
+        // whole-sequence limit before the handler receives the report.
         assert_eq!(dispatcher.dispatched.len(), 1);
         match &dispatcher.dispatched[0] {
             Sequence::Osc(params, _) => {
                 assert_eq!(params.len(), 2);
                 assert_eq!(params[0], b"52");
-
                 #[cfg(feature = "std")]
                 assert_eq!(params[1].len(), NUM_BYTES + INPUT_END.len());
-
                 #[cfg(not(feature = "std"))]
                 assert_eq!(params[1].len(), MAX_OSC_RAW - params[0].len());
             },

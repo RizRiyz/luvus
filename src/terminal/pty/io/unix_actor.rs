@@ -189,7 +189,11 @@ fn actor_loop(
         }
         arm_or_finish_submit_delay(&mut pending, now);
         let wants_write = matches!(pending.front(), Some(PendingWrite::Bytes { .. }));
-        let timeout = poll_timeout(&pending, history_compaction_deadline, now);
+        let output_deadline = engine
+            .lock()
+            .ok()
+            .and_then(|terminal| terminal.output_deadline());
+        let timeout = poll_timeout(&pending, history_compaction_deadline, output_deadline, now);
         let mut fds = [
             libc::pollfd {
                 fd: master.as_raw_fd(),
@@ -208,6 +212,31 @@ fn actor_loop(
                 continue;
             }
             break;
+        }
+        if result == 0 {
+            if output_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                let expired = engine
+                    .lock()
+                    .is_ok_and(|mut terminal| terminal.expire_output(Instant::now()));
+                if expired {
+                    content_revision.fetch_add(1, Ordering::Release);
+                    if !data_pending.swap(true, Ordering::AcqRel)
+                        && app_tx.send(AppEvent::PtyData(id)).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            if history_compaction_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                let more = engine
+                    .lock()
+                    .is_ok_and(|mut terminal| terminal.finish_output_batch_step());
+                history_compaction_deadline = more.then(Instant::now);
+                if !more {
+                    history_compaction_started = None;
+                }
+            }
+            continue;
         }
         if fds[1].revents & libc::POLLIN != 0 {
             wake.drain();
@@ -246,7 +275,20 @@ fn actor_loop(
                     }
                 }
                 Ok(ReadState::WouldBlock) if terminal_events & libc::POLLHUP == 0 => {}
-                Ok(ReadState::WouldBlock | ReadState::Eof) | Err(_) => break,
+                Ok(ReadState::WouldBlock | ReadState::Eof) | Err(_) => {
+                    let expired = engine.lock().is_ok_and(|mut terminal| {
+                        let Some(deadline) = terminal.output_deadline() else {
+                            return false;
+                        };
+                        terminal.expire_output(deadline)
+                    });
+                    if expired {
+                        content_revision.fetch_add(1, Ordering::Release);
+                        let _ = data_pending.swap(true, Ordering::AcqRel);
+                        let _ = app_tx.send(AppEvent::PtyData(id));
+                    }
+                    break;
+                }
             }
         }
         if terminal_events & (libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -273,6 +315,18 @@ fn actor_loop(
         {
             thread::yield_now();
         }
+    }
+    // EOF/cancellation must not leave a final synchronized frame hidden.
+    let expired = engine.lock().is_ok_and(|mut terminal| {
+        let Some(deadline) = terminal.output_deadline() else {
+            return false;
+        };
+        terminal.expire_output(deadline)
+    });
+    if expired {
+        content_revision.fetch_add(1, Ordering::AcqRel);
+        let _ = data_pending.swap(true, Ordering::AcqRel);
+        let _ = app_tx.send(AppEvent::PtyData(id));
     }
     let _ = app_tx.send(AppEvent::PtyIoClosed(id));
 }
@@ -335,6 +389,7 @@ fn arm_or_finish_submit_delay(pending: &mut VecDeque<PendingWrite>, now: Instant
 fn poll_timeout(
     pending: &VecDeque<PendingWrite>,
     history_compaction_deadline: Option<Instant>,
+    output_deadline: Option<Instant>,
     now: Instant,
 ) -> libc::c_int {
     let input_timeout = match pending.front() {
@@ -357,10 +412,18 @@ fn poll_timeout(
             .max(1)
             .min(libc::c_int::MAX as u128) as libc::c_int
     });
-    match (input_timeout, history_timeout) {
-        (-1, timeout) | (timeout, -1) => timeout,
-        (input, history) => input.min(history),
-    }
+    let output_timeout = output_deadline.map_or(-1, |deadline| {
+        deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .max(1)
+            .min(libc::c_int::MAX as u128) as libc::c_int
+    });
+    [input_timeout, history_timeout, output_timeout]
+        .into_iter()
+        .filter(|timeout| *timeout >= 0)
+        .min()
+        .unwrap_or(-1)
 }
 
 fn write_pending(fd: RawFd, pending: &mut VecDeque<PendingWrite>) -> io::Result<()> {
@@ -543,10 +606,14 @@ mod tests {
     fn history_maintenance_deadline_only_arms_poll_while_pending() {
         let pending = VecDeque::new();
         let now = Instant::now();
-        assert_eq!(poll_timeout(&pending, None, now), -1);
+        assert_eq!(poll_timeout(&pending, None, None, now), -1);
         assert_eq!(
-            poll_timeout(&pending, Some(now + HISTORY_COMPACTION_QUIET), now),
+            poll_timeout(&pending, Some(now + HISTORY_COMPACTION_QUIET), None, now),
             HISTORY_COMPACTION_QUIET.as_millis() as libc::c_int
+        );
+        assert_eq!(
+            poll_timeout(&pending, None, Some(now + Duration::from_millis(150)), now),
+            150
         );
     }
 

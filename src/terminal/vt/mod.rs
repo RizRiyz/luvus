@@ -194,11 +194,35 @@ pub struct RenderCell {
 
 pub type LinkedCellVisitor<'a> = dyn FnMut(u16, u16, &str, RenderCell, Option<&str>) + 'a;
 
+/// Child-requested hardware cursor. The focused pane's appearance is what the
+/// display client draws; a block is only the default until the child says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CursorAppearance {
+    pub shape: CursorShape,
+    /// `true` asks the host terminal to blink. That is the breathing bar
+    /// pi-autosuggestions requests with DECSCUSR 5.
+    pub blinking: bool,
+    /// OSC 12 color as `0xRRGGBB`. `None` keeps the terminal's own cursor color.
+    pub color: Option<u32>,
+    /// `false` until the child sends DECSCUSR or OSC 50. An unset steady block
+    /// is the host terminal's default, not an explicit DECSCUSR 2.
+    pub explicit: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub x: u16,
     pub y: u16,
     pub visible: bool,
+    pub appearance: CursorAppearance,
 }
 
 /// One owned terminal cell captured at a render boundary. Ordinary cells keep
@@ -360,6 +384,16 @@ pub trait VtEngine: Send {
         false
     }
 
+    /// One-shot parser deadline; no idle polling when absent.
+    fn output_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Commit timed-out synchronized output. True means screen content changed.
+    fn expire_output(&mut self, _now: std::time::Instant) -> bool {
+        false
+    }
+
     /// Monotonic generation of successfully parsed terminal output.
     fn output_generation(&self) -> u64;
 
@@ -471,6 +505,37 @@ pub trait VtEngine: Send {
 
     /// Text queued by the child via OSC 52 store since the last take.
     fn take_pending_clipboard(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Coalesced bounded OSC 7501 metadata snapshot, only when changed.
+    fn take_pending_program_status(
+        &mut self,
+    ) -> Option<crate::terminal::program_status::ProgramStatusStore> {
+        None
+    }
+
+    /// Current OSC authority without consuming a pending metadata snapshot.
+    /// Prompt admission uses this to reject blocked state even before detection.
+    fn program_status_state(&self) -> Option<crate::ui::theme::State> {
+        None
+    }
+
+    /// Revision observed at the first absent producer process scan.
+    fn program_status_revision(&self) -> u64 {
+        0
+    }
+
+    /// Clear only transient reports belonging to the absent producer boundary.
+    fn program_status_process_exited_through(&mut self, _boundary: u64) {}
+
+    /// Clear transient terminal metadata after an attached process exit.
+    fn program_status_process_exited(&mut self) {}
+
+    /// The sender this engine answers through, so a test that swaps a pane's
+    /// engine can keep the pane's lock-free status gate wired to it.
+    #[cfg(test)]
+    fn response_sender_for_test(&self) -> Option<InputSender> {
         None
     }
 
@@ -593,6 +658,35 @@ pub trait VtEngine: Send {
     /// Dump the visible screen as ANSI so it can be replayed into a fresh
     /// engine on restore (session persistence). Trailing blanks are trimmed.
     fn snapshot_ansi(&self) -> String;
+
+    /// Whether this pane currently holds Kitty image placements.
+    fn has_kitty_graphics(&self) -> bool {
+        false
+    }
+
+    /// Placements visible in the current viewport, clipped later by the pane
+    /// rectangle. `cell_*_px` sizes rows and columns when the child omitted them.
+    fn kitty_visible_placements(
+        &self,
+        _cell_width_px: u16,
+        _cell_height_px: u16,
+    ) -> Vec<crate::terminal::kitty_graphics::VisiblePlacement> {
+        Vec::new()
+    }
+
+    #[cfg(test)]
+    fn host_graphics_ready(&self) -> bool {
+        false
+    }
+
+    /// Test override for the shared foreground runtime geometry.
+    #[cfg(test)]
+    fn set_runtime_cell_pixels(&mut self, _width: u16, _height: u16) {}
+
+    /// Images this pane still stores, including ones scrolled out of view.
+    fn retained_kitty_images(&self) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

@@ -246,7 +246,19 @@ enum MachinePopup {
     },
 }
 
+mod graphics;
+mod modal_restore;
+use modal_restore::ModalRestore;
+#[cfg(all(test, unix))]
+mod graphics_tests;
+#[cfg(all(test, unix))]
+mod restore_tests;
+#[cfg(all(test, unix))]
+mod test_support;
+
 struct DockState {
+    host_placements: graphics::HostPlacements,
+    modal_restore: ModalRestore,
     local_session: String,
     scroll: usize,
     rect: Option<ShellDockRect>,
@@ -268,6 +280,8 @@ struct DockState {
     warning: Option<String>,
     heading: &'static str,
     close_label: &'static str,
+    clear_label: &'static str,
+    no_matches_label: &'static str,
     workspace_label: &'static str,
     remote_machine_label: &'static str,
     machine_name_label: &'static str,
@@ -291,6 +305,18 @@ struct DockState {
     hits: Vec<(DockHit, Rect)>,
     hover: Option<DockHit>,
     navigation: Option<usize>,
+    /// Stable row identity so a text filter cannot activate whatever moved
+    /// into the old slot. Headings use their endpoint or machine id.
+    selected_hit: Option<DockHit>,
+    selected_workspace_id: Option<String>,
+    workspace_query: crate::search::DockTextQuery,
+    workspace_search: crate::search::DockTextQuery,
+    search_origin: Option<DockHit>,
+    search_origin_id: Option<String>,
+    activation_blocked: bool,
+    search_miss: bool,
+    clear_rect: Option<Rect>,
+    clear_is_search: bool,
     navigation_reveal: bool,
     focus_seen: bool,
     workspace_buffer: ratatui::buffer::Buffer,
@@ -308,11 +334,14 @@ struct DockState {
     /// selector opens or closes before the matching Repeat/Release arrives.
     key_owners: HashMap<(KeyCode, bool), KeyOwner>,
     dirty: bool,
+    host_colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
 }
 
 impl Default for DockState {
     fn default() -> Self {
         Self {
+            host_placements: graphics::HostPlacements::default(),
+            modal_restore: ModalRestore::default(),
             local_session: crate::session::display_name(),
             scroll: 0,
             rect: None,
@@ -337,6 +366,8 @@ impl Default for DockState {
             warning: None,
             heading: crate::i18n::EN.machines,
             close_label: crate::i18n::EN.act_close,
+            clear_label: crate::i18n::EN.dock_clear,
+            no_matches_label: crate::i18n::EN.dock_no_matches,
             workspace_label: crate::i18n::EN.open_workspace,
             remote_machine_label: crate::i18n::EN.remote_machine,
             machine_name_label: crate::i18n::EN.machine_name,
@@ -371,6 +402,16 @@ impl Default for DockState {
             hits: Vec::new(),
             hover: None,
             navigation: None,
+            selected_hit: None,
+            selected_workspace_id: None,
+            workspace_query: crate::search::DockTextQuery::default(),
+            workspace_search: crate::search::DockTextQuery::default(),
+            search_origin: None,
+            search_origin_id: None,
+            activation_blocked: false,
+            search_miss: false,
+            clear_rect: None,
+            clear_is_search: false,
             navigation_reveal: false,
             focus_seen: false,
             workspace_buffer: ratatui::buffer::Buffer::empty(Rect::default()),
@@ -386,6 +427,7 @@ impl Default for DockState {
             machine_popup: None,
             key_owners: HashMap::new(),
             dirty: true,
+            host_colors: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -397,10 +439,7 @@ impl DockState {
 }
 
 fn shell_block_contains(block: protocol::ShellDockBlock, x: u16, y: u16) -> bool {
-    x >= block.x
-        && x < block.x.saturating_add(block.width)
-        && y >= block.y
-        && y < block.y.saturating_add(block.height)
+    block.contains(x, y)
 }
 
 fn frame_diff_intersects_rect(diff: &protocol::FrameDiff, rect: Rect) -> bool {
@@ -438,7 +477,8 @@ pub(super) fn run(
     let _logging = crate::logging::init(crate::logging::Role::Client);
     let mut terminal = ratatui::init();
     crate::install_tui_panic_hook();
-    let result = run_inner(reader, writer, profiles, &mut terminal);
+    let mut host_cursor = super::client::AppliedHostCursor::default();
+    let result = run_inner(reader, writer, profiles, &mut terminal, &mut host_cursor);
     let _ = execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
@@ -446,6 +486,7 @@ pub(super) fn run(
         DisableMouseCapture,
         DisableBracketedPaste
     );
+    let _ = super::client::restore_applied_host_cursor(&mut std::io::stdout(), &host_cursor);
     ratatui::restore();
     match result? {
         super::client::ClientExit::Done => Ok(()),
@@ -498,6 +539,8 @@ fn negotiate_local(
     (cols, rows): (u16, u16),
     generation: u64,
     probe_terminal_colors: impl FnOnce() -> crate::terminal::theme_probe::ProbeResult,
+    probe_kitty_graphics: impl FnOnce() -> (Option<bool>, Vec<ratatui::crossterm::event::Event>),
+    probe_cell_size: impl FnOnce() -> (Option<(u16, u16)>, Vec<ratatui::crossterm::event::Event>),
 ) -> Result<LocalNegotiation> {
     protocol::write_message(
         writer,
@@ -509,25 +552,49 @@ fn negotiate_local(
     )?;
     let mut reader = BufReader::new(reader);
     validate_local_welcome(&mut reader)?;
-    let probe_terminal = match protocol::read_message::<_, ServerMessage>(&mut reader)? {
-        ServerMessage::Ready { probe_terminal } => probe_terminal,
-        _ => return Err(anyhow!("unexpected local server negotiation")),
-    };
+    let (probe_terminal, probe_graphics) =
+        match protocol::read_message::<_, ServerMessage>(&mut reader)? {
+            ServerMessage::Ready {
+                probe_terminal,
+                probe_graphics,
+            } => (probe_terminal, probe_graphics),
+            _ => return Err(anyhow!("unexpected local server negotiation")),
+        };
     // Windows named-pipe flushes block until the peer reads. The server writes
     // EndpointIdentity after Ready, so read it before sending negotiation data.
     let (events_tx, events_rx) = mpsc::sync_channel(8);
     start_local_reader(reader, events_tx.clone(), generation)?;
-    let probe = if probe_terminal {
+    let mut probe = if probe_terminal {
         probe_terminal_colors()
     } else {
-        crate::terminal::theme_probe::ProbeResult {
-            colors: None,
-            pending: Vec::new(),
-        }
+        crate::terminal::theme_probe::ProbeResult::default()
     };
     if probe_terminal {
         protocol::write_message(writer, &ClientMessage::TerminalColors(probe.colors.clone()))?;
     }
+    // Graphics off: never ask the terminal. A remote session that has them on
+    // asks later through `request_kitty_graphics`.
+    let mut graphics_supported = false;
+    if probe_graphics {
+        let (graphics, extra) = probe_kitty_graphics();
+        probe.pending.extend(extra);
+        graphics_supported = graphics == Some(true);
+        super::client::remember_graphics_supported(graphics_supported);
+        if crate::terminal::kitty_graphics::cell_size_query_required(
+            graphics_supported,
+            super::client::reported_ioctl_cells(),
+        ) {
+            let (cells, extra) = probe_cell_size();
+            probe.pending.extend(extra);
+            super::client::remember_cell_fallback(cells);
+        }
+    }
+    protocol::write_message(
+        writer,
+        &ClientMessage::HostGraphics {
+            supported: graphics_supported,
+        },
+    )?;
     protocol::write_message(writer, &super::client::cell_pixels_message())?;
     Ok(LocalNegotiation {
         events_tx,
@@ -541,6 +608,7 @@ fn run_inner(
     mut writer: crate::ipc::transport::Conn,
     profiles: Vec<MachineProfile>,
     terminal: &mut DefaultTerminal,
+    host_cursor: &mut super::client::AppliedHostCursor,
 ) -> Result<super::client::ClientExit> {
     let truecolor = protocol::truecolor_supported();
     let host_terminal_shares_local_filesystem =
@@ -557,6 +625,8 @@ fn run_inner(
         (size.width, size.height),
         local_generation,
         crate::terminal::theme_probe::probe,
+        crate::terminal::theme_probe::probe_kitty_graphics,
+        crate::terminal::theme_probe::probe_host_cell_size,
     )?;
 
     let mut machines = profiles
@@ -590,7 +660,18 @@ fn run_inner(
     // lock. Start input only after the query, matching the ordinary thin-client
     // path, or attachment can remain on a blank alternate screen until a key
     // event happens to release the reader.
-    start_input_reader(probe.pending, events_tx.clone())?;
+    let host_colors = Arc::new(Mutex::new(probe.colors.clone()));
+    #[cfg(not(windows))]
+    let partial = local_reader_partial(&probe);
+    #[cfg(windows)]
+    start_input_reader(probe.pending, events_tx.clone(), host_colors.clone())?;
+    #[cfg(not(windows))]
+    start_input_reader(
+        probe.pending,
+        partial,
+        events_tx.clone(),
+        host_colors.clone(),
+    )?;
 
     let mut candidate: Option<SurfaceCandidate> = None;
     let mut pending_endpoint: Option<Endpoint> = None;
@@ -599,6 +680,8 @@ fn run_inner(
     let mut dock = DockState {
         heading: labels.workspaces,
         close_label: labels.act_close,
+        clear_label: labels.dock_clear,
+        no_matches_label: labels.dock_no_matches,
         workspace_label: labels.open_workspace,
         remote_machine_label: labels.remote_machine,
         machine_name_label: labels.machine_name,
@@ -610,6 +693,7 @@ fn run_inner(
         working_label: labels.mc_working,
         ..DockState::default()
     };
+    dock.host_colors = Arc::clone(&host_colors);
     let mut last_cursor = None;
     let mut cursor_visible = false;
     let mut exit = super::client::ClientExit::Done;
@@ -643,7 +727,7 @@ fn run_inner(
             dock.dirty = true;
         }
         expire_connecting(&mut machines);
-        if expire_candidate(&mut candidate, &machines, &writer) {
+        if expire_candidate(&mut candidate, &active, &mut dock, &machines, &writer)? {
             dock.pending_workspace_menu = None;
             dock.pending_local_session_click = None;
             set_machine_form_error(&mut dock, "Remote session preparation timed out.");
@@ -764,6 +848,26 @@ fn run_inner(
                 dock.dirty = true;
             }
             ShellEvent::Input(message) => {
+                if let ClientMessage::HostGraphics { supported } = message {
+                    // The answer belongs to this display. A remote session that
+                    // asked while local graphics were off must not keep the
+                    // cached rejection after the host replies.
+                    deliver_host_graphics(supported, &machines, &writer)?;
+                    continue;
+                }
+                if let ClientMessage::TerminalColors(colors) = &message {
+                    if let Ok(mut cached) = host_colors.lock() {
+                        *cached = colors.clone();
+                    }
+                    if let Err(error) = send_surface(&active, &message, &machines, &writer) {
+                        if matches!(active, Endpoint::Local) {
+                            return Err(error);
+                        }
+                        dock.warning = Some("active machine connection lost".to_string());
+                        dock.dirty = true;
+                    }
+                    continue;
+                }
                 let phase_route = owned_key_phase(&message, &mut dock, &active);
                 let phase_endpoint = match phase_route {
                     OwnedKeyPhase::Consume => continue,
@@ -833,6 +937,7 @@ fn run_inner(
                         dock.local_workspaces.len(),
                         dock.sidebars.as_ref(),
                         &writer,
+                        &host_colors,
                     )?;
                 }
             }
@@ -867,7 +972,9 @@ fn run_inner(
                     host_terminal_shares_local_filesystem,
                     &mut dock,
                     &mut last_cursor,
+                    host_cursor,
                     &mut cursor_visible,
+                    &host_colors,
                 )? {
                     exit = reason;
                     running = false;
@@ -886,7 +993,9 @@ fn run_inner(
                     host_terminal_shares_local_filesystem,
                     &mut dock,
                     &mut last_cursor,
+                    host_cursor,
                     &mut cursor_visible,
+                    &host_colors,
                 )? {
                     exit = reason;
                     running = false;
@@ -894,6 +1003,7 @@ fn run_inner(
             }
             ShellEvent::MachineCreated(result) => match result {
                 Ok(crate::machine::ProfileSetupOutcome::Ready(profile)) => {
+                    revive_enabled_machine(&mut machines, &profile.id);
                     if let Some(form) = dock.machine_form.as_mut() {
                         form.submitting = true;
                         form.error = None;
@@ -1053,31 +1163,57 @@ fn start_local_reader(
     Ok(())
 }
 
-fn start_input_reader(pending: Vec<Event>, events: Sender<ShellEvent>) -> Result<()> {
+#[cfg(any(unix, test))]
+fn local_reader_partial(
+    probe: &crate::terminal::theme_probe::ProbeResult,
+) -> crate::terminal::theme_probe::ColorAccumulator {
+    probe.partial.clone()
+}
+
+fn start_input_reader(
+    pending: Vec<Event>,
+    #[cfg(not(windows))] partial: crate::terminal::theme_probe::ColorAccumulator,
+    events: Sender<ShellEvent>,
+    host_colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
+) -> Result<()> {
     std::thread::Builder::new()
         .name("client-input".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
+            #[cfg(not(windows))]
+            {
+                let reports = events.clone();
+                crate::terminal::theme_probe::set_host_report_handler(move |report| {
+                    let message = match report {
+                        crate::terminal::theme_probe::HostReport::Graphics(supported) => {
+                            super::client::remember_graphics_supported(supported);
+                            ClientMessage::HostGraphics { supported }
+                        }
+                    };
+                    let _ = reports.send(ShellEvent::Input(message));
+                });
+            }
             let send = |event| {
                 super::client::event_message(event)
                     .is_none_or(|message| events.send(ShellEvent::Input(message)).is_ok())
             };
             #[cfg(windows)]
             {
+                let _ = host_colors;
                 crate::terminal::host_input::run_input_loop(pending, send);
             }
             #[cfg(not(windows))]
             {
-                for event in pending {
-                    if !send(event) {
-                        return;
+                crate::terminal::theme_probe::run_input_loop(pending, partial, send, |colors| {
+                    if let Ok(mut cached) = host_colors.lock() {
+                        *cached = Some(colors.clone());
                     }
-                }
-                while let Ok(event) = ratatui::crossterm::event::read() {
-                    if !send(event) {
-                        break;
-                    }
-                }
+                    events
+                        .send(ShellEvent::Input(ClientMessage::TerminalColors(Some(
+                            colors,
+                        ))))
+                        .is_ok()
+                });
             }
         })?;
     Ok(())
@@ -1263,25 +1399,44 @@ fn next_deadline(
 
 fn expire_candidate(
     candidate: &mut Option<SurfaceCandidate>,
+    active: &Endpoint,
+    dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
-) -> bool {
+) -> Result<bool> {
     if candidate
         .as_ref()
         .is_some_and(|candidate| candidate.deadline <= Instant::now())
     {
-        if let Some(expired) = candidate.take() {
-            let _ = send_interest(
-                &expired.endpoint,
-                SurfaceInterest::Suspended,
-                machines,
-                local_writer,
-            );
-        }
-        true
+        cancel_preparation(candidate, active, dock, |endpoint, interest| {
+            send_interest(endpoint, interest, machines, local_writer)
+        })?;
+        Ok(true)
     } else {
-        false
+        Ok(false)
     }
+}
+
+/// Failed preparations must not suspend the input-owning endpoint. Reclaiming
+/// input does not authorize queued stale visual frames.
+fn cancel_preparation(
+    candidate: &mut Option<SurfaceCandidate>,
+    active: &Endpoint,
+    dock: &mut DockState,
+    mut send: impl FnMut(&Endpoint, SurfaceInterest) -> Result<()>,
+) -> Result<()> {
+    let target = candidate
+        .take()
+        .map(|pending| pending.endpoint)
+        .unwrap_or_else(|| active.clone());
+    dock.modal_restore.cancel(target == *active);
+    if target == *active {
+        send(active, SurfaceInterest::Active)?;
+    } else {
+        // A normal switch never demotes the old active endpoint.
+        let _ = send(&target, SurfaceInterest::Suspended);
+    }
+    Ok(())
 }
 
 fn reconnect_delay(id: &str, generation: u64, base: Duration) -> Duration {
@@ -1342,7 +1497,9 @@ fn handle_link_event(
     host_terminal_shares_local_filesystem: bool,
     dock: &mut DockState,
     last_cursor: &mut Option<(u16, u16)>,
+    last_cursor_style: &mut super::client::AppliedHostCursor,
     cursor_visible: &mut bool,
+    host_colors: &Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
 ) -> Result<Option<super::client::ClientExit>> {
     match event {
         LinkEvent::Message {
@@ -1385,7 +1542,9 @@ fn handle_link_event(
                 host_terminal_shares_local_filesystem,
                 dock,
                 last_cursor,
+                last_cursor_style,
                 cursor_visible,
+                host_colors,
             )? {
                 return Ok(Some(exit));
             }
@@ -1453,10 +1612,10 @@ fn replace_candidate_with_local(candidate: &mut Option<SurfaceCandidate>) {
     });
 }
 
-fn prepare_local_failover(
+fn prepare_local_failover<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
     candidate: &mut Option<SurfaceCandidate>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
-    terminal: &DefaultTerminal,
+    terminal: &ratatui::Terminal<B>,
 ) -> Result<()> {
     replace_candidate_with_local(candidate);
     send_local(
@@ -1477,22 +1636,27 @@ fn prepare_local_failover(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_surface_message(
+fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
     endpoint: Endpoint,
     message: ServerMessage,
     active: &mut Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     machines: &mut HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
-    terminal: &mut DefaultTerminal,
+    terminal: &mut ratatui::Terminal<B>,
     truecolor: bool,
     host_terminal_shares_local_filesystem: bool,
     dock: &mut DockState,
     last_cursor: &mut Option<(u16, u16)>,
+    last_cursor_style: &mut super::client::AppliedHostCursor,
     cursor_visible: &mut bool,
+    host_colors: &Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
 ) -> Result<Option<super::client::ClientExit>> {
     let (message, prepared) = match message {
         ServerMessage::PreparedFrame { ticket, frame } => {
+            if dock.overlay_open() && dock.modal_restore.ticket_is(ticket) {
+                return Ok(None);
+            }
             let size = terminal.size()?;
             let boot_id = match &endpoint {
                 Endpoint::Local => None,
@@ -1504,6 +1668,28 @@ fn handle_surface_message(
                     .and_then(|machine| machine.endpoint(session))
                     .and_then(|runtime| runtime.boot_id),
             };
+            // The host may resize before its input event is dequeued. An old
+            // already-enqueued prepared frame is still never paintable; request
+            // the current viewport immediately rather than waiting for timeout.
+            if candidate.as_ref().is_some_and(|pending| {
+                pending.endpoint == endpoint
+                    && endpoint == *active
+                    && pending.ticket == ticket
+                    && pending.boot_id == boot_id
+                    && dock.modal_restore.ticket_is(ticket)
+            }) && (frame.width, frame.height) != (size.width, size.height)
+                && dock.modal_restore.viewport() != Some((size.width, size.height))
+            {
+                request_modal_restore(
+                    dock,
+                    active,
+                    candidate,
+                    machines,
+                    local_writer,
+                    (size.width, size.height),
+                )?;
+                return Ok(None);
+            }
             if !candidate.as_ref().is_some_and(|candidate| {
                 candidate.endpoint == endpoint
                     && candidate.ticket == ticket
@@ -1570,7 +1756,16 @@ fn handle_surface_message(
                 }
             }
         }
-        ServerMessage::Ready { probe_terminal } => {
+        ServerMessage::Ready {
+            probe_terminal,
+            probe_graphics,
+        } => {
+            // A remote session with graphics on while this display never asked
+            // (local graphics off): ask once now. The answer arrives as input.
+            if probe_graphics {
+                let _ =
+                    crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
+            }
             let is_candidate = candidate
                 .as_ref()
                 .is_some_and(|candidate| candidate.endpoint == endpoint);
@@ -1584,7 +1779,7 @@ fn handle_surface_message(
                 session,
             } = &endpoint
             {
-                let result = (|| {
+                let result: Result<()> = (|| {
                     let layout = dock_layout(&endpoint, machines, dock.local_workspaces.len());
                     let runtime = machines
                         .get_mut(machine_id)
@@ -1595,11 +1790,24 @@ fn handle_surface_message(
                         .control
                         .as_ref()
                         .ok_or_else(|| anyhow!("remote session connection closed"))?;
+                    // Interest is not Active before any cached colors. The server
+                    // then stores those colors without taking the current display.
+                    let interest = if is_candidate {
+                        SurfaceInterest::Prepared
+                    } else {
+                        SurfaceInterest::Suspended
+                    };
                     if probe_terminal {
-                        // The input reader already owns the terminal. Reprobing
-                        // here would race keyboard input and block switching.
-                        control.send(&ClientMessage::TerminalColors(None))?;
+                        let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
+                        for message in remote_probe_preface(interest, colors) {
+                            control.send(&message)?;
+                        }
+                    } else {
+                        control.send(&ClientMessage::SurfaceInterest(interest))?;
                     }
+                    control.send(&ClientMessage::HostGraphics {
+                        supported: super::client::graphics_supported(),
+                    })?;
                     control.send(&super::client::cell_pixels_message())?;
                     control.send(&ClientMessage::ShellDockLayout(layout))?;
                     if let Some(state) = &dock.sidebars {
@@ -1611,11 +1819,7 @@ fn handle_surface_message(
                             ..layout
                         }))?;
                     }
-                    control.send(&ClientMessage::SurfaceInterest(if is_candidate {
-                        SurfaceInterest::Prepared
-                    } else {
-                        SurfaceInterest::Suspended
-                    }))
+                    Ok(())
                 })();
                 if let Err(error) = result {
                     if let Some(runtime) = machines
@@ -1810,6 +2014,7 @@ fn handle_surface_message(
                 candidate.endpoint == endpoint && candidate.welcomed && candidate.ready && prepared
             });
             if (endpoint == *active
+                && !dock.modal_restore.blocked()
                 && (!dock.overlay_open() || dock.machine_form_backdrop_pending)
                 && candidate
                     .as_ref()
@@ -1828,24 +2033,36 @@ fn handle_surface_message(
                         candidate_shell_rect(&endpoint, reported, dock.rect, dock.owner_style);
                 }
                 cache_dock_projection(dock, &frame, truecolor, endpoint == Endpoint::Local);
+                // A full frame clears the host screen. Previous endpoint IDs
+                // must never survive into the newly selected ownership scope.
+                dock.host_placements.hide(terminal.backend_mut())?;
+                dock.host_placements.reset();
                 super::client::sync_begin();
-                super::client::paint(
+                let allow_links =
+                    allow_host_file_links(&endpoint, host_terminal_shares_local_filesystem);
+                super::client::paint_host_frame(
                     terminal,
                     &super::client::frame_cells(&frame, truecolor),
                     frame.cursor,
                     frame.cursor_visible,
                     true,
                     last_cursor,
+                    frame.cursor_style,
+                    last_cursor_style,
+                    |backend| {
+                        super::client::write_hyperlink_runs(
+                            backend,
+                            &frame,
+                            truecolor,
+                            allow_links,
+                        )?;
+                        super::client::write_host_graphics(backend, &frame.graphics)
+                    },
                 )?;
-                super::client::paint_hyperlink_runs(
-                    terminal,
-                    &frame,
-                    frame.cursor,
-                    frame.cursor_visible,
-                    last_cursor,
-                    truecolor,
-                    allow_host_file_links(&endpoint, host_terminal_shares_local_filesystem),
-                )?;
+                dock.host_placements.observe(&frame.graphics);
+                if dock.overlay_open() && !is_candidate {
+                    dock.host_placements.hide(terminal.backend_mut())?;
+                }
                 super::client::sync_end();
                 *cursor_visible = frame.cursor_visible;
                 dock.machine_form_backdrop_pending = false;
@@ -1863,7 +2080,15 @@ fn handle_surface_message(
                             local_writer,
                         );
                     }
-                    commit_candidate(endpoint, active, candidate, machines, local_writer)?;
+                    commit_candidate(
+                        endpoint,
+                        active,
+                        candidate,
+                        machines,
+                        local_writer,
+                        host_colors,
+                    )?;
+                    dock.modal_restore.complete();
                     dock.sidebar_sync = None;
                     dock.pending_rect = None;
                     dock.selector_open = false;
@@ -1885,9 +2110,20 @@ fn handle_surface_message(
         }
         ServerMessage::FrameDiff(diff)
             if endpoint == *active
-                && (!dock.overlay_open() || dock.machine_form_backdrop_pending) =>
+                && !dock.modal_restore.blocked()
+                && (!dock.overlay_open() || dock.machine_form_backdrop_pending)
+                && candidate
+                    .as_ref()
+                    .is_none_or(|candidate| candidate.endpoint != endpoint) =>
         {
             apply_pending_shell_rect(dock);
+            if matches!(endpoint, Endpoint::Local)
+                && resample_dock_base_from_diff(dock, &diff, truecolor)
+            {
+                // The diff already painted the new sidebar color. Repaint
+                // Workspaces with that sample now; the next full frame is too late.
+                dock.dirty = true;
+            }
             let dock_changed = dock.rect.is_some_and(|rect| {
                 frame_diff_intersects_rect(
                     &diff,
@@ -1900,14 +2136,21 @@ fn handle_surface_message(
                     .owner_session_button
                     .is_some_and(|rect| frame_diff_intersects_rect(&diff, rect));
             super::client::sync_begin();
-            super::client::paint(
+            super::client::paint_host_frame(
                 terminal,
                 &super::client::diff_cells(&diff, truecolor),
                 diff.cursor,
                 diff.cursor_visible,
                 false,
                 last_cursor,
+                diff.cursor_style,
+                last_cursor_style,
+                |backend| super::client::write_host_graphics(backend, &diff.graphics),
             )?;
+            dock.host_placements.observe(&diff.graphics);
+            if dock.overlay_open() {
+                dock.host_placements.hide(terminal.backend_mut())?;
+            }
             super::client::sync_end();
             *cursor_visible = diff.cursor_visible;
             dock.machine_form_backdrop_pending = false;
@@ -1917,6 +2160,42 @@ fn handle_surface_message(
             // output keeps the fast sparse path.
             if dock_changed {
                 dock.dirty = true;
+            }
+        }
+        ServerMessage::ProbeHostGraphics => {
+            // Graphics were turned on in this session after attach. Ask once;
+            // if this display already asked, report the cached answer.
+            let message =
+                if crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout())
+                    .unwrap_or(false)
+                {
+                    // A full frame heals a terminal that printed the question.
+                    ratatui::crossterm::terminal::size()
+                        .ok()
+                        .map(|(cols, rows)| super::client::resize_message(cols, rows))
+                } else {
+                    Some(ClientMessage::HostGraphics {
+                        supported: super::client::graphics_supported(),
+                    })
+                };
+            if let Some(message) = message {
+                match &endpoint {
+                    Endpoint::Local => {
+                        let _ = send_local(local_writer, &message);
+                    }
+                    Endpoint::Remote {
+                        machine_id,
+                        session,
+                    } => {
+                        if let Some(control) = machines
+                            .get(machine_id)
+                            .and_then(|machine| machine.endpoint(session))
+                            .and_then(|runtime| runtime.control.as_ref())
+                        {
+                            let _ = control.send(&message);
+                        }
+                    }
+                }
             }
         }
         ServerMessage::Notify(message) if endpoint == *active => crate::emit_notification(&message),
@@ -2039,7 +2318,22 @@ fn cache_dock_projection(
     truecolor: bool,
     owner_local: bool,
 ) {
+    // A server picker dims the whole frame, including sidebar spaces outside
+    // the popup. Those cells are not the Workspace background.
+    if owner_local
+        && [dock.owner_style, dock.rect]
+            .into_iter()
+            .flatten()
+            .any(|rect| rect.overlay_dims_background)
+    {
+        return;
+    }
     let (x, y) = dock.rect.map_or((0, 0), |rect| (rect.x, rect.y));
+    // A full frame can arrive while a modal is open (e.g. on resize). Do not
+    // keep its dimmed backdrop or popup border as the normal dock palette.
+    if dock.rect.is_some_and(|rect| !rect.can_sample_background()) {
+        return;
+    }
     let index = usize::from(y)
         .saturating_mul(usize::from(frame.width))
         .saturating_add(usize::from(x));
@@ -2051,8 +2345,82 @@ fn cache_dock_projection(
     }
 }
 
+/// Theme changes usually arrive as a diff, not a full frame. Sample the dock
+/// background from that diff so Workspaces does not repaint the previous theme.
+fn resample_dock_base_from_diff(
+    dock: &mut DockState,
+    diff: &protocol::FrameDiff,
+    truecolor: bool,
+) -> bool {
+    let Some(rect) = dock.rect else {
+        return false;
+    };
+    // The same dim covers every server cell outside the popup, so none of
+    // those spaces can replace the saved sidebar background.
+    if rect.overlay_dims_background {
+        return false;
+    }
+    let width = u32::from(diff.width);
+    if width == 0 || rect.width == 0 || rect.height == 0 {
+        return false;
+    }
+    let mut sampled = None;
+    for run in &diff.runs {
+        for (offset, symbol) in run.symbols.iter().enumerate() {
+            if symbol != " " {
+                continue;
+            }
+            let index = run.start.saturating_add(offset as u32);
+            let x = (index % width) as u16;
+            let y = (index / width) as u16;
+            if x < rect.x
+                || y < rect.y
+                || x >= rect.x.saturating_add(rect.width)
+                || y >= rect.y.saturating_add(rect.height)
+            {
+                continue;
+            }
+            if rect
+                .overlay
+                .is_some_and(|overlay| shell_block_contains(overlay, x, y))
+            {
+                continue;
+            }
+            sampled = Some(super::client::make_cell(
+                symbol, run.fg, run.bg, run.mods, truecolor,
+            ));
+            break;
+        }
+        if sampled.is_some() {
+            break;
+        }
+    }
+    let Some(sampled) = sampled else {
+        return false;
+    };
+    if dock.base == sampled && dock.owner_base.as_ref() == Some(&sampled) {
+        return false;
+    }
+    dock.base = sampled.clone();
+    dock.owner_base = Some(sampled);
+    dock.dirty = true;
+    true
+}
+
+/// Whether an editing dock query consumes `key`. Ctrl+U clears the query
+/// unless it is the configured prefix; the config is read only for that chord,
+/// so ordinary typing never touches the disk.
+fn dock_query_consumes(key: &KeyEvent) -> bool {
+    crate::app::dock_filter::query_text_char(key).is_some()
+        || matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace)
+        || (crate::app::dock_filter::is_query_clear(key)
+            && !crate::app::PrefixSpec::parse(&crate::config::load().prefix)
+                .unwrap_or_default()
+                .matches(key))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn handle_dock_input(
+fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
     message: &ClientMessage,
     dock: &mut DockState,
     active: &Endpoint,
@@ -2060,9 +2428,52 @@ fn handle_dock_input(
     pending_endpoint: &mut Option<Endpoint>,
     machines: &mut HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
-    terminal: &mut DefaultTerminal,
+    terminal: &mut ratatui::Terminal<B>,
     events: &Sender<ShellEvent>,
 ) -> Result<bool> {
+    // Host colors belong to the active endpoint, even while a form, selector,
+    // or popup owns ordinary keys and mouse input.
+    // Host colors and a late graphics reply belong to the active endpoint,
+    // even while a form, selector, or popup owns ordinary keys and mouse input.
+    if matches!(
+        message,
+        ClientMessage::TerminalColors(_) | ClientMessage::HostGraphics { .. }
+    ) {
+        return Ok(false);
+    }
+    if let ClientMessage::Resize {
+        cols,
+        rows,
+        cell_width_px,
+        cell_height_px,
+    } = message
+    {
+        let size = (*cols, *rows);
+        let changed = dock.modal_restore.note_viewport(size);
+        if !dock.overlay_open()
+            && dock
+                .modal_restore
+                .handles_resize(candidate.as_ref(), active)
+        {
+            // Cell geometry is independent of the ticket's row/column size:
+            // a queued Resize may carry new font/scale pixels even after a
+            // prepared-frame mismatch already refreshed the viewport ticket.
+            if !forward_restore_pixels(
+                dock,
+                active,
+                candidate,
+                (*cell_width_px, *cell_height_px),
+                |message| send_surface(active, message, machines, local_writer),
+            )? {
+                return Ok(true);
+            }
+            // PrepareSurface carries size; never append an ordinary Resize.
+            if changed || dock.modal_restore.blocked() {
+                request_modal_restore(dock, active, candidate, machines, local_writer, size)?;
+            }
+            return Ok(true);
+        }
+    }
     if dock.sidebars.is_some() && !dock.overlay_open() {
         if let ClientMessage::Mouse(mouse) = message {
             if dock.width_drag.is_some()
@@ -2085,25 +2496,6 @@ fn handle_dock_input(
                 }
                 return Ok(false);
             }
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if let Some(seam) = dock
-                    .rect
-                    .filter(|rect| !rect.workspace_modal)
-                    .and_then(|rect| rect.resize)
-                    .filter(|seam| {
-                        mouse.column == seam.column
-                            && mouse.row >= seam.top
-                            && mouse.row < seam.bottom
-                    })
-                {
-                    // Remote chrome is client-owned: claim its resize gesture
-                    // locally so the visible seam follows the pointer without
-                    // waiting for an SSH round trip. Local keeps the native
-                    // server path that was already immediate.
-                    dock.width_drag = Some(seam);
-                    return Ok(matches!(active, Endpoint::Remote { .. }));
-                }
-            }
         }
     }
     if !machines.is_empty() && dock.sidebars.is_none() && !dock.overlay_open() {
@@ -2124,19 +2516,24 @@ fn handle_dock_input(
                     return Ok(true);
                 }
             }
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if let Some(resize) = dock
-                    .rect
-                    .filter(|rect| !rect.workspace_modal)
-                    .and_then(|rect| rect.resize)
-                {
-                    if mouse.column == resize.column
-                        && mouse.row >= resize.top
-                        && mouse.row < resize.bottom
+        }
+    }
+    if !dock.overlay_open() && (dock.sidebars.is_some() || !machines.is_empty()) {
+        if let (ClientMessage::Mouse(mouse), Some(rect)) = (message, dock.rect) {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) && !rect.workspace_modal {
+                if let Some(seam) = rect.resize.filter(|seam| {
+                    mouse.column == seam.column && mouse.row >= seam.top && mouse.row < seam.bottom
+                }) {
+                    if rect
+                        .overlay
+                        .is_some_and(|overlay| overlay.contains(mouse.column, mouse.row))
                     {
-                        dock.width_drag = Some(resize);
+                        // Don't start a resize here or forward the press to the native seam.
                         return Ok(true);
                     }
+                    // Scoped remote chrome resizes locally; scoped Local keeps the native path.
+                    dock.width_drag = Some(seam);
+                    return Ok(dock.sidebars.is_none() || matches!(active, Endpoint::Remote { .. }));
                 }
             }
         }
@@ -2560,17 +2957,106 @@ fn handle_dock_input(
     if machines.is_empty() {
         return Ok(false);
     }
-    if let (Some(index), ClientMessage::Key(key), Some(rect)) =
+    // A native popup owns the keyboard even while a dock query or selection
+    // is retained underneath it. Forward text and key phases to its endpoint.
+    if dock.rect.is_some_and(|rect| rect.workspace_modal)
+        && matches!(message, ClientMessage::Key(_) | ClientMessage::Paste(_))
+    {
+        return Ok(false);
+    }
+    if dock.navigation.is_some() && dock.focus_seen {
+        if let ClientMessage::Paste(text) = message {
+            if dock.workspace_search.editing() {
+                dock.workspace_search.append(text);
+                let rows = visible_dock_rows(machines, active, dock);
+                locate_shell_search(dock, &rows, true, true);
+                dock.dirty = true;
+                paint_dock(terminal, dock, machines, active, &mut None, false)?;
+                return Ok(true);
+            }
+            if dock.workspace_query.editing() {
+                dock.workspace_query.append(text);
+                let rows = visible_dock_rows(machines, active, dock);
+                remember_dock_selection(dock, &rows);
+                dock.dirty = true;
+                paint_dock(terminal, dock, machines, active, &mut None, false)?;
+                return Ok(true);
+            }
+            return Ok(true);
+        }
+    }
+    if let (Some(_index), ClientMessage::Key(key), Some(rect)) =
         (dock.navigation, message, dock.rect)
     {
-        if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
-            // Let the configured prefix and direct chords reach native input.
-            dock.navigation = None;
-            dock.focus_seen = false;
-            return Ok(false);
+        if dock.workspace_search.editing() {
+            let query_key = dock_query_consumes(key);
+            if query_key {
+                match crate::app::dock_filter::edit_query(&mut dock.workspace_search, key) {
+                    crate::app::dock_filter::QueryEdit::Updated => {
+                        let rows = visible_dock_rows(machines, active, dock);
+                        locate_shell_search(dock, &rows, true, true);
+                    }
+                    crate::app::dock_filter::QueryEdit::Canceled => {
+                        let rows = visible_dock_rows(machines, active, dock);
+                        restore_canceled_shell_search(dock, &rows);
+                    }
+                    crate::app::dock_filter::QueryEdit::Committed
+                    | crate::app::dock_filter::QueryEdit::Ignored => {}
+                }
+                dock.dirty = true;
+                paint_dock(terminal, dock, machines, active, &mut None, false)?;
+                return Ok(true);
+            }
         }
-        if !rect.workspace_modal && key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        if dock.workspace_query.editing() {
+            let query_key = dock_query_consumes(key);
+            if query_key {
+                if !matches!(
+                    crate::app::dock_filter::edit_query(&mut dock.workspace_query, key),
+                    crate::app::dock_filter::QueryEdit::Ignored
+                ) {
+                    let rows = visible_dock_rows(machines, active, dock);
+                    remember_dock_selection(dock, &rows);
+                    dock.dirty = true;
+                    paint_dock(terminal, dock, machines, active, &mut None, false)?;
+                }
+                return Ok(true);
+            }
+        }
+        if key.kind != KeyEventKind::Repeat && crate::app::dock_filter::is_list_search_key(key) {
+            dock.search_origin = dock.selected_hit.clone();
+            dock.search_origin_id = dock.selected_workspace_id.clone();
+            dock.search_miss = false;
+            dock.workspace_search.begin();
+            dock.dirty = true;
+            paint_dock(terminal, dock, machines, active, &mut None, false)?;
+            return Ok(true);
+        }
+        if key.kind != KeyEventKind::Repeat && crate::app::dock_filter::is_list_filter_key(key) {
+            dock.workspace_query.begin();
+            dock.dirty = true;
+            paint_dock(terminal, dock, machines, active, &mut None, false)?;
+            return Ok(true);
+        }
+        if key.code == KeyCode::Esc && dock.workspace_search.active() {
+            dock.workspace_search.clear_committed();
+            dock.search_miss = false;
+            dock.dirty = true;
+            paint_dock(terminal, dock, machines, active, &mut None, false)?;
+            return Ok(true);
+        }
+        if key.code == KeyCode::Esc && dock.workspace_query.active() {
+            dock.workspace_query.clear_committed();
             let rows = visible_dock_rows(machines, active, dock);
+            remember_dock_selection(dock, &rows);
+            dock.dirty = true;
+            paint_dock(terminal, dock, machines, active, &mut None, false)?;
+            return Ok(true);
+        }
+        if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            let rows = visible_dock_rows(machines, active, dock);
+            remember_dock_selection(dock, &rows);
+            let index = dock.navigation.unwrap_or(0);
             let end = rows.len().saturating_sub(1);
             let next = match key.code {
                 KeyCode::Up | KeyCode::Char('k') => Some(index.saturating_sub(1)),
@@ -2587,8 +3073,20 @@ fn handle_dock_input(
                 ),
                 _ => None,
             };
+            if dock.workspace_search.active() {
+                if let Some(forward) = crate::app::dock_filter::search_step_key(key) {
+                    locate_shell_search(dock, &rows, forward, false);
+                    dock.navigation_reveal = true;
+                    dock.dirty = true;
+                    paint_dock(terminal, dock, machines, active, &mut None, false)?;
+                    return Ok(true);
+                }
+            }
             if let Some(next) = next {
                 dock.navigation = Some(next);
+                dock.selected_hit = rows.get(next).map(dock_row_hit);
+                dock.selected_workspace_id = rows.get(next).and_then(shell_row_identity);
+                dock.activation_blocked = false;
                 dock.navigation_reveal = true;
                 dock.dirty = true;
                 paint_dock(terminal, dock, machines, active, &mut None, false)?;
@@ -2603,9 +3101,19 @@ fn handle_dock_input(
                 key.code,
                 KeyCode::Enter | KeyCode::Char('a') | KeyCode::Left | KeyCode::Right
             ) {
+                if dock.activation_blocked
+                    && matches!(key.code, KeyCode::Enter | KeyCode::Char('a'))
+                {
+                    return Ok(true);
+                }
                 let Some(target) = rows.get(index.min(end)).map(dock_row_hit) else {
                     return Ok(true);
                 };
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('a'))
+                    && dock.selected_hit.as_ref().is_some_and(|hit| hit != &target)
+                {
+                    return Ok(true);
+                }
                 if matches!(key.code, KeyCode::Left | KeyCode::Right) {
                     let collapsed = key.code == KeyCode::Left;
                     match &target {
@@ -2669,14 +3177,17 @@ fn handle_dock_input(
             }
             return Ok(true);
         }
+        // Let the configured prefix and direct chords reach native input.
+        dock.workspace_search.commit();
+        dock.workspace_query.commit();
+        dock.navigation = None;
+        dock.focus_seen = false;
+        return Ok(false);
     }
     // Navigation stays server-owned. Only translate the native menu anchor
     // into the projected row's position; never interpret keys in a modal.
     if let ClientMessage::Key(key) = message {
-        if key.code == KeyCode::Char('a')
-            && key.modifiers.is_empty()
-            && dock.rect.is_some_and(|rect| !rect.workspace_modal)
-        {
+        if key.code == KeyCode::Char('a') && key.modifiers.is_empty() && dock.rect.is_some() {
             for (hit, area) in &dock.hits {
                 if let Some((endpoint, workspace_id)) = workspace_hit_target(hit, dock, machines) {
                     let workspaces = match &endpoint {
@@ -2721,6 +3232,16 @@ fn handle_dock_input(
     }
     let point = (mouse.column, mouse.row).into();
     let dock_area = Rect::new(rect.x, rect.y, rect.width, rect.height);
+    // A non-modal overlay (such as a toast) only blocks the cells it covers.
+    if rect
+        .overlay
+        .is_some_and(|overlay| overlay.contains(mouse.column, mouse.row))
+    {
+        if matches!(mouse.kind, MouseEventKind::Moved) && dock.hover.take().is_some() {
+            dock.dirty = true;
+        }
+        return Ok(false);
+    }
     if matches!(mouse.kind, MouseEventKind::Moved) {
         let hover = dock
             .hits
@@ -2752,14 +3273,21 @@ fn handle_dock_input(
         dock.dirty = true;
         return Ok(true);
     }
-    // A server-owned popup may overlap the appended endpoint rows. Its pixels
-    // and input remain authoritative; only unobscured endpoint cells belong to
-    // this client-side hit layer.
-    if rect
-        .overlay
-        .is_some_and(|overlay| shell_block_contains(overlay, mouse.column, mouse.row))
-    {
-        return Ok(false);
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+        let point = (mouse.column, mouse.row).into();
+        if dock.clear_rect.is_some_and(|rect| rect.contains(point)) {
+            if dock.clear_is_search {
+                dock.workspace_search.clear_committed();
+                dock.search_miss = false;
+                dock.dirty = true;
+                return Ok(true);
+            }
+            dock.workspace_query.clear_committed();
+            let rows = visible_dock_rows(machines, active, dock);
+            remember_dock_selection(dock, &rows);
+            dock.dirty = true;
+            return Ok(true);
+        }
     }
     let hit = dock
         .hits
@@ -3009,6 +3537,31 @@ fn machine_can_disconnect(state: &MachineState) -> bool {
         state,
         MachineState::Online | MachineState::Connecting { .. } | MachineState::Reconnecting { .. }
     )
+}
+
+fn retry_link_now(runtime: &mut SessionRuntime) {
+    stop_link(runtime);
+    runtime.state = MachineState::Reconnecting { at: Instant::now() };
+    runtime.backoff = Duration::from_secs(1);
+    runtime.handshake_failures = 0;
+}
+
+/// An explicit Connect of a profile that was already enabled saves it
+/// unchanged, so the catalog refresh keeps its runtime: one parked in
+/// Attention (it gave up while the remote server restarted) or Disabled (by
+/// Disconnect) has to be retried here or the click does nothing. A profile
+/// that was saved disabled changes, so the refresh replaces it instead.
+fn revive_enabled_machine(machines: &mut HashMap<String, MachineRuntime>, id: &str) {
+    if let Some(machine) = machines.get_mut(id) {
+        if machine.profile.enabled
+            && matches!(
+                machine.runtime.state,
+                MachineState::Attention(_) | MachineState::Disabled
+            )
+        {
+            retry_link_now(&mut machine.runtime);
+        }
+    }
 }
 
 fn disconnect_machine_runtime(runtime: &mut SessionRuntime) {
@@ -3478,7 +4031,7 @@ fn visible_dock_rows(
     active: &Endpoint,
     dock: &DockState,
 ) -> Vec<MachineDockRow> {
-    machine_dock_rows(machines, active, &dock.local_workspaces)
+    let rows = machine_dock_rows(machines, active, &dock.local_workspaces)
         .into_iter()
         .filter(|row| match row {
             MachineDockRow::LocalWorkspace(_) => !dock.local_collapsed,
@@ -3487,7 +4040,177 @@ fn visible_dock_rows(
             }
             _ => true,
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if !dock.workspace_query.active() {
+        return rows;
+    }
+    filter_shell_workspace_rows(rows, &dock.workspace_query.fuzzy())
+}
+
+fn filter_shell_workspace_rows(
+    rows: Vec<MachineDockRow>,
+    query: &crate::search::FuzzyQuery,
+) -> Vec<MachineDockRow> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut index = 0;
+    while index < rows.len() {
+        if !matches!(
+            rows[index],
+            MachineDockRow::LocalWorkspace(_) | MachineDockRow::RemoteWorkspace(_, _)
+        ) {
+            out.push(rows[index].clone());
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let remote = match &rows[index] {
+            MachineDockRow::RemoteWorkspace(endpoint, _) => Some(endpoint.clone()),
+            _ => None,
+        };
+        index += 1;
+        while index < rows.len() && same_workspace_run(&rows[index], remote.as_ref()) {
+            index += 1;
+        }
+        let group = &rows[start..index];
+        let order: Vec<(usize, bool)> = group
+            .iter()
+            .enumerate()
+            .map(|(offset, row)| (offset, shell_row_nested(row)))
+            .collect();
+        for (offset, _) in crate::search::project_workspace_order(&order, |offset| {
+            shell_row_workspace(&group[offset])
+                .is_some_and(|workspace| shell_workspace_matches(query, workspace))
+        }) {
+            out.push(group[offset].clone());
+        }
+    }
+    out
+}
+
+fn same_workspace_run(row: &MachineDockRow, remote: Option<&Endpoint>) -> bool {
+    match (row, remote) {
+        (MachineDockRow::LocalWorkspace(_), None) => true,
+        (MachineDockRow::RemoteWorkspace(endpoint, _), Some(expected)) => endpoint == expected,
+        _ => false,
+    }
+}
+
+fn shell_row_workspace(row: &MachineDockRow) -> Option<&protocol::ShellWorkspace> {
+    match row {
+        MachineDockRow::LocalWorkspace(workspace)
+        | MachineDockRow::RemoteWorkspace(_, workspace) => Some(workspace),
+        _ => None,
+    }
+}
+
+fn shell_row_nested(row: &MachineDockRow) -> bool {
+    shell_row_workspace(row).is_some_and(|workspace| workspace.nested)
+}
+
+fn shell_workspace_matches(
+    query: &crate::search::FuzzyQuery,
+    workspace: &protocol::ShellWorkspace,
+) -> bool {
+    crate::search::prepared_workspace_hit(
+        query,
+        &workspace.name,
+        &workspace.cwd,
+        workspace.branch.as_deref(),
+    )
+}
+
+fn locate_shell_search(
+    dock: &mut DockState,
+    rows: &[MachineDockRow],
+    forward: bool,
+    inclusive: bool,
+) {
+    if !dock.workspace_search.active() {
+        dock.search_miss = false;
+        return;
+    }
+    let query = dock.workspace_search.fuzzy();
+    let cursor = dock.navigation.unwrap_or(0);
+    let found =
+        crate::search::locate_match(rows.len(), cursor, forward, inclusive, |index| match &rows
+            [index]
+        {
+            MachineDockRow::LocalWorkspace(workspace)
+            | MachineDockRow::RemoteWorkspace(_, workspace) => {
+                shell_workspace_matches(&query, workspace)
+            }
+            _ => false,
+        });
+    if let Some(index) = found {
+        dock.navigation = Some(index);
+        dock.selected_hit = Some(dock_row_hit(&rows[index]));
+        dock.selected_workspace_id = shell_row_identity(&rows[index]);
+        dock.activation_blocked = false;
+        dock.navigation_reveal = true;
+        dock.search_miss = false;
+    } else {
+        dock.search_miss = true;
+    }
+}
+
+fn shell_row_identity(row: &MachineDockRow) -> Option<String> {
+    match row {
+        MachineDockRow::LocalWorkspace(ws) => Some(format!("local:{}", ws.id)),
+        MachineDockRow::RemoteWorkspace(endpoint, ws) => Some(format!("{endpoint:?}:{}", ws.id)),
+        _ => None,
+    }
+}
+
+fn restore_canceled_shell_search(dock: &mut DockState, rows: &[MachineDockRow]) {
+    dock.selected_hit = dock.search_origin.clone();
+    dock.selected_workspace_id = dock.search_origin_id.clone();
+    dock.search_miss = false;
+    remember_dock_selection(dock, rows);
+    if !dock.activation_blocked {
+        dock.navigation_reveal = true;
+    }
+}
+
+fn remember_dock_selection(dock: &mut DockState, rows: &[MachineDockRow]) {
+    if rows.is_empty() {
+        dock.navigation = Some(0);
+        dock.selected_hit = None;
+        return;
+    }
+    if let Some(hit) = dock.selected_hit.clone() {
+        if let Some(index) = rows.iter().position(|row| {
+            dock.selected_workspace_id.as_ref().map_or_else(
+                || dock_row_hit(row) == hit,
+                |id| shell_row_identity(row).as_ref() == Some(id),
+            )
+        }) {
+            dock.navigation = Some(index);
+            dock.selected_hit = Some(dock_row_hit(&rows[index]));
+            dock.selected_workspace_id = shell_row_identity(&rows[index]);
+            dock.activation_blocked = false;
+            return;
+        }
+        dock.selected_hit = None;
+        dock.activation_blocked = true;
+        dock.navigation = Some(dock.navigation.unwrap_or(0).min(rows.len() - 1));
+        return;
+    }
+    if let Some(id) = dock.selected_workspace_id.clone() {
+        if let Some(index) = rows
+            .iter()
+            .position(|row| shell_row_identity(row).as_ref() == Some(&id))
+        {
+            dock.navigation = Some(index);
+            dock.selected_hit = Some(dock_row_hit(&rows[index]));
+            dock.activation_blocked = false;
+            return;
+        }
+        dock.activation_blocked = true;
+        dock.navigation = Some(dock.navigation.unwrap_or(0).min(rows.len() - 1));
+        return;
+    }
+    let index = dock.navigation.unwrap_or(0).min(rows.len() - 1);
+    dock.navigation = Some(index);
 }
 
 fn dock_row_height(row: &MachineDockRow, paths: bool) -> u16 {
@@ -3733,6 +4456,7 @@ fn refresh_catalog(
             dock.local_workspaces.len(),
             dock.sidebars.as_ref(),
             local_writer,
+            &dock.host_colors,
         )?;
     }
     let rows = projected_dock_row_count(machines, &Endpoint::Local, 0);
@@ -3793,6 +4517,7 @@ fn try_open_pending_endpoint(
                 dock.local_workspaces.len(),
                 dock.sidebars.as_ref(),
                 local_writer,
+                &dock.host_colors,
             )?;
             *pending = None;
             dock.dirty = true;
@@ -3833,34 +4558,123 @@ fn close_selector(
     dock.machine_form_backdrop_pending = false;
     dock.machine_popup = None;
     dock.dirty = true;
-    // Frames received beneath the client-owned selector were intentionally not
-    // painted. Re-entering Active through Prepared invalidates the server-side
-    // baseline and guarantees one complete frame before later diffs.
-    let restored = (|| {
-        send_interest(active, SurfaceInterest::Prepared, machines, local_writer)?;
-        if let Ok((cols, rows)) = crossterm::terminal::size() {
-            send_surface(
-                active,
-                &super::client::resize_message(cols, rows),
+    // Ignore queued old frames and diffs until the selected endpoint supplies
+    // a fresh ticketed complete surface. The existing server one-frame gate
+    // retries this request under backpressure; no pixel/frame clone is replayed.
+    // Preserve an already prepared user switch instead of switching back.
+    if dock.modal_restore.can_start(candidate.as_ref()) {
+        let size = match dock.modal_restore.viewport() {
+            Some(size) => size,
+            None => crossterm::terminal::size()?,
+        };
+        if let Err(error) =
+            request_modal_restore(dock, active, candidate, machines, local_writer, size)
+        {
+            if matches!(active, Endpoint::Local) {
+                return Err(error);
+            }
+            dock.warning = Some("active machine connection lost".to_string());
+            request_switch(
+                Endpoint::Local,
+                candidate,
                 machines,
+                dock.local_workspaces.len(),
+                dock.sidebars.as_ref(),
                 local_writer,
+                &dock.host_colors,
             )?;
         }
-        send_interest(active, SurfaceInterest::Active, machines, local_writer)
-    })();
-    if let Err(error) = restored {
-        if matches!(active, Endpoint::Local) {
-            return Err(error);
-        }
-        dock.warning = Some("active machine connection lost".to_string());
-        request_switch(
-            Endpoint::Local,
-            candidate,
-            machines,
-            dock.local_workspaces.len(),
-            dock.sidebars.as_ref(),
-            local_writer,
-        )?;
+    }
+    Ok(())
+}
+
+/// Forward every restoring Resize's pixel pair, even when its cell counts
+/// already match. Queue failure uses the same input rollback and visual fence
+/// as failed preparation; it must not trigger a ticket or ordinary Resize.
+fn forward_restore_pixels(
+    dock: &mut DockState,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    (cell_width_px, cell_height_px): (u16, u16),
+    mut send: impl FnMut(&ClientMessage) -> Result<()>,
+) -> Result<bool> {
+    if send(&ClientMessage::CellPixels {
+        cell_width_px,
+        cell_height_px,
+    })
+    .is_err()
+    {
+        dock.warning = Some("surface restoration failed".into());
+        cancel_preparation(candidate, active, dock, |_, interest| {
+            send(&ClientMessage::SurfaceInterest(interest))
+        })?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// A modal restore is not a user endpoint switch. Refresh only its ticket and
+/// viewport; preserve its original deadline across resize bursts and never
+/// suspend the endpoint that still owns input. Install the fence before writes.
+fn request_modal_restore(
+    dock: &mut DockState,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    machines: &HashMap<String, MachineRuntime>,
+    writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    (cols, rows): (u16, u16),
+) -> Result<()> {
+    if candidate
+        .as_ref()
+        .is_some_and(|pending| pending.endpoint != *active)
+    {
+        return Ok(());
+    }
+    let boot_id = match active {
+        Endpoint::Local => None,
+        Endpoint::Remote {
+            machine_id,
+            session,
+        } => machines
+            .get(machine_id)
+            .and_then(|m| m.endpoint(session))
+            .and_then(|r| r.boot_id),
+    };
+    modal_restore_with_send(dock, active, candidate, boot_id, (cols, rows), |message| {
+        send_surface(active, message, machines, writer)
+    })
+}
+
+/// Narrow transport seam: deterministic queue rejection tests exercise the
+/// exact production fence and input-rollback path without a remote process.
+fn modal_restore_with_send(
+    dock: &mut DockState,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    boot_id: Option<u64>,
+    (cols, rows): (u16, u16),
+    mut send: impl FnMut(&ClientMessage) -> Result<()>,
+) -> Result<()> {
+    let previous = candidate.take();
+    let ticket = next_connection_generation();
+    *candidate = Some(SurfaceCandidate {
+        ticket,
+        endpoint: active.clone(),
+        welcomed: true,
+        ready: true,
+        shell_dock: previous.as_ref().and_then(|p| p.shell_dock),
+        boot_id: previous.as_ref().map_or(boot_id, |pending| pending.boot_id),
+        deadline: previous.map_or_else(|| Instant::now() + SURFACE_PREPARE_TIMEOUT, |p| p.deadline),
+    });
+    dock.modal_restore.begin(ticket, (cols, rows));
+    let sent = send(&ClientMessage::PrepareSurface { ticket, cols, rows });
+    if sent.is_err() {
+        dock.warning = Some("surface restoration failed".into());
+        // Best effort is insufficient for restoring input: propagate a second
+        // send failure so normal transport failure handling can disconnect.
+        cancel_preparation(candidate, active, dock, |_, interest| {
+            send(&ClientMessage::SurfaceInterest(interest))
+        })?;
     }
     Ok(())
 }
@@ -3898,7 +4712,7 @@ fn owner_local_session_switch(
 fn request_user_switch(
     endpoint: Endpoint,
     dock: &mut DockState,
-    _active: &Endpoint,
+    active: &Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     pending_endpoint: &mut Option<Endpoint>,
     machines: &mut HashMap<String, MachineRuntime>,
@@ -3930,12 +4744,7 @@ fn request_user_switch(
                 MachineState::Reconnecting { .. } => {
                     runtime.state = MachineState::Reconnecting { at: Instant::now() };
                 }
-                MachineState::Attention(_) => {
-                    stop_link(runtime);
-                    runtime.state = MachineState::Reconnecting { at: Instant::now() };
-                    runtime.backoff = Duration::from_secs(1);
-                    runtime.handshake_failures = 0;
-                }
+                MachineState::Attention(_) => retry_link_now(runtime),
                 MachineState::Online => unreachable!(),
             }
             *pending_endpoint = Some(endpoint.clone());
@@ -3951,6 +4760,11 @@ fn request_user_switch(
         }
     }
     dock.warning = None;
+    if dock.modal_restore.owns(candidate.as_ref(), active) {
+        cancel_preparation(candidate, active, dock, |endpoint, interest| {
+            send_interest(endpoint, interest, machines, local_writer)
+        })?;
+    }
     request_switch(
         endpoint,
         candidate,
@@ -3958,6 +4772,7 @@ fn request_user_switch(
         dock.local_workspaces.len(),
         dock.sidebars.as_ref(),
         local_writer,
+        &dock.host_colors,
     )?;
     Ok(true)
 }
@@ -3969,6 +4784,33 @@ fn request_switch(
     local_workspace_count: usize,
     sidebars: Option<&protocol::ShellSidebars>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    host_colors: &Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
+) -> Result<()> {
+    request_switch_at_size(
+        endpoint,
+        candidate,
+        machines,
+        local_workspace_count,
+        sidebars,
+        local_writer,
+        host_colors,
+        crossterm::terminal::size()?,
+    )
+}
+
+/// Prepare an exact viewport using the existing ticket fence. Client-owned
+/// modals pass their last rendered/current resize geometry rather than replaying
+/// an obsolete cached frame or accepting an untagged queued server frame.
+#[allow(clippy::too_many_arguments)]
+fn request_switch_at_size(
+    endpoint: Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    machines: &HashMap<String, MachineRuntime>,
+    local_workspace_count: usize,
+    sidebars: Option<&protocol::ShellSidebars>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    host_colors: &Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
+    (cols, rows): (u16, u16),
 ) -> Result<()> {
     if let Some(previous) = candidate.take() {
         let _ = send_interest(
@@ -3987,13 +4829,11 @@ fn request_switch(
                 local_writer,
                 &ClientMessage::ShellDockLayout(dock_layout(&endpoint, machines, 0)),
             )?;
-            send_local(
-                local_writer,
-                &ClientMessage::SurfaceInterest(SurfaceInterest::Prepared),
-            )?;
-            if let Ok((cols, rows)) = crossterm::terminal::size() {
-                send_local(local_writer, &super::client::resize_message(cols, rows))?;
+            let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
+            for message in prepare_surface_messages(&colors, super::client::graphics_supported()) {
+                send_local(local_writer, &message)?;
             }
+            send_local(local_writer, &super::client::resize_message(cols, rows))?;
             *candidate = Some(SurfaceCandidate {
                 ticket: next_connection_generation(),
                 endpoint,
@@ -4027,10 +4867,11 @@ fn request_switch(
                 machines,
                 local_workspace_count,
             )))?;
-            control.send(&ClientMessage::SurfaceInterest(SurfaceInterest::Prepared))?;
-            if let Ok((cols, rows)) = crossterm::terminal::size() {
-                control.send(&super::client::resize_message(cols, rows))?;
+            let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
+            for message in prepare_surface_messages(&colors, super::client::graphics_supported()) {
+                control.send(&message)?;
             }
+            control.send(&super::client::resize_message(cols, rows))?;
             *candidate = Some(SurfaceCandidate {
                 ticket: next_connection_generation(),
                 endpoint,
@@ -4043,7 +4884,6 @@ fn request_switch(
         }
     }
     if let Some(candidate) = candidate.as_ref() {
-        let (cols, rows) = crossterm::terminal::size()?;
         send_surface(
             &candidate.endpoint,
             &ClientMessage::PrepareSurface {
@@ -4064,8 +4904,14 @@ fn commit_candidate(
     candidate: &mut Option<SurfaceCandidate>,
     machines: &HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    host_colors: &Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
 ) -> Result<()> {
-    send_interest(&endpoint, SurfaceInterest::Active, machines, local_writer)?;
+    // Store the latest host colors before Active, so the server applies this
+    // display's cache instead of a focus reply it may suppress as unchanged.
+    let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
+    for message in activate_surface_messages(&colors, super::client::graphics_supported()) {
+        send_surface(&endpoint, &message, machines, local_writer)?;
+    }
     // Once a complete candidate frame is valid, suspend the previous direct
     // endpoint. Its SSH connection remains alive without rendering or input.
     if *active != endpoint {
@@ -4094,6 +4940,76 @@ fn send_surface(
             .ok_or_else(|| anyhow!("remote session connection is unavailable"))?
             .send(message),
     }
+}
+
+fn remote_probe_preface(
+    interest: SurfaceInterest,
+    colors: Option<crate::terminal::theme_probe::TerminalColors>,
+) -> [ClientMessage; 2] {
+    [
+        ClientMessage::SurfaceInterest(interest),
+        ClientMessage::TerminalColors(colors),
+    ]
+}
+
+fn prepare_surface_messages(
+    colors: &Option<crate::terminal::theme_probe::TerminalColors>,
+    graphics_supported: bool,
+) -> [ClientMessage; 3] {
+    [
+        ClientMessage::SurfaceInterest(SurfaceInterest::Prepared),
+        ClientMessage::TerminalColors(colors.clone()),
+        ClientMessage::HostGraphics {
+            supported: graphics_supported,
+        },
+    ]
+}
+
+fn activate_surface_messages(
+    colors: &Option<crate::terminal::theme_probe::TerminalColors>,
+    graphics_supported: bool,
+) -> [ClientMessage; 3] {
+    [
+        ClientMessage::TerminalColors(colors.clone()),
+        ClientMessage::HostGraphics {
+            supported: graphics_supported,
+        },
+        ClientMessage::SurfaceInterest(SurfaceInterest::Active),
+    ]
+}
+
+/// Give every connected session this display's graphics answer. A dropped
+/// remote does not disconnect the local session.
+fn deliver_host_graphics(
+    supported: bool,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+) -> Result<()> {
+    let message = ClientMessage::HostGraphics { supported };
+    send_local(local_writer, &message)?;
+    for (machine_id, machine) in machines {
+        let session = machine.session();
+        let runtime = &machine.runtime;
+        if !matches!(runtime.state, MachineState::Online)
+            || runtime.control.is_none()
+            || runtime.generation == 0
+        {
+            continue;
+        }
+        // The map owns only the currently selected session for each machine;
+        // send_surface resolves it again, so a replacement cannot receive a
+        // stale answer after this snapshot.
+        let _ = send_surface(
+            &Endpoint::Remote {
+                machine_id: machine_id.clone(),
+                session,
+            },
+            &message,
+            machines,
+            local_writer,
+        );
+    }
+    Ok(())
 }
 
 fn send_interest(
@@ -4130,14 +5046,19 @@ fn stop_link(endpoint: &mut SessionRuntime) {
     }
 }
 
-fn paint_dock(
-    terminal: &mut DefaultTerminal,
+fn paint_dock<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    terminal: &mut ratatui::Terminal<B>,
     dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     active: &Endpoint,
     cursor: &mut Option<(u16, u16)>,
     cursor_visible: bool,
 ) -> Result<()> {
+    if dock.overlay_open() {
+        let size = terminal.size()?;
+        dock.modal_restore.note_viewport((size.width, size.height));
+        dock.host_placements.hide(terminal.backend_mut())?;
+    }
     paint_dock_content(terminal, dock, machines, active, cursor, cursor_visible)?;
     paint_owner_session_button(terminal, dock, active, cursor, cursor_visible)
 }
@@ -4146,8 +5067,8 @@ fn paint_dock(
 /// endpoint heading or workspace, the scrollbar, and any open machine form.
 /// Workspace rows reuse the server's native row renderer; endpoint headings
 /// are painted here and recorded in `dock.hits` for mouse handling.
-fn paint_dock_content(
-    terminal: &mut DefaultTerminal,
+fn paint_dock_content<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    terminal: &mut ratatui::Terminal<B>,
     dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     active: &Endpoint,
@@ -4221,13 +5142,71 @@ fn paint_dock_content(
         );
         dock.hits.push((DockHit::AddWorkspace, add));
     }
-    let list_height = rect.height.saturating_sub(crate::ui::DOCK_HEADER_ROWS);
+    let search_line = dock.workspace_search.editing()
+        || (dock.workspace_search.active() && !dock.workspace_query.editing());
+    let filter_line =
+        !search_line && (dock.workspace_query.editing() || dock.workspace_query.active());
+    let show_query = rect.height > crate::ui::DOCK_HEADER_ROWS && (search_line || filter_line);
+    dock.clear_rect = None;
+    dock.clear_is_search = search_line;
+    if show_query {
+        let status = if search_line && dock.search_miss {
+            format!(" {}", dock.no_matches_label)
+        } else {
+            String::new()
+        };
+        let label = if search_line {
+            crate::search::query_label("/", dock.workspace_search.text(), &status)
+        } else {
+            crate::search::query_label("\\", dock.workspace_query.text(), "")
+        };
+        write_endpoint_text(
+            &mut cells,
+            geometry,
+            crate::ui::DOCK_HEADER_ROWS,
+            2,
+            &label,
+            StyleSpec {
+                fg: protocol::unpack(style.active_fg),
+                bg: None,
+                bold: false,
+            },
+        );
+        let clear_width = (crate::ui::display_width(dock.clear_label) as u16).saturating_add(2);
+        if rect.width >= clear_width.saturating_add(4) {
+            let clear = Rect::new(
+                rect.x + rect.width.saturating_sub(clear_width.saturating_add(2)),
+                rect.y + crate::ui::DOCK_HEADER_ROWS,
+                clear_width,
+                1,
+            );
+            write_endpoint_text(
+                &mut cells,
+                geometry,
+                crate::ui::DOCK_HEADER_ROWS,
+                rect.width.saturating_sub(clear_width.saturating_add(2)),
+                dock.clear_label,
+                StyleSpec {
+                    fg: protocol::unpack(style.active_fg),
+                    bg: Some(protocol::unpack(style.active_bg)),
+                    bold: false,
+                },
+            );
+            dock.clear_rect = Some(clear);
+        }
+    }
+    let list_height = rect
+        .height
+        .saturating_sub(crate::ui::DOCK_HEADER_ROWS + u16::from(show_query));
     let rows = visible_dock_rows(machines, active, dock);
+    if dock.navigation.is_some() {
+        remember_dock_selection(dock, &rows);
+    }
     reveal_workspace(&rows, active, dock, list_height, rect.show_paths);
     dock.scroll = dock
         .scroll
         .min(dock_max_scroll(&rows, list_height, rect.show_paths));
-    let mut next_row = crate::ui::DOCK_HEADER_ROWS;
+    let mut next_row = crate::ui::DOCK_HEADER_ROWS + u16::from(show_query);
     let total_rows = rows.len();
     let mut visible_rows = 0;
     for (row_index, projected) in rows.into_iter().enumerate().skip(dock.scroll) {
@@ -4354,7 +5333,8 @@ fn paint_dock_content(
                 )
             }
         };
-        let hovered = dock.hover.as_ref() == Some(&hit) || dock.navigation == Some(row_index);
+        let hovered = dock.hover.as_ref() == Some(&hit)
+            || (!dock.activation_blocked && dock.navigation == Some(row_index));
         if selected || hovered {
             let bg = protocol::unpack(if selected {
                 style.active_bg
@@ -4464,7 +5444,7 @@ fn paint_dock_content(
                 cell.set_bg(dim_bg);
             }
         }
-        cells.retain(|(x, y, _)| !shell_block_contains(overlay, *x, *y));
+        cells.retain(|(x, y, _)| !overlay.contains(*x, *y));
     }
     super::client::sync_begin();
     super::client::paint(terminal, &cells, *cursor, cursor_visible, false, cursor)?;
@@ -4477,8 +5457,10 @@ fn paint_dock_content(
     }
 }
 
-fn paint_owner_session_button(
-    terminal: &mut DefaultTerminal,
+fn paint_owner_session_button<
+    B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write,
+>(
+    terminal: &mut ratatui::Terminal<B>,
     dock: &DockState,
     active: &Endpoint,
     cursor: &mut Option<(u16, u16)>,
@@ -4617,8 +5599,8 @@ fn resized_workspace_width(drag: protocol::ShellResize, column: u16) -> u16 {
     )
 }
 
-fn paint_machine_popup(
-    terminal: &mut DefaultTerminal,
+fn paint_machine_popup<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    terminal: &mut ratatui::Terminal<B>,
     dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     cursor: &mut Option<(u16, u16)>,
@@ -4850,8 +5832,8 @@ fn machine_form_label_x(label: &str, label_width: u16) -> u16 {
     2u16.saturating_add(label_width.saturating_sub(display_columns(label)))
 }
 
-fn paint_machine_form(
-    terminal: &mut DefaultTerminal,
+fn paint_machine_form<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    terminal: &mut ratatui::Terminal<B>,
     dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     cursor: &mut Option<(u16, u16)>,
@@ -5498,8 +6480,8 @@ fn write_endpoint_text(
     }
 }
 
-fn paint_selector(
-    terminal: &mut DefaultTerminal,
+fn paint_selector<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    terminal: &mut ratatui::Terminal<B>,
     dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     active: &Endpoint,
@@ -5745,17 +6727,25 @@ fn client_repeat_allowed(key: KeyEvent, dock: &DockState) -> bool {
     let navigation_open = dock.selector_open
         || dock.navigation.is_some()
         || matches!(dock.machine_popup, Some(MachinePopup::Menu { .. }));
-    navigation_open
-        && matches!(
-            key.code,
-            KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Char('j' | 'k' | 'g' | 'G')
-        )
+    if !navigation_open {
+        return false;
+    }
+    if matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('j' | 'k' | 'g' | 'G')
+    ) {
+        return true;
+    }
+    let editing = dock.workspace_search.editing() || dock.workspace_query.editing();
+    editing
+        && (key.code == KeyCode::Backspace
+            || crate::app::dock_filter::query_text_char(&key).is_some())
 }
 
 #[cfg(test)]
@@ -5780,13 +6770,162 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_reader_keeps_colors_consumed_before_the_probe_deadline() {
+        let mut partial = crate::terminal::theme_probe::ColorAccumulator::default();
+        partial.push_sequence(b"\x1b]10;rgb:aa/bb/cc\x07");
+        let probe = crate::terminal::theme_probe::ProbeResult {
+            colors: None,
+            pending: Vec::new(),
+            partial: partial.clone(),
+        };
+        let mut retained = local_reader_partial(&probe);
+        retained.push_sequence(b"\x1b]11;rgb:01/02/03\x07");
+        let colors = retained
+            .complete()
+            .expect("foreground retained from the probe completes the late background");
+        assert_eq!(colors.fg, [0xaa, 0xbb, 0xcc]);
+        assert_eq!(colors.bg, [0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn background_probe_preface_sets_interest_before_colors() {
+        let colors = crate::terminal::theme_probe::TerminalColors {
+            fg: [1, 2, 3],
+            bg: [4, 5, 6],
+            palette: [[0; 3]; 16],
+            palette_mask: 0,
+        };
+        for interest in [SurfaceInterest::Prepared, SurfaceInterest::Suspended] {
+            let messages = remote_probe_preface(interest, Some(colors.clone()));
+            assert!(
+                matches!(messages[0], ClientMessage::SurfaceInterest(seen) if seen == interest)
+            );
+            assert!(matches!(
+                &messages[1],
+                ClientMessage::TerminalColors(Some(seen)) if seen.bg == [4, 5, 6]
+            ));
+        }
+    }
+
+    #[test]
+    fn background_interest_arrives_before_cached_colors() {
+        let dir =
+            std::env::temp_dir().join(format!("luvus-background-colors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let _ = std::fs::remove_file(&sock);
+        let listener = crate::ipc::transport::bind(&sock).unwrap();
+        let (app_tx, app_rx) = std::sync::mpsc::channel();
+        let terminal_theme = Arc::new(crate::ipc::server::HandshakeProbes::new(true, false));
+        std::thread::spawn(move || {
+            let conn = crate::ipc::transport::incoming(&listener).next().unwrap();
+            crate::ipc::server::handle_client(7, conn, app_tx, terminal_theme);
+        });
+        let mut client = crate::ipc::transport::connect(&sock).unwrap();
+        protocol::write_message(
+            &mut client,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+        let mut reader = std::io::BufReader::new(client.clone());
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(&mut reader).unwrap(),
+            ServerMessage::Welcome { error: None, .. }
+        ));
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(&mut reader).unwrap(),
+            ServerMessage::Ready {
+                probe_terminal: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            protocol::read_message::<_, ServerMessage>(&mut reader).unwrap(),
+            ServerMessage::EndpointIdentity { .. }
+        ));
+        protocol::write_message(
+            &mut client,
+            &ClientMessage::SurfaceInterest(SurfaceInterest::Suspended),
+        )
+        .unwrap();
+        protocol::write_message(
+            &mut client,
+            &ClientMessage::TerminalColors(Some(crate::terminal::theme_probe::TerminalColors {
+                fg: [1, 1, 1],
+                bg: [2, 2, 2],
+                palette: [[0; 3]; 16],
+                palette_mask: 0,
+            })),
+        )
+        .unwrap();
+        let event = app_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background handshake must register without taking the display");
+        match event {
+            crate::event::AppEvent::ClientConnected {
+                interest,
+                colors_known,
+                terminal_colors,
+                ..
+            } => {
+                assert_eq!(interest, SurfaceInterest::Suspended);
+                assert!(colors_known);
+                assert_eq!(terminal_colors.unwrap().bg, [2, 2, 2]);
+            }
+            _ => panic!("background handshake did not register the suspended client"),
+        }
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn local_and_remote_activation_replay_cached_host_colors() {
+        let colors = Some(crate::terminal::theme_probe::TerminalColors {
+            fg: [9, 9, 9],
+            bg: [8, 8, 8],
+            palette: [[0; 3]; 16],
+            palette_mask: 0,
+        });
+        let prepare = prepare_surface_messages(&colors, true);
+        assert!(matches!(
+            prepare[0],
+            ClientMessage::SurfaceInterest(SurfaceInterest::Prepared)
+        ));
+        assert!(
+            matches!(&prepare[1], ClientMessage::TerminalColors(Some(seen)) if seen.bg == [8, 8, 8])
+        );
+        assert!(matches!(
+            prepare[2],
+            ClientMessage::HostGraphics { supported: true }
+        ));
+        let activate = activate_surface_messages(&colors, true);
+        assert!(
+            matches!(&activate[0], ClientMessage::TerminalColors(Some(seen)) if seen.bg == [8, 8, 8])
+        );
+        assert!(matches!(
+            activate[1],
+            ClientMessage::HostGraphics { supported: true }
+        ));
+        assert!(matches!(
+            activate[2],
+            ClientMessage::SurfaceInterest(SurfaceInterest::Active)
+        ));
+    }
+
+    #[test]
     fn local_negotiation_reads_server_identity_before_sending_metadata() {
         // Windows named-pipe flushes wait for the peer to read. The server sends
         // EndpointIdentity after Ready, so a client that writes CellPixels before
         // reading deadlocks with the server and never attaches.
-        for probe_terminal in [false, true] {
+        for (probe_terminal, probe_graphics) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let dir = std::env::temp_dir().join(format!(
-                "luvus-local-negotiation-{}-{probe_terminal}",
+                "luvus-local-negotiation-{}-{probe_terminal}-{probe_graphics}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
@@ -5794,7 +6933,10 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
             let listener = crate::ipc::transport::bind(&sock).unwrap();
             let (app_tx, app_rx) = std::sync::mpsc::channel();
-            let terminal_theme = Arc::new(std::sync::atomic::AtomicBool::new(probe_terminal));
+            let terminal_theme = Arc::new(crate::ipc::server::HandshakeProbes::new(
+                probe_terminal,
+                probe_graphics,
+            ));
             std::thread::spawn(move || {
                 let conn = crate::ipc::transport::incoming(&listener).next().unwrap();
                 crate::ipc::server::handle_client(1, conn, app_tx, terminal_theme);
@@ -5802,14 +6944,22 @@ mod tests {
 
             let client = crate::ipc::transport::connect(&sock).unwrap();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let graphics_probed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let graphics_probe_flag = graphics_probed.clone();
             std::thread::spawn(move || {
                 let mut writer = client.clone();
-                let result = negotiate_local(client, &mut writer, (80, 24), 0, || {
-                    crate::terminal::theme_probe::ProbeResult {
-                        colors: None,
-                        pending: Vec::new(),
-                    }
-                });
+                let result = negotiate_local(
+                    client,
+                    &mut writer,
+                    (80, 24),
+                    0,
+                    crate::terminal::theme_probe::ProbeResult::default,
+                    || {
+                        graphics_probe_flag.store(true, std::sync::atomic::Ordering::Release);
+                        (None, Vec::new())
+                    },
+                    || (None, Vec::new()),
+                );
                 let result = result.map(|_| ()).map_err(|error| error.to_string());
                 // Hand the writer back so the connection stays open while the test waits.
                 let _ = done_tx.send((result, writer));
@@ -5833,6 +6983,12 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("client negotiation must finish");
             assert_eq!(result, Ok(()));
+            assert_eq!(
+                graphics_probed.load(std::sync::atomic::Ordering::Acquire),
+                probe_graphics,
+                "the terminal is asked about graphics only while they are on, \
+                 independently of the palette probe"
+            );
             let _ = std::fs::remove_file(&sock);
             let _ = std::fs::remove_dir(&dir);
         }
@@ -5878,11 +7034,221 @@ mod tests {
             }],
             cursor: None,
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         assert!(frame_diff_intersects_rect(&diff(205, 4), dock));
         assert!(frame_diff_intersects_rect(&diff(195, 10), dock));
         assert!(!frame_diff_intersects_rect(&diff(250, 20), dock));
         assert!(!frame_diff_intersects_rect(&diff(1_500, 20), dock));
+    }
+
+    fn shell_rect(overlay: Option<protocol::ShellDockBlock>, dims: bool) -> ShellDockRect {
+        ShellDockRect {
+            resize: None,
+            session_slot: None,
+            session_button: None,
+            overlay,
+            overlay_dims_background: dims,
+            workspace_focused: false,
+            workspace_modal: overlay.is_some(),
+            x: 0,
+            y: 2,
+            width: 24,
+            height: 12,
+            show_paths: false,
+            normal_fg: 0,
+            secondary_fg: 0,
+            active_fg: 0,
+            active_secondary_fg: 0,
+            active_bg: 0,
+            branch_fg: 0,
+            chrome: protocol::MachineFormTheme {
+                surface: 0,
+                border: 0,
+                text: 0,
+                subtext0: 0,
+                subtext1: 0,
+                accent: 0,
+                accent_text: 0,
+                divider: 0,
+                rule: 0,
+                error: 0,
+            },
+        }
+    }
+
+    fn dark_owner_base() -> Cell {
+        let mut dark = Cell::default();
+        dark.set_bg(Color::Rgb(20, 20, 20));
+        dark
+    }
+
+    #[test]
+    fn frame_diff_resamples_a_light_space_over_the_previous_owner_base() {
+        let dark = dark_owner_base();
+        let mut dock = DockState {
+            rect: Some(shell_rect(None, false)),
+            base: dark.clone(),
+            owner_base: Some(dark),
+            dirty: false,
+            ..Default::default()
+        };
+        let light = Color::Rgb(250, 240, 220);
+        let diff = protocol::FrameDiff {
+            width: 100,
+            height: 30,
+            runs: vec![protocol::DiffRun {
+                start: 2 * 100,
+                fg: protocol::pack(Color::Reset),
+                bg: protocol::pack(light),
+                mods: 0,
+                symbols: vec![" ".to_string()],
+            }],
+            cursor: None,
+            cursor_visible: false,
+            cursor_style: protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
+        };
+        assert!(resample_dock_base_from_diff(&mut dock, &diff, true));
+        assert_eq!(dock.owner_base.as_ref().map(|cell| cell.bg), Some(light));
+        assert_eq!(dock.base.bg, light);
+        assert!(dock.dirty);
+    }
+
+    #[test]
+    fn frame_diff_ignores_spaces_inside_the_workspace_popup() {
+        let dark = dark_owner_base();
+        let mut dock = DockState {
+            rect: Some(shell_rect(
+                Some(protocol::ShellDockBlock {
+                    x: 2,
+                    y: 4,
+                    width: 10,
+                    height: 4,
+                }),
+                false,
+            )),
+            base: dark.clone(),
+            owner_base: Some(dark),
+            dirty: false,
+            ..Default::default()
+        };
+        let light = Color::Rgb(250, 240, 220);
+        let diff = protocol::FrameDiff {
+            width: 100,
+            height: 30,
+            runs: vec![protocol::DiffRun {
+                start: 4 * 100 + 2,
+                fg: protocol::pack(Color::Reset),
+                bg: protocol::pack(light),
+                mods: 0,
+                symbols: vec![" ".to_string()],
+            }],
+            cursor: None,
+            cursor_visible: false,
+            cursor_style: protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
+        };
+        assert!(!resample_dock_base_from_diff(&mut dock, &diff, true));
+        assert_eq!(
+            dock.owner_base.as_ref().map(|cell| cell.bg),
+            Some(Color::Rgb(20, 20, 20))
+        );
+        assert_eq!(dock.base.bg, Color::Rgb(20, 20, 20));
+        assert!(!dock.dirty);
+    }
+
+    #[test]
+    fn frame_diff_ignores_dimmed_sidebar_spaces_outside_the_popup() {
+        let dark = dark_owner_base();
+        let mut dock = DockState {
+            rect: Some(shell_rect(
+                Some(protocol::ShellDockBlock {
+                    x: 2,
+                    y: 4,
+                    width: 10,
+                    height: 4,
+                }),
+                true,
+            )),
+            base: dark.clone(),
+            owner_base: Some(dark),
+            dirty: false,
+            ..Default::default()
+        };
+        let light = Color::Rgb(250, 240, 220);
+        let diff = protocol::FrameDiff {
+            width: 100,
+            height: 30,
+            runs: vec![protocol::DiffRun {
+                start: 2 * 100,
+                fg: protocol::pack(Color::Reset),
+                bg: protocol::pack(light),
+                mods: 0,
+                symbols: vec![" ".to_string()],
+            }],
+            cursor: None,
+            cursor_visible: false,
+            cursor_style: protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
+        };
+        assert!(!resample_dock_base_from_diff(&mut dock, &diff, true));
+        assert_eq!(
+            dock.owner_base.as_ref().map(|cell| cell.bg),
+            Some(Color::Rgb(20, 20, 20))
+        );
+        assert_eq!(dock.base.bg, Color::Rgb(20, 20, 20));
+        assert!(!dock.dirty);
+    }
+
+    #[test]
+    fn full_frame_keeps_the_owner_base_while_the_sidebar_is_dimmed() {
+        let dark = dark_owner_base();
+        let rect = shell_rect(None, true);
+        let mut dock = DockState {
+            rect: Some(rect),
+            owner_style: Some(rect),
+            base: dark.clone(),
+            owner_base: Some(dark),
+            ..Default::default()
+        };
+        let light = Color::Rgb(250, 240, 220);
+        let frame = protocol::FrameData {
+            width: 1,
+            height: 3,
+            cells: vec![
+                protocol::CellData {
+                    symbol: " ".into(),
+                    fg: 0,
+                    bg: 0,
+                    mods: 0,
+                },
+                protocol::CellData {
+                    symbol: " ".into(),
+                    fg: 0,
+                    bg: 0,
+                    mods: 0,
+                },
+                protocol::CellData {
+                    symbol: " ".into(),
+                    fg: 0,
+                    bg: protocol::pack(light),
+                    mods: 0,
+                },
+            ],
+            hyperlinks: Vec::new(),
+            cursor: None,
+            cursor_visible: false,
+            cursor_style: protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
+        };
+        cache_dock_projection(&mut dock, &frame, true, true);
+        assert_eq!(
+            dock.owner_base.as_ref().map(|cell| cell.bg),
+            Some(Color::Rgb(20, 20, 20))
+        );
+        assert_eq!(dock.base.bg, Color::Rgb(20, 20, 20));
     }
 
     #[test]
@@ -5931,6 +7297,43 @@ mod tests {
         assert!(machine_can_disconnect(&MachineState::Reconnecting {
             at: Instant::now()
         }));
+    }
+
+    #[test]
+    fn dock_query_repeats_text_and_backspace_but_not_activation() {
+        let mut dock = DockState {
+            navigation: Some(0),
+            ..DockState::default()
+        };
+        let phase = |dock: &mut DockState, code| {
+            let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+            dock.key_owners
+                .insert(federated_key_identity(key), KeyOwner::Client);
+            owned_key_phase(&ClientMessage::Key(key), dock, &Endpoint::Local)
+        };
+        dock.workspace_search.begin();
+        assert_eq!(
+            phase(&mut dock, KeyCode::Char('x')),
+            OwnedKeyPhase::ClientRepeat
+        );
+        assert_eq!(
+            phase(&mut dock, KeyCode::Backspace),
+            OwnedKeyPhase::ClientRepeat
+        );
+        assert_eq!(phase(&mut dock, KeyCode::Enter), OwnedKeyPhase::Consume);
+        dock.workspace_search.commit();
+        assert_eq!(
+            phase(&mut dock, KeyCode::Down),
+            OwnedKeyPhase::ClientRepeat,
+            "navigation repeats stay available outside query editing"
+        );
+        assert_eq!(phase(&mut dock, KeyCode::Char('x')), OwnedKeyPhase::Consume);
+        assert_eq!(phase(&mut dock, KeyCode::Backspace), OwnedKeyPhase::Consume);
+        dock.workspace_query.begin();
+        assert_eq!(
+            phase(&mut dock, KeyCode::Char('你')),
+            OwnedKeyPhase::ClientRepeat
+        );
     }
 
     #[test]
@@ -6038,6 +7441,48 @@ mod tests {
             &KeyCode::Enter
         ));
         assert_eq!(selected, 0);
+    }
+
+    /// Connect on a machine that gave up (or was disconnected) retries it now;
+    /// a live link is left alone.
+    #[test]
+    fn connect_revives_a_parked_machine_but_not_a_live_one() {
+        let parked = [
+            MachineState::Attention("connection failed repeatedly".into()),
+            MachineState::Disabled,
+        ];
+        for state in parked {
+            let mut machine = machine_with_sessions("box", &["default"], state);
+            machine.runtime.handshake_failures = 3;
+            machine.runtime.backoff = Duration::from_secs(30);
+            let mut machines = HashMap::from([("box".to_string(), machine)]);
+            revive_enabled_machine(&mut machines, "box");
+            let runtime = &machines["box"].runtime;
+            assert!(
+                matches!(runtime.state, MachineState::Reconnecting { at } if at <= Instant::now())
+            );
+            assert_eq!(runtime.handshake_failures, 0);
+            assert_eq!(runtime.backoff, Duration::from_secs(1));
+        }
+        let mut machines = HashMap::from([(
+            "box".to_string(),
+            machine_with_sessions("box", &["default"], MachineState::Online),
+        )]);
+        revive_enabled_machine(&mut machines, "box");
+        assert!(matches!(
+            machines["box"].runtime.state,
+            MachineState::Online
+        ));
+        revive_enabled_machine(&mut machines, "unknown");
+
+        let mut saved_disabled = machine_with_sessions("box", &["default"], MachineState::Disabled);
+        saved_disabled.profile.enabled = false;
+        let mut machines = HashMap::from([("box".to_string(), saved_disabled)]);
+        revive_enabled_machine(&mut machines, "box");
+        assert!(
+            matches!(machines["box"].runtime.state, MachineState::Disabled),
+            "the catalog refresh replaces it"
+        );
     }
 
     #[test]
@@ -6251,6 +7696,59 @@ mod tests {
     }
 
     #[test]
+    fn full_frames_do_not_cache_dimmed_or_occluded_dock_cells() {
+        let mut dock = DockState::default();
+        let mut rect = ShellDockRect {
+            resize: None,
+            session_slot: None,
+            session_button: None,
+            overlay: None,
+            overlay_dims_background: false,
+            workspace_focused: false,
+            workspace_modal: false,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            show_paths: false,
+            normal_fg: 0,
+            secondary_fg: 0,
+            active_fg: 0,
+            active_secondary_fg: 0,
+            active_bg: 0,
+            branch_fg: 0,
+            chrome: dock.form_theme,
+        };
+        let frame = |color| {
+            let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 2, 1));
+            buf[(0, 0)].set_bg(color);
+            protocol::frame_from_buffer(&buf, None, false, protocol::HostCursorStyle::default())
+        };
+        let normal = Color::Rgb(25, 45, 65);
+        let restored = Color::Rgb(20, 45, 55);
+        dock.rect = Some(rect);
+        cache_dock_projection(&mut dock, &frame(normal), true, true);
+        assert_eq!(dock.base.bg, normal);
+        for (x, dim) in [(1, true), (0, false)] {
+            rect.overlay = Some(protocol::ShellDockBlock {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
+            rect.overlay_dims_background = dim;
+            dock.rect = Some(rect);
+            cache_dock_projection(&mut dock, &frame(Color::Red), true, true);
+            assert_eq!(dock.base.bg, normal);
+            assert_eq!(dock.owner_base.as_ref().unwrap().bg, normal);
+        }
+        rect.overlay = None;
+        dock.rect = Some(rect);
+        cache_dock_projection(&mut dock, &frame(restored), true, true);
+        assert_eq!(dock.owner_base.as_ref().unwrap().bg, restored);
+    }
+
+    #[test]
     fn acknowledged_sidebar_revision_is_not_resent() {
         let mut dock = DockState {
             sidebars: Some(protocol::ShellSidebars {
@@ -6405,6 +7903,464 @@ mod tests {
         let mut machine = new_machine_runtime(profile);
         machine.runtime.state = state;
         machine
+    }
+
+    fn shell_workspace(index: u16, name: &str) -> protocol::ShellWorkspace {
+        protocol::ShellWorkspace {
+            dot: "●".into(),
+            dot_color: 0,
+            id: format!("{name}-{index}"),
+            index,
+            name: name.into(),
+            cwd: format!("/work/{name}"),
+            branch: Some("main".into()),
+            active: false,
+            selected: false,
+            nested: false,
+        }
+    }
+
+    #[test]
+    fn federated_text_filter_keeps_the_endpoint_for_equal_indexes() {
+        let local = MachineDockRow::LocalWorkspace(shell_workspace(0, "alpha"));
+        let remote = MachineDockRow::RemoteWorkspace(
+            Endpoint::Remote {
+                machine_id: "box".into(),
+                session: "default".into(),
+            },
+            shell_workspace(0, "beta"),
+        );
+        let query = crate::search::FuzzyQuery::new("beta", false);
+        let kept = [local, remote]
+            .into_iter()
+            .filter(|row| match row {
+                MachineDockRow::LocalWorkspace(workspace)
+                | MachineDockRow::RemoteWorkspace(_, workspace) => {
+                    shell_workspace_matches(&query, workspace)
+                }
+                MachineDockRow::LocalHeading | MachineDockRow::Machine(_) => true,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            dock_row_hit(&kept[0]),
+            DockHit::RemoteWorkspace(
+                Endpoint::Remote {
+                    machine_id: "box".into(),
+                    session: "default".into(),
+                },
+                0,
+            )
+        );
+        let mut dock = DockState {
+            navigation: Some(0),
+            selected_hit: Some(DockHit::RemoteWorkspace(
+                Endpoint::Remote {
+                    machine_id: "box".into(),
+                    session: "default".into(),
+                },
+                0,
+            )),
+            ..DockState::default()
+        };
+        let unfiltered = vec![
+            MachineDockRow::LocalWorkspace(shell_workspace(0, "alpha")),
+            MachineDockRow::RemoteWorkspace(
+                Endpoint::Remote {
+                    machine_id: "box".into(),
+                    session: "default".into(),
+                },
+                shell_workspace(0, "beta"),
+            ),
+        ];
+        remember_dock_selection(&mut dock, &unfiltered);
+        assert_eq!(dock.navigation, Some(1));
+        remember_dock_selection(&mut dock, &kept);
+        assert_eq!(dock.navigation, Some(0));
+        assert_eq!(
+            dock.selected_hit,
+            Some(dock_row_hit(&kept[0])),
+            "filtering must not retarget the other index-0 workspace"
+        );
+        let local_only = vec![MachineDockRow::LocalWorkspace(shell_workspace(0, "alpha"))];
+        remember_dock_selection(&mut dock, &local_only);
+        assert!(dock.activation_blocked);
+        assert!(dock.selected_hit.is_none());
+        dock.workspace_search.begin();
+        dock.workspace_search.append("alpha");
+        locate_shell_search(&mut dock, &kept, true, true);
+        assert!(
+            dock.search_miss,
+            "search cannot select a workspace the filter hid"
+        );
+        assert!(dock.selected_hit.is_none());
+    }
+
+    #[test]
+    fn toast_blocks_new_dock_resizes_but_not_an_owned_drag() {
+        let _env = crate::persist::test_env("dock-toast-resize");
+        let socket = crate::persist::ensure_config_dir().join("sock");
+        let _listener = crate::ipc::transport::bind(&socket).unwrap();
+        let writer = Arc::new(Mutex::new(crate::ipc::transport::connect(&socket).unwrap()));
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let (events, _receiver) = std::sync::mpsc::sync_channel(1);
+        let mut machines = HashMap::from([(
+            "box".into(),
+            machine_with_sessions("box", &["default"], MachineState::Online),
+        )]);
+        let remote = Endpoint::Remote {
+            machine_id: "box".into(),
+            session: "default".into(),
+        };
+        let layout = crate::config::Config::default().sidebars();
+        let width = layout.left.width;
+        let seam = protocol::ShellResize {
+            left: true,
+            column: width - 1,
+            top: 2,
+            bottom: 23,
+            origin: 0,
+            maximum: 44,
+        };
+        for scoped in [true, false] {
+            let mut dock = DockState {
+                sidebars: scoped.then(|| protocol::ShellSidebars {
+                    revision: 1,
+                    layout: layout.clone(),
+                    workspace_paths: false,
+                }),
+                workspace_width: Some(width),
+                rect: Some(ShellDockRect {
+                    resize: Some(seam),
+                    session_slot: None,
+                    session_button: None,
+                    overlay: Some(protocol::ShellDockBlock {
+                        x: seam.column - 1,
+                        y: 19,
+                        width: 12,
+                        height: 3,
+                    }),
+                    overlay_dims_background: false,
+                    workspace_focused: false,
+                    workspace_modal: false,
+                    x: 0,
+                    y: 2,
+                    width,
+                    height: 21,
+                    show_paths: false,
+                    normal_fg: 0,
+                    secondary_fg: 0,
+                    active_fg: 0,
+                    active_secondary_fg: 0,
+                    active_bg: 0,
+                    branch_fg: 0,
+                    chrome: DockState::default().form_theme,
+                }),
+                ..DockState::default()
+            };
+            let mut mouse = |dock: &mut DockState, kind, row| {
+                handle_dock_input(
+                    &ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+                        kind,
+                        column: seam.column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    dock,
+                    &remote,
+                    &mut None,
+                    &mut None,
+                    &mut machines,
+                    &writer,
+                    &mut terminal,
+                    &events,
+                )
+                .unwrap()
+            };
+            assert!(
+                mouse(&mut dock, MouseEventKind::Down(MouseButton::Left), 20),
+                "a covered seam press must not be forwarded to the server"
+            );
+            assert!(
+                dock.width_drag.is_none(),
+                "a covered seam must not start a drag (scoped: {scoped})"
+            );
+            assert!(mouse(&mut dock, MouseEventKind::Down(MouseButton::Left), 6));
+            assert_eq!(dock.width_drag, Some(seam));
+            assert!(mouse(&mut dock, MouseEventKind::Up(MouseButton::Left), 20));
+            assert!(
+                dock.width_drag.is_none(),
+                "release over a toast still ends an existing drag"
+            );
+        }
+    }
+
+    #[test]
+    fn native_workspace_popup_receives_keys_and_paste_over_dock_filter() {
+        let _env = crate::persist::test_env("dock-modal");
+        let socket = crate::persist::ensure_config_dir().join("sock");
+        let _listener = crate::ipc::transport::bind(&socket).unwrap();
+        let writer = Arc::new(Mutex::new(crate::ipc::transport::connect(&socket).unwrap()));
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let (events, _receiver) = std::sync::mpsc::sync_channel(1);
+        let mut machines = HashMap::from([(
+            "box".into(),
+            machine_with_sessions("box", &["default"], MachineState::Online),
+        )]);
+        let mut dock = DockState {
+            rect: Some(ShellDockRect {
+                resize: None,
+                session_slot: None,
+                session_button: None,
+                overlay: None,
+                overlay_dims_background: false,
+                workspace_focused: false,
+                workspace_modal: true,
+                x: 0,
+                y: 2,
+                width: 26,
+                height: 20,
+                show_paths: true,
+                normal_fg: 0,
+                secondary_fg: 0,
+                active_fg: 0,
+                active_secondary_fg: 0,
+                active_bg: 0,
+                branch_fg: 0,
+                chrome: DockState::default().form_theme,
+            }),
+            navigation: Some(0),
+            focus_seen: true,
+            ..DockState::default()
+        };
+        dock.workspace_query.begin();
+        for message in [
+            ClientMessage::Key(KeyCode::Char('a').into()),
+            ClientMessage::Key(KeyCode::Down.into()),
+            ClientMessage::Key(KeyCode::Enter.into()),
+            ClientMessage::Key(KeyCode::Esc.into()),
+            ClientMessage::Paste("branch-name".into()),
+        ] {
+            assert!(
+                !handle_dock_input(
+                    &message,
+                    &mut dock,
+                    &Endpoint::Local,
+                    &mut None,
+                    &mut None,
+                    &mut machines,
+                    &writer,
+                    &mut terminal,
+                    &events,
+                )
+                .unwrap(),
+                "the native popup owns input"
+            );
+        }
+        assert!(dock.workspace_query.editing());
+    }
+
+    #[test]
+    fn federated_dock_finds_later_dense_path_alignments() {
+        let mut machine = machine_with_sessions("box", &["default"], MachineState::Online);
+        let mut service = shell_workspace(0, "service");
+        service.cwd = "/backup/build/service".into();
+        let mut sparse = shell_workspace(1, "other");
+        sparse.cwd = "/backup/b12l34d/other".into();
+        machine.runtime.workspaces = vec![service, sparse];
+        let machines = HashMap::from([("box".into(), machine)]);
+        let mut dock = DockState::default();
+        dock.workspace_query.begin();
+        dock.workspace_query.append("bld");
+        dock.workspace_query.commit();
+        let rows = visible_dock_rows(&machines, &Endpoint::Local, &dock);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, MachineDockRow::RemoteWorkspace(..)))
+                .count(),
+            1,
+            "keep the dense match but not the sparse one"
+        );
+        dock.workspace_search.begin();
+        dock.workspace_search.append("bld");
+        locate_shell_search(&mut dock, &rows, true, true);
+        assert_eq!(
+            dock.selected_hit,
+            Some(DockHit::RemoteWorkspace(
+                Endpoint::Remote {
+                    machine_id: "box".into(),
+                    session: "default".into()
+                },
+                0,
+            )),
+        );
+    }
+
+    #[test]
+    fn federated_filter_keeps_the_parent_of_a_matching_worktree() {
+        let parent = shell_workspace(0, "repo");
+        let mut child = shell_workspace(1, "repo-feature");
+        child.nested = true;
+        let other = shell_workspace(2, "other");
+        let remote_parent = shell_workspace(0, "remote-repo");
+        let mut remote_child = shell_workspace(1, "remote-feature");
+        remote_child.nested = true;
+        let mut machine = machine_with_sessions("box", &["default"], MachineState::Online);
+        machine.runtime.workspaces = vec![remote_parent, remote_child];
+        let machines = HashMap::from([("box".into(), machine)]);
+        let mut dock = DockState {
+            local_workspaces: vec![other, parent, child],
+            ..DockState::default()
+        };
+        dock.workspace_query.begin();
+        dock.workspace_query.append("feature");
+        dock.workspace_query.commit();
+        let rows = visible_dock_rows(&machines, &Endpoint::Local, &dock);
+        let names: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MachineDockRow::LocalWorkspace(workspace)
+                | MachineDockRow::RemoteWorkspace(_, workspace) => {
+                    Some((workspace.name.as_str(), workspace.nested))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("repo", false),
+                ("repo-feature", true),
+                ("remote-repo", false),
+                ("remote-feature", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn federated_search_cancel_reveals_the_restored_origin() {
+        let mut dock = DockState {
+            local_workspaces: (0..8)
+                .map(|index| shell_workspace(index, &format!("row{index}")))
+                .collect(),
+            navigation: Some(0),
+            selected_hit: Some(DockHit::LocalWorkspace(0)),
+            selected_workspace_id: Some("local:row0-0".into()),
+            scroll: 0,
+            ..DockState::default()
+        };
+        let rows = visible_dock_rows(&HashMap::new(), &Endpoint::Local, &dock);
+        dock.search_origin = dock.selected_hit.clone();
+        dock.search_origin_id = dock.selected_workspace_id.clone();
+        dock.workspace_search.begin();
+        dock.workspace_search.append("row7");
+        locate_shell_search(&mut dock, &rows, true, true);
+        reveal_workspace(&rows, &Endpoint::Local, &mut dock, 2, false);
+        let match_scroll = dock.scroll;
+        assert!(match_scroll > 1, "the off-screen match moves the viewport");
+        assert!(
+            !dock.navigation_reveal,
+            "painting consumes the search reveal"
+        );
+
+        restore_canceled_shell_search(&mut dock, &rows);
+        assert_eq!(dock.navigation, Some(1), "origin is the first workspace");
+        assert!(
+            dock.navigation_reveal,
+            "canceling search must reveal the restored origin"
+        );
+        reveal_workspace(&rows, &Endpoint::Local, &mut dock, 2, false);
+        assert!(dock.scroll <= 1 && dock.scroll < match_scroll);
+
+        dock.scroll = 3;
+        reveal_workspace(&rows, &Endpoint::Local, &mut dock, 2, false);
+        assert_eq!(
+            dock.scroll, 3,
+            "wheel scrolling stays until the next reveal"
+        );
+    }
+
+    #[test]
+    fn federated_search_reveals_and_keeps_a_hidden_identity_blocked() {
+        let mut dock = DockState {
+            local_workspaces: vec![shell_workspace(0, "alpha"), shell_workspace(1, "beta")],
+            navigation: Some(0),
+            selected_hit: Some(DockHit::LocalWorkspace(0)),
+            selected_workspace_id: Some("local:alpha-0".into()),
+            scroll: 0,
+            ..DockState::default()
+        };
+        let rows = visible_dock_rows(&HashMap::new(), &Endpoint::Local, &dock);
+        dock.workspace_search.begin();
+        dock.workspace_search.append("beta");
+        locate_shell_search(&mut dock, &rows, true, true);
+        assert!(dock.navigation_reveal);
+        dock.workspace_query.begin();
+        dock.workspace_query.append("beta");
+        dock.workspace_query.commit();
+        dock.selected_hit = None;
+        dock.selected_workspace_id = Some("local:alpha-0".into());
+        let filtered = visible_dock_rows(&HashMap::new(), &Endpoint::Local, &dock);
+        remember_dock_selection(&mut dock, &filtered);
+        assert!(dock.activation_blocked);
+        assert!(dock.selected_hit.is_none());
+        dock.clear_label = "effacer";
+        assert!((crate::ui::display_width(dock.clear_label) as u16) + 2 > 5);
+    }
+
+    #[test]
+    fn federated_search_keeps_rows_and_restores_by_workspace_id() {
+        let mut dock = DockState {
+            local_workspaces: vec![shell_workspace(0, "alpha"), shell_workspace(1, "beta")],
+            navigation: Some(1),
+            selected_hit: Some(DockHit::LocalWorkspace(0)),
+            selected_workspace_id: Some("local:alpha-0".into()),
+            ..DockState::default()
+        };
+        let machines = HashMap::new();
+        let rows = visible_dock_rows(&machines, &Endpoint::Local, &dock);
+        dock.workspace_search.begin();
+        dock.workspace_search.append("beta");
+        locate_shell_search(&mut dock, &rows, true, true);
+        assert_eq!(dock.selected_hit, Some(DockHit::LocalWorkspace(1)));
+        assert_eq!(
+            visible_dock_rows(&machines, &Endpoint::Local, &dock).len(),
+            rows.len()
+        );
+        dock.workspace_query.begin();
+        dock.workspace_query.append("alpha");
+        dock.workspace_query.commit();
+        let filtered = visible_dock_rows(&machines, &Endpoint::Local, &dock);
+        remember_dock_selection(&mut dock, &filtered);
+        assert!(dock.activation_blocked);
+        locate_shell_search(&mut dock, &filtered, true, false);
+        assert!(dock.search_miss);
+        dock.workspace_query.clear_committed();
+        dock.selected_hit = Some(DockHit::LocalWorkspace(1));
+        dock.selected_workspace_id = Some("local:beta-1".into());
+        dock.local_workspaces[1].index = 4;
+        let reordered = visible_dock_rows(&machines, &Endpoint::Local, &dock);
+        remember_dock_selection(&mut dock, &reordered);
+        assert_eq!(dock.selected_hit, Some(DockHit::LocalWorkspace(4)));
+        dock.local_workspaces[1] = shell_workspace(4, "replacement");
+        let replaced = visible_dock_rows(&machines, &Endpoint::Local, &dock);
+        remember_dock_selection(&mut dock, &replaced);
+        assert!(
+            dock.activation_blocked,
+            "same endpoint/index does not mean the same workspace"
+        );
     }
 
     #[test]

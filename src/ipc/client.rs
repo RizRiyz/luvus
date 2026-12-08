@@ -8,10 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use anyhow::{anyhow, Result};
-use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::backend::Backend;
 use ratatui::buffer::Cell;
-#[cfg(not(windows))]
-use ratatui::crossterm::event::read as read_event;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event,
@@ -181,6 +179,7 @@ where
     crate::install_tui_panic_hook();
     let mut input = ClientInput::default();
     let mut selected = crate::session::display_name();
+    let mut host_cursor = AppliedHostCursor::default();
     let allow_local_file_links = local && host_terminal_shares_local_filesystem();
     let result = (|| {
         let mut reader: Box<dyn ClientRead> = Box::new(reader);
@@ -193,6 +192,7 @@ where
                 &mut input,
                 &selected,
                 allow_local_file_links,
+                &mut host_cursor,
             )?;
             input.route.replace(None);
             match exit {
@@ -222,6 +222,7 @@ where
         DisableMouseCapture,
         DisableBracketedPaste
     );
+    let _ = restore_applied_host_cursor(&mut std::io::stdout(), &host_cursor);
     ratatui::restore();
     match result? {
         ClientExit::Done => Ok(()),
@@ -250,11 +251,26 @@ pub(super) enum ClientExit {
     SwitchSession(String),
 }
 
+#[derive(Clone, Default)]
+struct HostColorCache {
+    generation: u64,
+    colors: Option<crate::terminal::theme_probe::TerminalColors>,
+}
+
+impl HostColorCache {
+    fn store(&mut self, colors: Option<crate::terminal::theme_probe::TerminalColors>) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.colors = colors;
+        self.generation
+    }
+}
+
 #[derive(Default)]
 struct ClientInput {
     route: InputRoute,
     started: bool,
-    colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    colors: std::sync::Arc<std::sync::Mutex<HostColorCache>>,
+    graphics_supported: bool,
     #[cfg(windows)]
     windows_input_mode: Option<crate::terminal::host_input::WindowsInputModeGuard>,
 }
@@ -266,11 +282,13 @@ fn run_inner<W>(
     input: &mut ClientInput,
     selected: &str,
     allow_local_file_links: bool,
+    host_cursor: &mut AppliedHostCursor,
 ) -> Result<ClientExit>
 where
     W: Write + Send + 'static,
 {
     let truecolor = protocol::truecolor_supported();
+    input.route.colors = std::sync::Arc::clone(&input.colors);
     let size = terminal.size()?;
     write_handshake_message(&mut writer, &hello_message(size.width, size.height))?;
 
@@ -320,28 +338,57 @@ where
         }
     }
 
-    let probe_terminal = match read_handshake_message(&mut reader)? {
-        ServerMessage::Ready { probe_terminal } => probe_terminal,
+    let (probe_terminal, probe_graphics) = match read_handshake_message(&mut reader)? {
+        ServerMessage::Ready {
+            probe_terminal,
+            probe_graphics,
+        } => (probe_terminal, probe_graphics),
         _ => return Err(anyhow!("unexpected handshake negotiation")),
     };
-    let pending = if probe_terminal && !input.started {
+    let mut pending = Vec::new();
+    #[cfg(not(windows))]
+    let mut partial = crate::terminal::theme_probe::ColorAccumulator::default();
+    if probe_terminal && !input.started {
         let probe = crate::terminal::theme_probe::probe();
-        input.colors = probe.colors;
-        protocol::write_message(
-            &mut writer,
-            &ClientMessage::TerminalColors(input.colors.clone()),
-        )?;
-        probe.pending
-    } else {
-        if probe_terminal {
-            // The sole input reader already owns stdin after initial attach.
-            protocol::write_message(
-                &mut writer,
-                &ClientMessage::TerminalColors(input.colors.clone()),
-            )?;
+        if let Ok(mut colors) = input.colors.lock() {
+            colors.store(probe.colors);
         }
-        Vec::new()
-    };
+        write_cached_terminal_colors(&input.route, &mut writer)?;
+        pending = probe.pending;
+        #[cfg(not(windows))]
+        {
+            partial = probe.partial;
+        }
+    } else if probe_terminal {
+        // The sole input reader already owns stdin after initial attach.
+        write_cached_terminal_colors(&input.route, &mut writer)?;
+    }
+    // Graphics off: never ask the terminal, exactly like a build without them.
+    if probe_graphics && !input.started {
+        let (graphics, extra) = crate::terminal::theme_probe::probe_kitty_graphics();
+        input.graphics_supported = graphics == Some(true);
+        remember_graphics_supported(input.graphics_supported);
+        pending.extend(extra);
+        if crate::terminal::kitty_graphics::cell_size_query_required(
+            input.graphics_supported,
+            reported_ioctl_cells(),
+        ) {
+            let (cells, extra) = crate::terminal::theme_probe::probe_host_cell_size();
+            pending.extend(extra);
+            remember_cell_fallback(cells);
+        }
+    } else if probe_graphics {
+        // The input reader owns stdin after the first attach. Ask once; the
+        // answer arrives as input and reaches the server as `HostGraphics`.
+        let _ = crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
+        input.graphics_supported = graphics_supported();
+    }
+    protocol::write_message(
+        &mut writer,
+        &ClientMessage::HostGraphics {
+            supported: input.graphics_supported,
+        },
+    )?;
     crate::logging::event(
         crate::logging::EventKind::ClientHandshake,
         &[
@@ -386,7 +433,10 @@ where
     if !input.started {
         crate::push_key_protocol();
         let route = input.route.clone();
+        #[cfg(windows)]
         thread::spawn(move || input_loop(route, pending));
+        #[cfg(not(windows))]
+        thread::spawn(move || input_loop(route, pending, partial));
         input.started = true;
     }
 
@@ -404,26 +454,20 @@ where
             // is wrapped in a DEC 2026 synchronized update so it paints atomically.
             Ok(ServerMessage::Frame(frame)) => {
                 sync_begin();
-                let r = paint(
+                let r = paint_host_frame(
                     terminal,
                     &frame_cells(&frame, truecolor),
                     frame.cursor,
                     frame.cursor_visible,
                     true,
                     &mut last_cursor,
-                )
-                .and_then(|()| {
-                    paint_hyperlink_runs(
-                        terminal,
-                        &frame,
-                        frame.cursor,
-                        frame.cursor_visible,
-                        &mut last_cursor,
-                        truecolor,
-                        allow_local_file_links,
-                    )?;
-                    Ok(())
-                });
+                    frame.cursor_style,
+                    host_cursor,
+                    |backend| {
+                        write_hyperlink_runs(backend, &frame, truecolor, allow_local_file_links)?;
+                        write_host_graphics(backend, &frame.graphics)
+                    },
+                );
                 sync_end();
                 if r.is_err() {
                     crate::logging::event(
@@ -437,13 +481,16 @@ where
             }
             Ok(ServerMessage::FrameDiff(diff)) => {
                 sync_begin();
-                let r = paint(
+                let r = paint_host_frame(
                     terminal,
                     &diff_cells(&diff, truecolor),
                     diff.cursor,
                     diff.cursor_visible,
                     false,
                     &mut last_cursor,
+                    diff.cursor_style,
+                    host_cursor,
+                    |backend| write_host_graphics(backend, &diff.graphics),
                 );
                 sync_end();
                 if r.is_err() {
@@ -478,6 +525,29 @@ where
                 }
             }
             Ok(ServerMessage::OpenUrl(url)) => crate::platform::open_url(&url),
+            Ok(ServerMessage::ProbeHostGraphics) => {
+                // Graphics were turned on after attach. Ask the terminal once;
+                // if this process already asked, report the answer it got.
+                let message =
+                    if crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout())
+                        .unwrap_or(false)
+                    {
+                        // A terminal that prints the unknown question as text is
+                        // healed by a full frame, as after regaining focus.
+                        crossterm::terminal::size()
+                            .ok()
+                            .map(|(cols, rows)| resize_message(cols, rows))
+                    } else {
+                        Some(ClientMessage::HostGraphics {
+                            supported: graphics_supported(),
+                        })
+                    };
+                if let Some(message) = message {
+                    input
+                        .route
+                        .send_if_generation(input.route.generation(), message);
+                }
+            }
             Ok(ServerMessage::SwitchSession { name }) => {
                 // The server retains the source for transactional clients.
                 // This legacy direct-attach path explicitly releases it before
@@ -525,6 +595,7 @@ struct InputRoute {
     writer: Arc<Mutex<RouteWriter>>,
     writer_ready: Arc<Condvar>,
     closed: Arc<AtomicBool>,
+    colors: std::sync::Arc<std::sync::Mutex<HostColorCache>>,
 }
 
 #[derive(Default)]
@@ -535,6 +606,8 @@ struct RouteWriter {
     /// `writing == false` instead means an intentional handoff gap.
     writing: bool,
     pending_clipboard_ack: Option<ClientMessage>,
+    pending_terminal_colors: Option<(u64, Option<crate::terminal::theme_probe::TerminalColors>)>,
+    delivered_terminal_colors: u64,
 }
 
 impl InputRoute {
@@ -572,12 +645,14 @@ impl InputRoute {
         }
     }
 
-    fn finish_write(&self, generation: u64, mut writer: Box<dyn Write + Send>) {
+    /// Write every clipboard receipt queued while this generation owned the
+    /// writer, then put the writer back. Returns false when the route moved on.
+    fn release_writer(&self, generation: u64, mut writer: Box<dyn Write + Send>) -> bool {
         loop {
             let pending = {
                 let mut route = self.writer.lock().unwrap_or_else(|e| e.into_inner());
                 if route.generation != generation || self.closed.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
                 if let Some(pending) = route.pending_clipboard_ack.take() {
                     pending
@@ -585,13 +660,19 @@ impl InputRoute {
                     route.active = Some(writer);
                     route.writing = false;
                     self.writer_ready.notify_all();
-                    return;
+                    return true;
                 }
             };
             if protocol::write_message(&mut writer, &pending).is_err() {
                 self.retire_failed_write(generation);
-                return;
+                return false;
             }
+        }
+    }
+
+    fn finish_write(&self, generation: u64, writer: Box<dyn Write + Send>) {
+        if self.release_writer(generation, writer) {
+            self.flush_pending_terminal_colors();
         }
     }
 
@@ -606,6 +687,7 @@ impl InputRoute {
     }
 
     fn replace(&self, writer: Option<Box<dyn Write + Send>>) {
+        let installed = writer.is_some();
         let retired = {
             let mut route = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             route.generation = route.generation.wrapping_add(1);
@@ -616,6 +698,9 @@ impl InputRoute {
             retired
         };
         drop(retired);
+        if installed {
+            self.flush_pending_terminal_colors();
+        }
     }
 
     fn close(&self) {
@@ -630,6 +715,134 @@ impl InputRoute {
         let Some(message) = event_message(event) else {
             return true;
         };
+        self.send_message(message)
+    }
+
+    /// Unix input reports host colors. Windows tests call it directly; the
+    /// Windows host-input loop does not.
+    #[cfg(any(not(windows), test))]
+    fn publish_terminal_colors(
+        &self,
+        generation: u64,
+        colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    ) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut route = self
+                .writer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if generation < route.delivered_terminal_colors
+                || route
+                    .pending_terminal_colors
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending > generation)
+            {
+                return true;
+            }
+            if generation == route.delivered_terminal_colors
+                && route.pending_terminal_colors.is_none()
+            {
+                return true;
+            }
+            route.pending_terminal_colors = Some((generation, colors));
+        }
+        self.flush_pending_terminal_colors();
+        true
+    }
+
+    fn note_delivered_terminal_colors(&self, generation: u64) {
+        let mut route = self
+            .writer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if generation > route.delivered_terminal_colors {
+            route.delivered_terminal_colors = generation;
+        }
+    }
+
+    fn flush_pending_terminal_colors(&self) {
+        let mut held: Option<(u64, Box<dyn Write + Send>)> = None;
+        loop {
+            let next = {
+                let mut route = self
+                    .writer
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if self.closed.load(Ordering::Acquire) {
+                    if let Some((generation, writer)) = held.take() {
+                        if route.generation == generation {
+                            route.active = Some(writer);
+                            route.writing = false;
+                            self.writer_ready.notify_all();
+                        }
+                    }
+                    return;
+                }
+                let Some((color_generation, colors)) = route.pending_terminal_colors.clone() else {
+                    let restore = held.take();
+                    drop(route);
+                    if let Some((generation, writer)) = restore {
+                        if self.release_writer(generation, writer) {
+                            continue;
+                        }
+                    }
+                    return;
+                };
+                if color_generation <= route.delivered_terminal_colors {
+                    route.pending_terminal_colors = None;
+                    continue;
+                }
+                let writer = if let Some((generation, writer)) = held.take() {
+                    if route.generation != generation {
+                        return;
+                    }
+                    writer
+                } else if let Some(writer) = route.active.take() {
+                    route.writing = true;
+                    writer
+                } else {
+                    return;
+                };
+                route.pending_terminal_colors = None;
+                (route.generation, color_generation, colors, writer)
+            };
+            let (route_generation, color_generation, colors, mut writer) = next;
+            if protocol::write_message(&mut writer, &ClientMessage::TerminalColors(colors.clone()))
+                .is_ok()
+            {
+                {
+                    let mut route = self
+                        .writer
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if route.generation == route_generation
+                        && color_generation > route.delivered_terminal_colors
+                    {
+                        route.delivered_terminal_colors = color_generation;
+                    }
+                }
+                held = Some((route_generation, writer));
+            } else {
+                self.retire_failed_write(route_generation);
+                let mut route = self
+                    .writer
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if route.pending_terminal_colors.is_none() {
+                    route.pending_terminal_colors = Some((color_generation, colors));
+                }
+                return;
+            }
+        }
+    }
+
+    fn send_message(&self, message: ClientMessage) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         // The sole input reader owns the writer during I/O. Replacement and
         // shutdown must remain possible even if the peer stops reading.
         let (generation, writer) = {
@@ -710,7 +923,11 @@ fn switched_args(raw: &[String], name: &str) -> Vec<String> {
     out
 }
 
-fn input_loop(route: InputRoute, pending: Vec<Event>) {
+fn input_loop(
+    route: InputRoute,
+    pending: Vec<Event>,
+    #[cfg(not(windows))] partial: crate::terminal::theme_probe::ColorAccumulator,
+) {
     #[cfg(windows)]
     {
         crate::terminal::host_input::run_input_loop(pending, |event| route.send(event));
@@ -718,17 +935,50 @@ fn input_loop(route: InputRoute, pending: Vec<Event>) {
 
     #[cfg(not(windows))]
     {
-        for event in pending {
-            if !route.send(event) {
-                return;
-            }
-        }
-        while let Ok(event) = read_event() {
-            if !route.send(event) {
-                break;
-            }
-        }
+        let reports = route.clone();
+        crate::terminal::theme_probe::set_host_report_handler(move |report| {
+            let message = match report {
+                crate::terminal::theme_probe::HostReport::Graphics(supported) => {
+                    remember_graphics_supported(supported);
+                    ClientMessage::HostGraphics { supported }
+                }
+            };
+            reports.send_if_generation(reports.generation(), message);
+        });
+        crate::terminal::theme_probe::run_input_loop(
+            pending,
+            partial,
+            |event| route.send(event),
+            |colors| {
+                let generation = route
+                    .colors
+                    .lock()
+                    .ok()
+                    .map(|mut cached| cached.store(Some(colors.clone())))
+                    .unwrap_or(0);
+                route.publish_terminal_colors(generation, Some(colors))
+            },
+        );
     }
+}
+
+fn handshake_terminal_colors(
+    colors: &std::sync::Arc<std::sync::Mutex<HostColorCache>>,
+) -> (u64, Option<crate::terminal::theme_probe::TerminalColors>) {
+    colors
+        .lock()
+        .map(|colors| (colors.generation, colors.colors.clone()))
+        .unwrap_or_default()
+}
+
+fn write_cached_terminal_colors<W: std::io::Write>(
+    route: &InputRoute,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    let (generation, colors) = handshake_terminal_colors(&route.colors);
+    protocol::write_message(writer, &ClientMessage::TerminalColors(colors))?;
+    route.note_delivered_terminal_colors(generation);
+    Ok(())
 }
 
 fn hello_message(cols: u16, rows: u16) -> ClientMessage {
@@ -739,8 +989,52 @@ fn hello_message(cols: u16, rows: u16) -> ClientMessage {
     }
 }
 
+fn graphics_support_slot() -> &'static std::sync::Mutex<bool> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(false))
+}
+
+pub(crate) fn remember_graphics_supported(supported: bool) {
+    *graphics_support_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = supported;
+}
+
+pub(crate) fn graphics_supported() -> bool {
+    *graphics_support_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn cell_fallback_slot() -> &'static std::sync::Mutex<Option<(u16, u16)>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<(u16, u16)>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(super) fn remember_cell_fallback(size: Option<(u16, u16)>) {
+    *cell_fallback_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = size;
+}
+
+pub(crate) fn reported_ioctl_cells() -> Option<(u16, u16)> {
+    let (width, height) = protocol::local_cell_pixels();
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn resolved_cell_pixels() -> (u16, u16) {
+    if let Some(size) = reported_ioctl_cells() {
+        return size;
+    }
+    cell_fallback_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or((0, 0))
+}
+
 pub(super) fn cell_pixels_message() -> ClientMessage {
-    let (cell_width_px, cell_height_px) = protocol::local_cell_pixels();
+    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
     ClientMessage::CellPixels {
         cell_width_px,
         cell_height_px,
@@ -748,7 +1042,7 @@ pub(super) fn cell_pixels_message() -> ClientMessage {
 }
 
 pub(super) fn resize_message(cols: u16, rows: u16) -> ClientMessage {
-    let (cell_width_px, cell_height_px) = protocol::local_cell_pixels();
+    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
     ClientMessage::Resize {
         cols,
         rows,
@@ -992,27 +1286,24 @@ fn write_osc8<W: Write>(
     writer.write_all(b"\x1b\\")
 }
 
-/// Overlay sparse OSC 8 runs after the ordinary Ratatui blit. The server sends
-/// a full frame whenever this projection changes, so clearing that frame also
-/// clears links which disappeared without changing their visible label.
-pub(super) fn paint_hyperlink_runs<W>(
-    terminal: &mut Terminal<CrosstermBackend<W>>,
+/// Overlay sparse OSC 8 runs after the ordinary cell blit and before the final
+/// cursor placement. The server sends a full frame whenever this projection
+/// changes, so clearing that frame also clears links which disappeared without
+/// changing their visible label. This must not show the cursor: the following
+/// CUP is the position where a new bar may appear.
+pub(super) fn write_hyperlink_runs<B>(
+    backend: &mut B,
     frame: &FrameData,
-    cursor: Option<(u16, u16)>,
-    cursor_visible: bool,
-    last_cursor: &mut Option<(u16, u16)>,
     truecolor: bool,
     allow_local_file_links: bool,
 ) -> std::io::Result<()>
 where
-    W: Write,
+    B: Backend<Error = std::io::Error> + Write,
 {
-    if frame.width == 0 {
+    if frame.width == 0 || frame.hyperlinks.is_empty() {
         return Ok(());
     }
-    let size = terminal.size()?;
-    let backend = terminal.backend_mut();
-    let mut wrote = false;
+    let size = backend.size()?;
     for run in &frame.hyperlinks {
         write_osc8(backend, Some(&run.uri), allow_local_file_links)?;
         let cells = (run.start..run.end)
@@ -1036,26 +1327,92 @@ where
         let close_result = write_osc8(backend, None, allow_local_file_links);
         draw_result?;
         close_result?;
-        wrote = true;
     }
-    if !wrote {
-        return Ok(());
-    }
-    restore_host_cursor(
-        backend,
-        size.width,
-        size.height,
-        cursor,
-        cursor_visible,
-        last_cursor,
-    )?;
-    Backend::flush(backend)
+    Ok(())
 }
 
 /// Visible in-bounds pane cell. Does not remap a compact/mobile row-0/1 caret
 /// onto the status line, and does not invent a prompt row.
 fn ime_position(cursor: Option<(u16, u16)>, tw: u16, th: u16) -> Option<(u16, u16)> {
     cursor.filter(|(x, y)| *x < tw && *y < th)
+}
+
+/// Styles actually written to the host during this client session.
+#[derive(Default)]
+pub(crate) struct AppliedHostCursor {
+    last: Option<protocol::HostCursorStyle>,
+    /// A DECSCUSR other than CSI 0 q was written.
+    shape_changed: bool,
+    /// OSC 12 was written. OSC 112 on exit is not sent unless this is set.
+    color_changed: bool,
+}
+
+pub(crate) fn write_host_graphics(
+    out: &mut impl std::io::Write,
+    graphics: &[u8],
+) -> std::io::Result<()> {
+    if graphics.is_empty() {
+        return Ok(());
+    }
+    out.write_all(graphics)
+}
+
+pub(crate) fn apply_host_cursor(
+    out: &mut impl std::io::Write,
+    style: protocol::HostCursorStyle,
+    session: &mut AppliedHostCursor,
+) -> std::io::Result<()> {
+    if session.last == Some(style) {
+        return Ok(());
+    }
+    let previous = session.last.replace(style);
+    // CSI 0 q restores the host terminal default. It is not a steady block:
+    // the parser treats 0 as "use the configured cursor" and 2 as the explicit
+    // steady block. Beam and underline stay explicit so the bar can breathe.
+    let shape = if !style.explicit {
+        "\u{1b}[0 q"
+    } else {
+        match (style.shape, style.blinking) {
+            (1, true) => "\u{1b}[3 q",
+            (1, false) => "\u{1b}[4 q",
+            (2, true) => "\u{1b}[5 q",
+            (2, false) => "\u{1b}[6 q",
+            (_, true) => "\u{1b}[1 q",
+            (_, false) => "\u{1b}[2 q",
+        }
+    };
+    write!(out, "{shape}")?;
+    if shape != "\u{1b}[0 q" {
+        session.shape_changed = true;
+    }
+    match style.color {
+        Some(color) => {
+            write!(out, "\u{1b}]12;#{:06x}\u{1b}\\", color & 0x00ff_ffff)?;
+            session.color_changed = true;
+        }
+        None if previous.is_some_and(|previous| previous.color.is_some()) => {
+            write!(out, "\u{1b}]112\u{1b}\\")?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Give the host terminal its own cursor back before leaving the alternate screen.
+pub(super) fn restore_applied_host_cursor(
+    out: &mut impl std::io::Write,
+    session: &AppliedHostCursor,
+) -> std::io::Result<()> {
+    if session.shape_changed {
+        write!(out, "\u{1b}[0 q")?;
+    }
+    if session.color_changed {
+        write!(out, "\u{1b}]112\u{1b}\\")?;
+    }
+    if session.shape_changed || session.color_changed {
+        out.flush()?;
+    }
+    Ok(())
 }
 
 fn restore_host_cursor<B: Backend>(
@@ -1094,6 +1451,9 @@ fn restore_host_cursor<B: Backend>(
 /// Hide, write cells, CUP to the pane PTY (hidden still parks), then show/hide.
 /// `backend.draw` walks the hardware cursor onto the last cell (e.g. a
 /// `working` spinner); IME must not observe that cell.
+///
+/// Cursor shape is not applied here. [`paint_host_frame`] writes it after the
+/// final CUP and before the cursor is shown.
 pub(super) fn paint<B>(
     terminal: &mut Terminal<B>,
     cells: &[(u16, u16, Cell)],
@@ -1123,6 +1483,316 @@ where
     restore_host_cursor(backend, tw, th, cursor, cursor_visible, last_cursor)?;
     backend.flush()?;
     Ok(())
+}
+
+/// Hide, draw cells, run `overlay` while the cursor stays hidden, CUP to the
+/// final cell, then write DECSCUSR / OSC 12 only if that cursor will be shown.
+/// A hidden caret only parks its position, so a new bar cannot cover a cell
+/// from the previous frame.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_host_frame<B, F>(
+    terminal: &mut Terminal<B>,
+    cells: &[(u16, u16, Cell)],
+    cursor: Option<(u16, u16)>,
+    cursor_visible: bool,
+    clear: bool,
+    last_cursor: &mut Option<(u16, u16)>,
+    style: protocol::HostCursorStyle,
+    host_cursor: &mut AppliedHostCursor,
+    overlay: F,
+) -> Result<()>
+where
+    B: Backend<Error = std::io::Error> + Write,
+    F: FnOnce(&mut B) -> std::io::Result<()>,
+{
+    let size = terminal.size()?;
+    let (tw, th) = (size.width, size.height);
+    let backend = terminal.backend_mut();
+    backend.hide_cursor()?;
+    if clear {
+        backend.clear()?;
+    }
+    backend.draw(
+        cells
+            .iter()
+            .filter(|(x, y, _)| *x < tw && *y < th)
+            .map(|(x, y, c)| (*x, *y, c)),
+    )?;
+    overlay(backend)?;
+    match ime_position(cursor, tw, th) {
+        Some((x, y)) => {
+            *last_cursor = Some((x, y));
+            backend.set_cursor_position(Position::new(x, y))?;
+            if cursor_visible {
+                apply_host_cursor(backend, style, host_cursor)?;
+                backend.show_cursor()?;
+            } else {
+                backend.hide_cursor()?;
+            }
+        }
+        None => {
+            if let Some((x, y)) = *last_cursor {
+                if x < tw && y < th {
+                    backend.set_cursor_position(Position::new(x, y))?;
+                }
+            }
+            backend.hide_cursor()?;
+        }
+    }
+    Backend::flush(backend)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod host_cursor_style {
+    fn cursor_style_bytes(style: crate::ipc::protocol::HostCursorStyle) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut session = super::AppliedHostCursor::default();
+        super::apply_host_cursor(&mut out, style, &mut session).unwrap();
+        out
+    }
+
+    #[test]
+    fn blinking_bar_uses_decscusr_and_osc12() {
+        let bytes = cursor_style_bytes(crate::ipc::protocol::HostCursorStyle {
+            shape: 2,
+            blinking: true,
+            color: Some(0x00ff_ffff),
+            explicit: true,
+        });
+        assert_eq!(bytes, b"\x1b[5 q\x1b]12;#ffffff\x1b\\");
+    }
+
+    #[test]
+    fn unset_style_is_decscusr_0_and_explicit_block_is_decscusr_2() {
+        let unset = cursor_style_bytes(crate::ipc::protocol::HostCursorStyle::default());
+        assert_eq!(unset, b"\x1b[0 q");
+        let steady = cursor_style_bytes(crate::ipc::protocol::HostCursorStyle {
+            explicit: true,
+            ..crate::ipc::protocol::HostCursorStyle::default()
+        });
+        assert_eq!(steady, b"\x1b[2 q");
+    }
+
+    #[test]
+    fn exit_restores_shape_only_after_a_change_and_color_only_after_osc12() {
+        let mut session = super::AppliedHostCursor::default();
+        let mut out = Vec::new();
+        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        assert!(out.is_empty());
+
+        super::apply_host_cursor(
+            &mut out,
+            crate::ipc::protocol::HostCursorStyle::default(),
+            &mut session,
+        )
+        .unwrap();
+        out.clear();
+        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        assert!(out.is_empty());
+
+        let mut session = super::AppliedHostCursor::default();
+        super::apply_host_cursor(
+            &mut Vec::new(),
+            crate::ipc::protocol::HostCursorStyle {
+                shape: 2,
+                blinking: true,
+                color: None,
+                explicit: true,
+            },
+            &mut session,
+        )
+        .unwrap();
+        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        assert_eq!(out, b"\x1b[0 q");
+
+        out.clear();
+        let mut session = super::AppliedHostCursor::default();
+        super::apply_host_cursor(
+            &mut Vec::new(),
+            crate::ipc::protocol::HostCursorStyle {
+                color: Some(0x00ff_ffff),
+                ..crate::ipc::protocol::HostCursorStyle::default()
+            },
+            &mut session,
+        )
+        .unwrap();
+        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        assert_eq!(out, b"\x1b]112\x1b\\");
+    }
+
+    #[test]
+    fn cursor_style_follows_the_final_cup_and_precedes_show() {
+        use std::io::{self, Write};
+
+        use ratatui::backend::Backend;
+        use ratatui::buffer::Cell;
+        use ratatui::layout::{Position, Rect, Size};
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+
+        struct OrderBackend {
+            bytes: Vec<u8>,
+            width: u16,
+            height: u16,
+            cursor: Position,
+            visible: bool,
+        }
+
+        impl Write for OrderBackend {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Backend for OrderBackend {
+            type Error = io::Error;
+
+            fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+            where
+                I: Iterator<Item = (u16, u16, &'a Cell)>,
+            {
+                for (x, y, cell) in content {
+                    write!(self, "\x1b[{};{}H{}", y + 1, x + 1, cell.symbol())?;
+                    self.cursor = Position::new(x, y);
+                }
+                Ok(())
+            }
+
+            fn hide_cursor(&mut self) -> io::Result<()> {
+                self.bytes.extend_from_slice(b"\x1b[?25l");
+                self.visible = false;
+                Ok(())
+            }
+
+            fn show_cursor(&mut self) -> io::Result<()> {
+                self.bytes.extend_from_slice(b"\x1b[?25h");
+                self.visible = true;
+                Ok(())
+            }
+
+            fn get_cursor_position(&mut self) -> io::Result<Position> {
+                Ok(self.cursor)
+            }
+
+            fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+                let position = position.into();
+                self.cursor = position;
+                write!(self, "\x1b[{};{}H", position.y + 1, position.x + 1)
+            }
+
+            fn clear(&mut self) -> io::Result<()> {
+                self.bytes.extend_from_slice(b"\x1b[2J");
+                Ok(())
+            }
+
+            fn clear_region(&mut self, _: ratatui::backend::ClearType) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn size(&self) -> io::Result<Size> {
+                Ok(Size {
+                    width: self.width,
+                    height: self.height,
+                })
+            }
+
+            fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+                Ok(ratatui::backend::WindowSize {
+                    columns_rows: Size {
+                        width: self.width,
+                        height: self.height,
+                    },
+                    pixels: Size {
+                        width: 0,
+                        height: 0,
+                    },
+                })
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let style = crate::ipc::protocol::HostCursorStyle {
+            shape: 2,
+            blinking: true,
+            color: Some(0x00ff_ffff),
+            explicit: true,
+        };
+        let mut cell = Cell::default();
+        cell.set_symbol("Z");
+        let cells = [(1, 0, cell)];
+        let backend = OrderBackend {
+            bytes: Vec::new(),
+            width: 8,
+            height: 4,
+            cursor: Position::ORIGIN,
+            visible: true,
+        };
+        let mut terminal = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 8, 4)),
+            },
+        )
+        .unwrap();
+        let mut last_cursor = None;
+        let mut last_style = super::AppliedHostCursor::default();
+        super::paint_host_frame(
+            &mut terminal,
+            &cells,
+            Some((3, 1)),
+            false,
+            false,
+            &mut last_cursor,
+            style,
+            &mut last_style,
+            |backend| {
+                backend.set_cursor_position(Position::new(0, 0))?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let hidden = terminal.backend_mut().bytes.clone();
+        let hidden = String::from_utf8(hidden).unwrap();
+        assert!(hidden.contains("\u{1b}[2;4H"), "{hidden:?}");
+        assert!(!hidden.contains("\u{1b}[5 q"), "{hidden:?}");
+        assert!(!hidden.contains("\u{1b}[?25h"), "{hidden:?}");
+        assert!(last_style.last.is_none());
+        assert!(!last_style.shape_changed);
+        assert!(!last_style.color_changed);
+
+        terminal.backend_mut().bytes.clear();
+        super::paint_host_frame(
+            &mut terminal,
+            &cells,
+            Some((3, 1)),
+            true,
+            false,
+            &mut last_cursor,
+            style,
+            &mut last_style,
+            |backend| {
+                backend.set_cursor_position(Position::new(0, 0))?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let shown = String::from_utf8(terminal.backend_mut().bytes.clone()).unwrap();
+        let cup = shown.rfind("\u{1b}[2;4H").expect(&shown);
+        let style_at = shown
+            .find("\u{1b}[5 q\u{1b}]12;#ffffff\u{1b}\\")
+            .expect(&shown);
+        let show_at = shown.find("\u{1b}[?25h").expect(&shown);
+        assert!(cup < style_at, "{shown:?}");
+        assert!(style_at < show_at, "{shown:?}");
+        assert!(!shown[..cup].contains("\u{1b}[5 q"), "{shown:?}");
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1328,6 +1998,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let diff = FrameDiff {
             width: 1,
@@ -1341,6 +2013,8 @@ mod tests {
             }],
             cursor: None,
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         for truecolor in [true, false] {
             let full = frame_cells(&frame, truecolor);
@@ -1376,6 +2050,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let cells = super::frame_cells(&frame, true);
         let syms: Vec<(u16, String)> = cells
@@ -1610,6 +2286,7 @@ mod tests {
         match protocol::read_message::<_, ServerMessage>(&mut reader).unwrap() {
             ServerMessage::Ready {
                 probe_terminal: true,
+                ..
             } => {}
             _ => panic!("terminal theme should request the client palette"),
         }
@@ -1620,6 +2297,7 @@ mod tests {
                 [238, 238, 238],
                 [20, 20, 20],
             ),
+            palette_mask: u16::MAX,
         };
         protocol::write_message(&mut writer, &ClientMessage::TerminalColors(Some(colors))).unwrap();
         writer.flush().unwrap();
@@ -1643,6 +2321,63 @@ mod tests {
 
         // `server` kills only the child handle spawned above, even if an
         // assertion panics. It never addresses an inherited production socket.
+    }
+
+    #[test]
+    fn reconnect_handshake_uses_the_latest_cached_host_colors() {
+        let cached = std::sync::Arc::new(std::sync::Mutex::new(super::HostColorCache::default()));
+        let route = super::InputRoute {
+            colors: std::sync::Arc::clone(&cached),
+            ..super::InputRoute::default()
+        };
+        let latest = crate::terminal::theme_probe::TerminalColors {
+            fg: [3, 3, 3],
+            bg: [4, 4, 4],
+            palette: [[0; 3]; 16],
+            palette_mask: 1,
+        };
+        if let Ok(mut slot) = route.colors.lock() {
+            slot.store(Some(latest.clone()));
+        }
+        assert_eq!(super::handshake_terminal_colors(&cached).1, Some(latest));
+    }
+
+    #[test]
+    fn handoff_keeps_the_latest_terminal_colors_until_the_writer_returns() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let colors = |bg: u8| crate::terminal::theme_probe::TerminalColors {
+            fg: [9, 9, 9],
+            bg: [bg, bg, bg],
+            palette: [[0; 3]; 16],
+            palette_mask: 0,
+        };
+        let route = super::InputRoute::default();
+        let first = Capture::default();
+        route.replace(Some(Box::new(first.clone())));
+        assert!(route.publish_terminal_colors(1, Some(colors(1))));
+        route.replace(None);
+        assert!(route.publish_terminal_colors(2, Some(colors(2))));
+        assert!(route.publish_terminal_colors(3, Some(colors(3))));
+        assert!(route.publish_terminal_colors(2, Some(colors(2))));
+        let second = Capture::default();
+        route.replace(Some(Box::new(second.clone())));
+        let bytes = second.0.lock().unwrap().clone();
+        let mut cursor = std::io::Cursor::new(bytes);
+        match super::protocol::read_message::<_, ClientMessage>(&mut cursor).unwrap() {
+            ClientMessage::TerminalColors(Some(reported)) => assert_eq!(reported.bg, [3, 3, 3]),
+            _ => panic!("expected the newest host colors"),
+        }
+        assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
     }
 
     /// Subprocess entry point for `real_server_accepts_a_terminal_palette`.
@@ -1742,6 +2477,72 @@ mod render_tests {
             }
             assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
         }
+    }
+
+    #[test]
+    fn color_flush_sends_the_queued_clipboard_receipt_without_another_key() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct HeldWriter {
+            bytes: Arc<Mutex<Vec<u8>>>,
+            entered: Option<mpsc::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Write for HeldWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                self.bytes.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let route = InputRoute::default();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        route.replace(Some(Box::new(HeldWriter {
+            bytes: bytes.clone(),
+            entered: Some(entered_tx),
+            release: release_rx,
+        })));
+        let generation = route.generation();
+        let publishing = route.clone();
+        let publish = thread::spawn(move || {
+            publishing.publish_terminal_colors(
+                1,
+                Some(crate::terminal::theme_probe::TerminalColors {
+                    fg: [1, 1, 1],
+                    bg: [2, 2, 2],
+                    palette: [[0; 3]; 16],
+                    palette_mask: 0,
+                }),
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        route.send_if_generation(generation, ClientMessage::ClipboardSucceeded { receipt: 9 });
+        release_tx.send(()).unwrap();
+        assert!(publish.join().unwrap());
+        let captured = bytes.lock().unwrap().clone();
+        let mut cursor = std::io::Cursor::new(captured);
+        assert!(matches!(
+            protocol::read_message(&mut cursor).unwrap(),
+            ClientMessage::TerminalColors(Some(colors)) if colors.bg == [2, 2, 2]
+        ));
+        assert!(
+            matches!(
+                protocol::read_message(&mut cursor).unwrap(),
+                ClientMessage::ClipboardSucceeded { receipt: 9 }
+            ),
+            "a clipboard receipt queued during the color write must leave with that writer"
+        );
+        assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
     }
 
     #[test]
@@ -1962,6 +2763,8 @@ mod render_tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let f1 = FrameData {
             width: 3,
@@ -1970,6 +2773,8 @@ mod render_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 0)),
             cursor_visible: true,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
 
         let mut term = Terminal::new(TestBackend::new(3, 1)).unwrap();
@@ -1990,6 +2795,8 @@ mod render_tests {
             runs: protocol::diff_runs(&f0, &f1),
             cursor: f1.cursor,
             cursor_visible: f1.cursor_visible,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2003,7 +2810,12 @@ mod render_tests {
 
         // The terminal now shows f1 — the client stays correct without ever
         // re-blitting the whole frame.
-        let got = protocol::frame_from_buffer(term.backend().buffer(), None, false);
+        let got = protocol::frame_from_buffer(
+            term.backend().buffer(),
+            None,
+            false,
+            protocol::HostCursorStyle::default(),
+        );
         assert_eq!(got.cells, f1.cells);
     }
 }
@@ -2105,6 +2917,8 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut last = None;
         paint(
@@ -2131,6 +2945,8 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let diff = FrameDiff {
             width: 8,
@@ -2138,6 +2954,8 @@ mod paint_tests {
             runs: protocol::diff_runs(&f0, &f1),
             cursor: Some((1, 4)),
             cursor_visible: true,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2167,6 +2985,8 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut last = None;
         paint(
@@ -2192,6 +3012,8 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let diff = FrameDiff {
             width: 8,
@@ -2199,6 +3021,8 @@ mod paint_tests {
             runs: protocol::diff_runs(&f0, &f1),
             cursor: Some((1, 4)),
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2229,6 +3053,8 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,
@@ -2261,6 +3087,8 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((3, 5)),
             cursor_visible: false,
+            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         paint(
             &mut term,

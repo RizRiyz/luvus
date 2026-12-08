@@ -371,7 +371,14 @@ impl App {
         let pane_id = self.resolve_backend_runtime(params, true)?;
         let key = required_bounded_string(params, "key", 32, true)?;
         let pane = &self.panes[&pane_id];
-        let bytes = backend_key_bytes(key, pane.application_cursor()).ok_or_else(|| {
+        let modes = pane.key_encoding_modes();
+        let bytes = backend_key_bytes(
+            key,
+            modes.application_cursor,
+            modes.protocol,
+            self.config.shift_enter_bytes(),
+        )
+        .ok_or_else(|| {
             BackendError::mutation(
                 "invalid_params",
                 "unsupported logical key",
@@ -793,6 +800,9 @@ impl App {
         let shell = crate::platform::resolve_shell(&self.config.shell);
         let history_budget = self.config.scrollback_bytes();
         let appearance = self.pane_appearance;
+        let host_draw = self.host_draw.clone();
+        let kitty_pipeline = self.kitty_pipeline.clone();
+        let runtime_cells = self.runtime_cells.clone();
         let app_tx = self.app_tx.clone();
         let event_tx = self.app_tx.clone();
         let pending_deletes = self
@@ -801,6 +811,9 @@ impl App {
             .cloned()
             .collect::<Vec<_>>();
         std::thread::spawn(move || {
+            crate::terminal::kitty_graphics::install_host_draw(host_draw);
+            crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline);
+            crate::terminal::kitty_graphics::install_runtime_source(runtime_cells);
             let canonical = std::fs::canonicalize(&cwd)
                 .map_err(|_| "cwd does not exist or cannot be resolved".to_string())
                 .and_then(|resolved| {
@@ -1704,60 +1717,26 @@ pub(super) fn bounded_text(text: &str, max_bytes: usize) -> String {
         .collect()
 }
 
-fn backend_key_bytes(key: &str, application_cursor: bool) -> Option<Vec<u8>> {
-    let sequence: &[u8] = match key {
-        "enter" => b"\r",
-        "escape" => b"\x1b",
-        "tab" => b"\t",
-        "backtab" => b"\x1b[Z",
-        "up" if application_cursor => b"\x1bOA",
-        "up" => b"\x1b[A",
-        "down" if application_cursor => b"\x1bOB",
-        "down" => b"\x1b[B",
-        "right" if application_cursor => b"\x1bOC",
-        "right" => b"\x1b[C",
-        "left" if application_cursor => b"\x1bOD",
-        "left" => b"\x1b[D",
-        "home" if application_cursor => b"\x1bOH",
-        "home" => b"\x1b[H",
-        "end" if application_cursor => b"\x1bOF",
-        "end" => b"\x1b[F",
-        "backspace" => b"\x7f",
-        "delete" => b"\x1b[3~",
-        "pageup" => b"\x1b[5~",
-        "pagedown" => b"\x1b[6~",
-        "ctrl-a" => b"\x01",
-        "ctrl-b" => b"\x02",
-        "ctrl-c" => b"\x03",
-        "ctrl-d" => b"\x04",
-        "ctrl-e" => b"\x05",
-        "ctrl-f" => b"\x06",
-        "ctrl-g" => b"\x07",
-        "ctrl-k" => b"\x0b",
-        "ctrl-l" => b"\x0c",
-        "ctrl-n" => b"\x0e",
-        "ctrl-o" => b"\x0f",
-        "ctrl-p" => b"\x10",
-        "ctrl-r" => b"\x12",
-        "ctrl-t" => b"\x14",
-        "ctrl-u" => b"\x15",
-        "ctrl-w" => b"\x17",
-        "ctrl-y" => b"\x19",
-        "alt-d" => b"\x1bd",
-        "space" => b" ",
-        "digit-0" => b"0",
-        "digit-1" => b"1",
-        "digit-2" => b"2",
-        "digit-3" => b"3",
-        "digit-4" => b"4",
-        "digit-5" => b"5",
-        "digit-6" => b"6",
-        "digit-7" => b"7",
-        "digit-8" => b"8",
-        "digit-9" => b"9",
-        _ => return None,
-    };
-    Some(sequence.to_vec())
+fn backend_key_bytes(
+    key: &str,
+    application_cursor: bool,
+    protocol: crate::terminal::keyboard::KeyboardProtocol,
+    newline: &[u8],
+) -> Option<Vec<u8>> {
+    let event = backend::control_key(key)?;
+    let mut bytes =
+        super::input::encode_key_with_modes(&event, newline, application_cursor, protocol)?;
+    // A logical stream key is a complete tap, not a held physical key. Apps
+    // requesting Kitty event types must not be left with a pressed key forever.
+    if protocol.reports_event_types() {
+        let release = KeyEvent::new_with_kind(event.code, event.modifiers, KeyEventKind::Release);
+        if let Some(released) =
+            super::input::encode_key_with_modes(&release, newline, application_cursor, protocol)
+        {
+            bytes.extend(released);
+        }
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -1792,11 +1771,95 @@ mod tests {
         assert_eq!(response["error"]["dispatch"], "not_started");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn backend_worker_uses_current_geometry_and_kitty_setting_before_app_accept() {
+        let _env = crate::persist::test_env("backend-current-geometry");
+        for (old, enabled) in [((0, 0), true), ((20, 20), true), ((0, 0), false)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            app.config.kitty_graphics = enabled;
+            app.refresh_host_draw();
+            app.set_client_cell_pixels(old.0, old.1);
+            let (reply, _response) = std::sync::mpsc::channel();
+            let payload = format!("{}=", "A".repeat(1067));
+            // A second upload is gated by input so the live worker can observe
+            // a setting flip without ever being inserted into app.panes.
+            let script = format!(
+                "printf '\\033_Ga=T,f=32,s=20,v=10,i=5,q=2;{payload}\\033\\\\A'; read -r line; printf '\\033[H\\033_Ga=T,f=32,s=20,v=10,i=6,q=2;{payload}\\033\\\\B'; sleep 10"
+            );
+            app.start_backend_create(ApiRequest {
+                id: "geometry-race".into(),
+                method: "terminal.backend.create".into(),
+                params: json!({"cwd":std::env::current_dir().unwrap(),
+                    "placement":{"kind":"workspace"}, "focus":false,
+                    "command":["/bin/sh", "-c", script]}),
+                reply,
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let event = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if matches!(event, AppEvent::BackendCreatePreflight { .. }) {
+                    // Worker captured its source already and is blocked here.
+                    app.set_client_cell_pixels(10, 10);
+                    app.handle_event(event);
+                    break;
+                }
+                app.handle_event(event);
+            }
+            let pane = loop {
+                let event = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if let AppEvent::BackendCreateReady { result, .. } = event {
+                    break result.unwrap();
+                }
+            };
+            // Do not accept Ready: the PTY is live while absent from app.panes.
+            for (marker, graphics_enabled) in [('A', enabled), ('B', !enabled)] {
+                loop {
+                    let engine = pane.engine.lock().unwrap();
+                    if engine.screen_rows().join("").contains(marker) {
+                        let cursor = engine.cursor();
+                        assert_eq!(
+                            (cursor.x, cursor.y),
+                            if graphics_enabled {
+                                (3, 1)
+                            } else {
+                                // The hidden-image marker precedes the text.
+                                (crate::i18n::EN.image_hidden.len() as u16 + 1, 0)
+                            }
+                        );
+                        assert_eq!(
+                            engine.retained_kitty_images().len(),
+                            usize::from(marker == 'B' || enabled)
+                        );
+                        break;
+                    }
+                    drop(engine);
+                    assert!(Instant::now() < deadline, "pre-accept PTY output timed out");
+                    let _ = rx.recv_timeout(Duration::from_millis(10));
+                }
+                if marker == 'A' {
+                    app.config.kitty_graphics = !enabled;
+                    app.refresh_host_draw();
+                    pane.send(b"\n");
+                }
+            }
+            drop(pane);
+        }
+    }
+
     #[test]
     fn backend_create_defaults_to_restorable_without_changing_the_response_shape() {
         let _env = crate::persist::test_env("backend-create-restore-default");
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
+        app.host_draw
+            .store(true, std::sync::atomic::Ordering::Release);
+        app.set_client_cell_pixels(10, 20);
         let (reply, response) = std::sync::mpsc::channel();
         app.start_backend_create(ApiRequest {
             id: "create-restore-default".into(),
@@ -1834,6 +1897,20 @@ mod tests {
                 .unwrap(),
         );
         assert!(!app.backend_non_restorable.contains(&pane));
+        // The creation worker has its own thread-local defaults. Its engine
+        // must use the app Arc, not a permanently-false worker-local flag.
+        assert!(app.panes[&pane]
+            .engine
+            .lock()
+            .unwrap()
+            .host_graphics_ready());
+        app.host_draw
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(!app.panes[&pane]
+            .engine
+            .lock()
+            .unwrap()
+            .host_graphics_ready());
         let inventory = app.backend_inventory(&json!({})).unwrap();
         let pane_id = pane.0.to_string();
         let terminal = inventory["terminals"]
@@ -2514,15 +2591,70 @@ mod tests {
 
     #[test]
     fn logical_keys_are_strict_and_mode_aware() {
-        assert_eq!(backend_key_bytes("left", false).unwrap(), b"\x1b[D");
-        assert_eq!(backend_key_bytes("left", true).unwrap(), b"\x1bOD");
-        assert_eq!(backend_key_bytes("ctrl-k", false).unwrap(), b"\x0b");
-        assert_eq!(backend_key_bytes("alt-d", false).unwrap(), b"\x1bd");
-        assert_eq!(backend_key_bytes("ctrl-a", false).unwrap(), b"\x01");
-        assert_eq!(backend_key_bytes("ctrl-r", false).unwrap(), b"\x12");
-        assert_eq!(backend_key_bytes("ctrl-y", false).unwrap(), b"\x19");
-        assert!(backend_key_bytes("ctrl-z", false).is_none());
-        assert!(backend_key_bytes("raw-escape", false).is_none());
+        use crate::terminal::keyboard::{KeyboardProtocol, KittyKeyboardFlags};
+        let legacy = |key: &str, app_cursor: bool| {
+            backend_key_bytes(key, app_cursor, KeyboardProtocol::Legacy, b"\n")
+        };
+        assert_eq!(legacy("left", false).unwrap(), b"\x1b[D");
+        assert_eq!(legacy("left", true).unwrap(), b"\x1bOD");
+        assert_eq!(legacy("ctrl-k", false).unwrap(), b"\x0b");
+        assert_eq!(legacy("alt-d", false).unwrap(), b"\x1bd");
+        assert_eq!(legacy("ctrl-a", false).unwrap(), b"\x01");
+        for letter in b'a'..=b'z' {
+            let key = format!("ctrl-{}", char::from(letter));
+            assert_eq!(legacy(&key, false).unwrap(), [letter - b'a' + 1]);
+        }
+        assert_eq!(legacy("ctrl-space", false).unwrap(), b"\x00");
+        assert_eq!(legacy("ctrl-shift-space", false).unwrap(), b"\x00");
+        assert_eq!(legacy("ctrl-left", true).unwrap(), b"\x1b[1;5D");
+        assert_eq!(legacy("ctrl-shift-right", false).unwrap(), b"\x1b[1;6C");
+        assert_eq!(legacy("shift-enter", false).unwrap(), b"\n");
+        assert_eq!(legacy("shift-tab", false).unwrap(), b"\x1b[Z");
+        assert!(legacy("raw-escape", false).is_none());
+        let kitty = KeyboardProtocol::Kitty {
+            flags: KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES,
+        };
+        for (key, bytes) in [
+            ("ctrl-a", &b"\x1b[97;5u"[..]),
+            ("ctrl-space", &b"\x1b[32;5u"[..]),
+            ("ctrl-shift-space", &b"\x1b[32;6u"[..]),
+            ("shift-enter", &b"\x1b[13;2u"[..]),
+            ("ctrl-enter", &b"\x1b[13;5u"[..]),
+            ("ctrl-shift-enter", &b"\x1b[13;6u"[..]),
+        ] {
+            assert_eq!(backend_key_bytes(key, false, kitty, b"\n").unwrap(), bytes);
+        }
+        let report_all = KeyboardProtocol::Kitty {
+            flags: KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
+        };
+        assert_eq!(
+            backend_key_bytes("ctrl-shift-space", false, report_all, b"\n").unwrap(),
+            b"\x1b[32;6u"
+        );
+        let events = KeyboardProtocol::Kitty {
+            flags: KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KittyKeyboardFlags::REPORT_EVENT_TYPES,
+        };
+        assert_eq!(
+            backend_key_bytes("ctrl-enter", false, events, b"\n").unwrap(),
+            b"\x1b[13;5u\x1b[13;5:3u"
+        );
+        assert_eq!(
+            backend_key_bytes("ctrl-shift-a", false, events, b"\n").unwrap(),
+            b"\x1b[97;6u\x1b[97;6:3u"
+        );
+        assert_eq!(
+            backend_key_bytes("ctrl-shift-space", false, events, b"\n").unwrap(),
+            b"\x1b[32;6u\x1b[32;6:3u"
+        );
+        assert_eq!(
+            backend_key_bytes("ctrl-left", false, events, b"\n").unwrap(),
+            b"\x1b[1;5D\x1b[1;5:3D"
+        );
+        assert_eq!(
+            backend_key_bytes("backspace", false, events, b"\n").unwrap(),
+            b"\x7f"
+        );
     }
 
     #[test]

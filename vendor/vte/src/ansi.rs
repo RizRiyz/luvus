@@ -291,6 +291,12 @@ impl<T: Timeout> Processor<T> {
         Self::default()
     }
 
+    /// Whether input can be handed to an external stream processor without
+    /// splitting an escape sequence, codepoint, or synchronized update.
+    pub fn is_ground(&self) -> bool {
+        !self.state.sync_state.timeout.pending_timeout() && self.parser.is_ground()
+    }
+
     /// Synchronized update timeout.
     pub fn sync_timeout(&self) -> &T {
         &self.state.sync_state.timeout
@@ -574,6 +580,9 @@ pub trait Handler {
     /// Substitute char under cursor.
     fn substitute(&mut self) {}
 
+    /// A Kitty graphics command asked to display an image.
+    fn kitty_image_display(&mut self) {}
+
     /// Newline.
     fn newline(&mut self) {}
 
@@ -668,6 +677,14 @@ pub trait Handler {
     /// DECKPNM - Set keypad to numeric mode (digits instead of ESCape seq).
     fn unset_keypad_application_mode(&mut self) {}
 
+    /// Observe one completed OSC parameter after the terminal has applied it.
+    ///
+    /// Hosts can record child color changes here without scanning the raw
+    /// chunk before queries in the same chunk are answered.
+    fn osc_start(&mut self) {}
+
+    fn osc_parameter(&mut self, _param: &[u8]) {}
+
     /// Set one of the graphic character sets, G0 to G3, as the active charset.
     ///
     /// 'Invoke' one of G0 to G3 in the GL area. Also referred to as shift in,
@@ -688,6 +705,15 @@ pub trait Handler {
 
     /// Reset an indexed color to original value.
     fn reset_color(&mut self, _: usize) {}
+
+    /// Receive an OSC 7501 Program Status Protocol report.
+    fn program_status(&mut self, _: &[u8], _: bool) {}
+
+    /// Receive an OSC 133 shell prompt marker.
+    fn prompt_start(&mut self) {}
+
+    /// Receive an OSC 133 command/output start marker.
+    fn command_start(&mut self) {}
 
     /// Store data into clipboard.
     fn clipboard_store(&mut self, _: u8, _: &[u8]) {}
@@ -1345,6 +1371,11 @@ where
     }
 
     #[inline]
+    fn kitty_image_display(&mut self) {
+        self.handler.kitty_image_display();
+    }
+
+    #[inline]
     fn put(&mut self, byte: u8) {
         debug!("[unhandled put] byte={:?}", byte);
     }
@@ -1506,6 +1537,20 @@ where
                     return;
                 }
                 unhandled(params);
+            },
+
+            // Program Status Protocol.
+            b"7501" if params.len() == 2 => {
+                self.handler.program_status(params[1], bell_terminated);
+            },
+
+            // OSC 133;A marks the beginning of a new shell prompt.
+            b"133" if params.get(1).is_some_and(|value| *value == b"A") => {
+                self.handler.prompt_start();
+            },
+
+            b"133" if params.get(1).is_some_and(|value| *value == b"C") => {
+                self.handler.command_start();
             },
 
             // Set clipboard.

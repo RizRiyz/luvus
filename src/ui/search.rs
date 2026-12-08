@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::app::App;
 use crate::search::{SearchMatch, SearchScope};
@@ -30,27 +30,20 @@ fn highlighted_label<'a>(result: &'a SearchMatch, base: Style, accent: Style) ->
     Line::from(spans)
 }
 
-pub(super) fn draw_search(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
-    {
-        let buf = f.buffer_mut();
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_bg(t.crust);
-                }
-            }
-        }
-    }
+fn modal_rect(area: Rect) -> Rect {
+    super::help::centered_rect(
+        area,
+        area.width.saturating_sub(2).min(100),
+        area.height.saturating_sub(2).min(40),
+    )
+}
 
-    let width = area.width.saturating_sub(2).min(100);
-    let height = area.height.saturating_sub(2).min(40);
-    let modal = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    f.render_widget(Clear, modal);
+pub(super) fn draw_search(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+    f.cover_graphics(area);
+    f.dim_overlay_background(area, None, t.crust);
+
+    let modal = modal_rect(area);
+    f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.accent).bg(t.base))

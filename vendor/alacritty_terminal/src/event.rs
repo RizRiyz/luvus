@@ -21,6 +21,18 @@ pub enum Event {
     /// Reset to the default window title.
     ResetTitle,
 
+    /// OSC 7501 Program Status Protocol report from the child.
+    ProgramStatus(Vec<u8>, bool),
+
+    /// Full terminal reset (RIS), which clears OSC 7501 records.
+    ProgramStatusReset,
+
+    /// OSC 133 prompt start, which ends transient program status records.
+    ProgramStatusPromptStart,
+
+    /// OSC 133 C command start ends results left behind by the last command.
+    ProgramStatusCommandStart,
+
     /// Request to store a text string in the clipboard.
     ClipboardStore(ClipboardType, String),
 
@@ -64,6 +76,12 @@ pub enum Event {
 impl Debug for Event {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Event::ProgramStatus(body, bell) => {
+                write!(f, "ProgramStatus({} bytes, bell={bell})", body.len())
+            }
+            Event::ProgramStatusReset => write!(f, "ProgramStatusReset"),
+            Event::ProgramStatusPromptStart => write!(f, "ProgramStatusPromptStart"),
+            Event::ProgramStatusCommandStart => write!(f, "ProgramStatusCommandStart"),
             Event::ClipboardStore(ty, text) => write!(f, "ClipboardStore({ty:?}, {text})"),
             Event::ClipboardLoad(ty, _) => write!(f, "ClipboardLoad({ty:?})"),
             Event::TextAreaSizeRequest(_) => write!(f, "TextAreaSizeRequest"),
@@ -106,6 +124,12 @@ pub trait OnResize {
 /// Event Loop for notifying the renderer about terminal events.
 pub trait EventListener {
     fn send_event(&self, _event: Event) {}
+
+    /// A child color was set or reset at the moment the parser executes it.
+    ///
+    /// `None` is a reset. Queries are not reported here; they arrive separately
+    /// as `Event::ColorRequest` and must observe only earlier operations.
+    fn child_color(&self, _index: usize, _color: Option<Rgb>) {}
 }
 
 /// Null sink for events.

@@ -5,7 +5,7 @@
 use super::*;
 use crate::app::{GeneralRow, LayoutRow, ModuleRow, SettingsTab};
 use crate::module::manifest::SettingKind;
-use ratatui::widgets::{Borders, Clear};
+use ratatui::widgets::Borders;
 
 pub(super) struct SettingsHits {
     pub modal: Rect,
@@ -14,7 +14,7 @@ pub(super) struct SettingsHits {
     pub ctls: Vec<(usize, Rect)>,
     pub theme_remove: Vec<(String, Rect)>,
     pub arrows: Vec<(usize, i32, Rect)>,
-    pub layout_scroll: usize,
+    pub list_scroll: usize,
 }
 
 fn format_history_budget(bytes: usize) -> String {
@@ -95,7 +95,7 @@ pub(super) fn draw_settings(
         centered_rect(area, w, h)
     };
 
-    f.render_widget(Clear, modal);
+    f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.border_focus).bg(t.surface0))
@@ -103,10 +103,10 @@ pub(super) fn draw_settings(
     let inner = block.inner(modal);
     f.render_widget(block, modal);
 
-    let (tab, cursor, layout_scroll) = app
+    let (tab, cursor, list_scroll) = app
         .settings
         .as_ref()
-        .map(|u| (u.tab, u.cursor, u.layout_scroll))
+        .map(|u| (u.tab, u.cursor, u.list_scroll))
         .unwrap_or((SettingsTab::Theme, 0, 0));
 
     // ── title bar ──
@@ -153,7 +153,7 @@ pub(super) fn draw_settings(
             ctls: Vec::new(),
             theme_remove: Vec::new(),
             arrows: Vec::new(),
-            layout_scroll,
+            list_scroll,
         };
     }
 
@@ -242,8 +242,8 @@ pub(super) fn draw_settings(
         inner.width,
         content_bottom.saturating_sub(content_y),
     );
-    let (ctls, theme_remove, arrows, layout_scroll) =
-        draw_content(f, content, tab, cursor, layout_scroll, app, t);
+    let (ctls, theme_remove, arrows, list_scroll) =
+        draw_content(f, content, tab, cursor, list_scroll, app, t);
 
     // ── footer hint (Keys tab gets its own rebind/reset hints) ──
     let footer_y = inner.bottom().saturating_sub(1);
@@ -299,7 +299,7 @@ pub(super) fn draw_settings(
         ctls,
         theme_remove,
         arrows,
-        layout_scroll,
+        list_scroll,
     }
 }
 
@@ -315,14 +315,14 @@ fn draw_content(
     area: Rect,
     tab: SettingsTab,
     cursor: usize,
-    layout_scroll: usize,
+    list_scroll: usize,
     app: &App,
     t: &Theme,
 ) -> Content {
     let mut ctls = Vec::new();
     let mut theme_remove = Vec::new();
     let mut arrows = Vec::new();
-    let mut resolved_layout_scroll = layout_scroll;
+    let mut resolved_list_scroll = list_scroll;
     let cat = app.catalog;
     match tab {
         SettingsTab::Theme => {
@@ -330,7 +330,7 @@ fn draw_content(
             // more palettes than fit a short modal).
             let avail = area.height.max(1) as usize;
             let themes = app.theme_registry.entries();
-            let total = themes.len();
+            let total = themes.len() + crate::app::THEME_FOLLOW_ROWS;
             let scroll = cursor
                 .saturating_sub(avail.saturating_sub(1))
                 .min(total.saturating_sub(avail));
@@ -343,7 +343,51 @@ fn draw_content(
                 .max()
                 .unwrap_or(9);
             for (vi, i) in (scroll..total).take(avail).enumerate() {
-                let entry = &themes[i];
+                if i < crate::app::THEME_FOLLOW_ROWS {
+                    let y = area.y + vi as u16;
+                    match i {
+                        0 => ctls.push(ctl_row(
+                            f,
+                            area,
+                            y,
+                            i,
+                            cursor,
+                            cat.set_theme_follow,
+                            toggle(app.config.theme_follow.auto_switch, t),
+                            t,
+                        )),
+                        1 => {
+                            let row = slider_row(
+                                f,
+                                area,
+                                y,
+                                i,
+                                cursor == i,
+                                cat.set_theme_follow_dark,
+                                app.theme_follow_label(true),
+                                t,
+                                &mut arrows,
+                            );
+                            ctls.push((i, row));
+                        }
+                        _ => {
+                            let row = slider_row(
+                                f,
+                                area,
+                                y,
+                                i,
+                                cursor == i,
+                                cat.set_theme_follow_light,
+                                app.theme_follow_label(false),
+                                t,
+                                &mut arrows,
+                            );
+                            ctls.push((i, row));
+                        }
+                    }
+                    continue;
+                }
+                let entry = &themes[i - crate::app::THEME_FOLLOW_ROWS];
                 let name = entry.id.as_str();
                 let row = Rect::new(area.x, area.y + vi as u16, area.width, 1);
                 let sel = i == cursor;
@@ -489,8 +533,8 @@ fn draw_content(
                 .iter()
                 .position(|v| matches!(v, V::Ctl(i) if *i == cursor))
                 .unwrap_or(0);
-            let scroll = keep_visible_scroll(layout_scroll, cur_vis, avail, vis.len());
-            resolved_layout_scroll = scroll;
+            let scroll = keep_visible_scroll(list_scroll, cur_vis, avail, vis.len());
+            resolved_list_scroll = scroll;
             for (row_i, v) in vis.iter().enumerate().skip(scroll).take(avail) {
                 let y = area.y + (row_i - scroll) as u16;
                 let i = match v {
@@ -697,6 +741,18 @@ fn draw_content(
                             t,
                         ));
                     }
+                    LayoutRow::DiffProvider => {
+                        ctls.push(ctl_row(
+                            f,
+                            area,
+                            y,
+                            i,
+                            cursor,
+                            cat.set_diff_provider,
+                            picker(app.config.layout.diff_provider.as_str(), t),
+                            t,
+                        ));
+                    }
                     LayoutRow::DiffLiveRefresh => {
                         ctls.push(ctl_row(
                             f,
@@ -777,35 +833,54 @@ fn draw_content(
         SettingsTab::General => {
             // The two file choosers (which viewer, then what a click does), then
             // a blank gap + `── Notifications ──` divider and the sound rows,
-            // mirroring the Layout tab's Docks section.
+            // mirroring the Layout tab's Docks section. The list scrolls to keep
+            // the cursor visible, so every row stays reachable on a short
+            // terminal.
             let rows = app.general_rows();
             let sec = app.general_section_start();
             let n = &app.config.notifications;
             let file_open = app.file_open_label();
             let file_click = app.file_click_label();
-            let mut y = area.y;
-            for (i, row) in rows.iter().enumerate() {
+            enum V {
+                Ctl(usize),
+                Blank,
+                Divider,
+            }
+            let mut vis = Vec::with_capacity(rows.len() + 2);
+            for i in 0..rows.len() {
                 if i == sec {
-                    y += 1; // blank line before the section
-                    if y >= area.bottom() {
-                        break;
+                    vis.push(V::Blank);
+                    vis.push(V::Divider);
+                }
+                vis.push(V::Ctl(i));
+            }
+            let avail = area.height.max(1) as usize;
+            let cur_vis = vis
+                .iter()
+                .position(|v| matches!(v, V::Ctl(i) if *i == cursor))
+                .unwrap_or(0);
+            let scroll = keep_visible_scroll(list_scroll, cur_vis, avail, vis.len());
+            resolved_list_scroll = scroll;
+            for (row_i, v) in vis.iter().enumerate().skip(scroll).take(avail) {
+                let y = area.y + (row_i - scroll) as u16;
+                let i = match v {
+                    V::Blank => continue,
+                    V::Divider => {
+                        hline(f, area.x, y, area.width, t);
+                        let label = format!(" {} ", cat.tab_notify);
+                        let w = (display_width(&label) as u16).min(area.width);
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                label,
+                                Style::new().fg(t.subtext0).bg(t.surface0),
+                            )),
+                            Rect::new(area.x + 2, y, w, 1),
+                        );
+                        continue;
                     }
-                    hline(f, area.x, y, area.width, t);
-                    let label = format!(" {} ", cat.tab_notify);
-                    let w = (display_width(&label) as u16).min(area.width);
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
-                            label,
-                            Style::new().fg(t.subtext0).bg(t.surface0),
-                        )),
-                        Rect::new(area.x + 2, y, w, 1),
-                    );
-                    y += 1;
-                }
-                if y >= area.bottom() {
-                    break;
-                }
-                match row {
+                    V::Ctl(i) => *i,
+                };
+                match rows[i] {
                     GeneralRow::FileOpen => {
                         let r = slider_row(
                             f,
@@ -908,6 +983,26 @@ fn draw_content(
                         toggle(app.config.layout.new_pane_to_workspace_root, t),
                         t,
                     )),
+                    GeneralRow::FocusFollowsMouse => ctls.push(ctl_row(
+                        f,
+                        area,
+                        y,
+                        i,
+                        cursor,
+                        cat.set_focus_follows_mouse,
+                        toggle(app.config.layout.focus_follows_mouse, t),
+                        t,
+                    )),
+                    GeneralRow::KittyGraphics => ctls.push(ctl_row(
+                        f,
+                        area,
+                        y,
+                        i,
+                        cursor,
+                        cat.set_kitty_graphics,
+                        toggle(app.config.kitty_graphics, t),
+                        t,
+                    )),
                     GeneralRow::AgentTitle => ctls.push(ctl_row(
                         f,
                         area,
@@ -979,7 +1074,6 @@ fn draw_content(
                         t,
                     )),
                 }
-                y += 1;
             }
         }
         SettingsTab::Integrations => {
@@ -1385,7 +1479,7 @@ fn draw_content(
             }
         }
     }
-    (ctls, theme_remove, arrows, resolved_layout_scroll)
+    (ctls, theme_remove, arrows, resolved_list_scroll)
 }
 
 /// Preserve the current viewport whenever the selected row is already visible;
@@ -1435,7 +1529,7 @@ pub(super) fn draw_module_setting_prompt(f: &mut RenderTarget, area: Rect, app: 
         w,
         h,
     );
-    f.render_widget(Clear, rect);
+    f.clear_overlay(rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.border_focus).bg(t.surface0))
@@ -1707,14 +1801,8 @@ fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
 
 /// Dim the whole frame toward `crust` so the dialog reads as focused.
 fn dim_backdrop(f: &mut RenderTarget, area: Rect, t: &Theme) {
-    let buf = f.buffer_mut();
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.set_fg(t.overlay0);
-            cell.set_bg(t.crust);
-        }
-    }
+    f.cover_graphics(area);
+    f.dim_overlay_background(area, Some(t.overlay0), t.crust);
 }
 
 fn hline(f: &mut RenderTarget, x: u16, y: u16, w: u16, t: &Theme) {
@@ -1835,12 +1923,47 @@ mod tests {
     }
 
     #[test]
-    fn layout_scroll_moves_only_when_selection_leaves_the_viewport() {
+    fn list_scroll_moves_only_when_selection_leaves_the_viewport() {
         assert_eq!(keep_visible_scroll(10, 15, 12, 40), 10);
         assert_eq!(keep_visible_scroll(10, 10, 12, 40), 10);
         assert_eq!(keep_visible_scroll(10, 9, 12, 40), 9);
         assert_eq!(keep_visible_scroll(10, 22, 12, 40), 11);
         assert_eq!(keep_visible_scroll(30, 15, 12, 20), 8);
+    }
+
+    #[test]
+    fn general_rows_stay_reachable_on_a_short_terminal() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _env = crate::persist::test_env("settings-general-short-terminal");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(80, 24, tx).unwrap();
+        app.open_settings();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let last = app.general_rows().len() - 1;
+        app.settings.as_mut().unwrap().cursor = last;
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        let rect = app
+            .settings_ctl_rects
+            .iter()
+            .find(|(i, _)| *i == last)
+            .map(|(_, r)| *r)
+            .expect("the last General row is drawn");
+        let modal = app.settings_modal_rect.unwrap();
+        assert!(
+            rect.y >= modal.y && rect.bottom() <= modal.bottom(),
+            "row lies inside the modal"
+        );
+        assert!(app.settings.as_ref().unwrap().list_scroll > 0);
+        let label = app.catalog.set_test_blocked_sound;
+        let drawn: String = (rect.x..rect.right())
+            .map(|x| terminal.backend().buffer()[(x, rect.y)].symbol())
+            .collect();
+        assert!(drawn.contains(label), "{drawn:?}");
     }
 
     #[test]

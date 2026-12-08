@@ -32,6 +32,10 @@ pub struct Config {
     pub version: u32,
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Opt-in switch between two chosen themes when the host appearance
+    /// changes. Disabled by default, so a probe never replaces a manual theme.
+    #[serde(default)]
+    pub theme_follow: ThemeFollowConfig,
     /// UI language code (docs/21) — `"en"` (default) or any `i18n::LANGS` code.
     #[serde(default = "default_lang")]
     pub language: String,
@@ -60,6 +64,11 @@ pub struct Config {
     /// Disabled by default because nested clients compete for terminal input.
     #[serde(default)]
     pub allow_nested: bool,
+    /// Draw direct Kitty graphics in terminal panes. Off until the user opts
+    /// in. The host is still probed; images stay hidden and child graphics
+    /// queries are not acknowledged while this is false.
+    #[serde(default)]
+    pub kitty_graphics: bool,
     /// Check `luvus.dev/latest.json` in the background for a newer release and
     /// show an indicator by the version number. A single periodic `curl`/`wget`
     /// GET; on by default, toggled in Settings → General. Notify-only — luvus
@@ -133,6 +142,18 @@ pub struct Config {
     /// only presentation preferences survive a restart.
     #[serde(default)]
     pub bars: BarConfig,
+}
+
+/// Host light/dark theme names used only while `auto_switch` is true.
+/// Empty or unknown names fail closed and leave the manual theme in place.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThemeFollowConfig {
+    #[serde(default)]
+    pub auto_switch: bool,
+    #[serde(default)]
+    pub dark: String,
+    #[serde(default)]
+    pub light: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -296,6 +317,9 @@ pub struct LayoutConfig {
     /// user is working; turn this on to always reset to the workspace root.
     #[serde(default)]
     pub new_pane_to_workspace_root: bool,
+    /// Focus a pane when the mouse moves over it.
+    #[serde(default)]
+    pub focus_follows_mouse: bool,
     /// Default action when a file is opened from the FILES tree (docs/38):
     /// `"readonly"` (the native viewer) or an editor run-command such as `"vim"`
     /// / `"emacs -nw"`. Consulted whenever a file opens in a *tab* — see
@@ -345,6 +369,9 @@ pub struct LayoutConfig {
     /// familiar fixed red/green review palette.
     #[serde(default)]
     pub diff_color_mode: crate::diff::DiffColorMode,
+    /// Optional structured presentation; canonical patches and notes stay Git-backed.
+    #[serde(default)]
+    pub diff_provider: crate::diff::model::DiffProvider,
     #[serde(default = "yes")]
     pub diff_live_refresh: bool,
     /// Terminal width (columns) at or below which the automatic mobile layout
@@ -529,6 +556,7 @@ impl Default for Config {
         Config {
             version: CONFIG_VERSION,
             theme: default_theme(),
+            theme_follow: ThemeFollowConfig::default(),
             language: default_lang(),
             shell: default_shell_choice(),
             sidebar_width: default_sidebar_width(),
@@ -537,6 +565,7 @@ impl Default for Config {
             notifications: NotifyConfig::default(),
             session: SessionConfig::default(),
             allow_nested: false,
+            kitty_graphics: false,
             check_updates: true,
             resume_launch_flags: false,
             commander_working_policy: CommanderWorkingPolicy::AutoSend,
@@ -566,6 +595,7 @@ impl Default for LayoutConfig {
             agent_paths: true,
             resume_in_new_workspace: true,
             new_pane_to_workspace_root: false,
+            focus_follows_mouse: false,
             file_open: default_file_open(),
             file_click: default_file_click(),
             scrollback_bytes: Some(SCROLLBACK_BYTES_DEFAULT),
@@ -578,6 +608,7 @@ impl Default for LayoutConfig {
             diff_marker_style: crate::diff::DiffMarkerStyle::Symbols,
             diff_color_mode: crate::diff::DiffColorMode::Theme,
             diff_live_refresh: true,
+            diff_provider: crate::diff::model::DiffProvider::Git,
             mobile_width: default_mobile_width(),
             shift_enter: default_shift_enter(),
         }
@@ -930,6 +961,7 @@ mod tests {
     fn defaults_and_roundtrip() {
         let c = Config::default();
         assert!(!c.allow_nested);
+        assert!(!c.kitty_graphics);
         assert_eq!(c.commander_working_policy, CommanderWorkingPolicy::AutoSend);
         assert_eq!(c.theme, "quattro-rally");
         assert!(c.layout.show_titles);
@@ -942,6 +974,7 @@ mod tests {
         let from_empty: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty.theme, "quattro-rally");
         assert!(!from_empty.allow_nested);
+        assert!(!from_empty.kitty_graphics);
         assert_eq!(
             from_empty.commander_working_policy,
             CommanderWorkingPolicy::AutoSend
