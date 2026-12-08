@@ -2206,7 +2206,7 @@ mod tests {
         assert!(line.contains("/home/linuxbrew/.linuxbrew/bin/luvus"));
         assert!(line.contains("exit 127"));
         assert!(
-            line.ends_with("' --session api remote-client-bridge"),
+            line.ends_with("' '--session' 'api' 'remote-client-bridge'"),
             "{line}"
         );
     }
@@ -2225,9 +2225,10 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `...` is a valid session name that Nushell would expand if bare.
         let line = machine::command::posix_script(
             REMOTE_FALLBACK_SCRIPT,
-            &["--session", "api", "remote-client-bridge"],
+            &["--session", "...", "remote-client-bridge"],
         )
         .unwrap();
         for shell in ["sh", "nu"] {
@@ -2250,7 +2251,7 @@ mod tests {
             );
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
-                "--session|api|remote-client-bridge|",
+                "--session|...|remote-client-bridge|",
                 "{shell}"
             );
         }
