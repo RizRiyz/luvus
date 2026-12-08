@@ -75,6 +75,12 @@ pub fn option_modifier_pressed() -> bool {
     false
 }
 
+/// Copy UTF-8 text to the Windows clipboard as UTF-16 `CF_UNICODETEXT`.
+#[cfg(windows)]
+pub fn copy_clipboard_text(text: &str) -> std::io::Result<()> {
+    windows::copy_clipboard_text(text)
+}
+
 /// Read and normalize a local clipboard image after an explicit paste gesture.
 /// Clipboard ownership stays with the display client, including remote attach.
 #[cfg(windows)]

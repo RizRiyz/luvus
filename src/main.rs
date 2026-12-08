@@ -478,15 +478,20 @@ fn play_sound_file(path: &Path) {
     }
 }
 
+/// Write text directly to the Windows clipboard without a console-code-page
+/// conversion through `clip.exe`.
+#[cfg(windows)]
+fn system_clipboard_copy(text: &str) -> std::io::Result<()> {
+    platform::copy_clipboard_text(text)
+}
+
 /// Pipe `text` into the first available OS clipboard command.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 fn system_clipboard_copy(text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]
-    } else if cfg!(target_os = "windows") {
-        &[("clip", &[])]
     } else {
         &[
             ("wl-copy", &[]),

@@ -2,17 +2,20 @@
 
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 
 use crate::clipboard_image::{dib_to_png, validated_png_prefix, MAX_PNG_BYTES};
 
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
+const CF_UNICODETEXT: u32 = 13;
 const MAX_OPEN_ATTEMPTS: usize = 3;
 
 struct ClipboardGuard;
@@ -51,6 +54,52 @@ impl Drop for GlobalLockGuard {
             GlobalUnlock(self.0);
         }
     }
+}
+
+pub(super) fn copy_text(text: &str) -> std::io::Result<()> {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let destination = GlobalLock(hmem);
+        if destination.is_null() {
+            let error = std::io::Error::last_os_error();
+            GlobalFree(hmem);
+            return Err(error);
+        }
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr().cast::<u8>(),
+            destination.cast::<u8>(),
+            byte_len,
+        );
+        GlobalUnlock(hmem);
+
+        // `SetClipboardData` takes ownership only after it succeeds. On every
+        // earlier failure Luvus still owns the allocation and must release it.
+        let result = set_clipboard_text_handle(hmem);
+        if result.is_err() {
+            GlobalFree(hmem);
+        }
+        result
+    }
+}
+
+/// SAFETY: `hmem` is a movable global-memory handle allocated by `copy_text`
+/// and remains valid until this call succeeds or its caller frees it.
+unsafe fn set_clipboard_text_handle(hmem: HANDLE) -> std::io::Result<()> {
+    let _clipboard = ClipboardGuard::open().ok_or_else(std::io::Error::last_os_error)?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { SetClipboardData(CF_UNICODETEXT, hmem) }.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn clipboard_image() -> Option<Vec<u8>> {
