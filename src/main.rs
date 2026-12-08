@@ -1571,15 +1571,17 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     // local session that never resizes would split on the fallback aspect.
     let (cell_width_px, cell_height_px) = ipc::protocol::local_cell_pixels();
     app.set_client_cell_pixels(cell_width_px, cell_height_px);
-    let pending = if app.config.theme == "terminal" {
-        let probe = terminal::theme_probe::probe();
-        if let Some(colors) = probe.colors.as_ref() {
-            app.apply_terminal_colors(colors);
-        }
-        probe.pending
+    let probe = if app.wants_host_color_probe() {
+        terminal::theme_probe::probe()
     } else {
-        Vec::new()
+        terminal::theme_probe::ProbeResult::default()
     };
+    if let Some(colors) = probe.colors.as_ref() {
+        app.apply_terminal_colors(colors);
+    }
+    #[cfg(not(windows))]
+    let partial = probe.partial;
+    let pending = probe.pending;
     // Match the client path: query colors before enabling input protocols, so
     // any interleaved bytes are ordinary keys that can be replayed losslessly.
     let _ = execute!(
@@ -1594,7 +1596,10 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     push_key_protocol();
     {
         let tx = tx.clone();
+        #[cfg(windows)]
         thread::spawn(move || input_loop(tx, pending));
+        #[cfg(not(windows))]
+        thread::spawn(move || input_loop(tx, pending, partial));
     }
     ipc::api::start_server(api_listener, tx.clone(), events);
     drop(startup_lock);
@@ -1734,7 +1739,11 @@ fn remove_unbound_socket(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn input_loop(tx: Sender<AppEvent>, pending: Vec<Event>) {
+fn input_loop(
+    tx: Sender<AppEvent>,
+    pending: Vec<Event>,
+    #[cfg(not(windows))] partial: terminal::theme_probe::ColorAccumulator,
+) {
     #[cfg(windows)]
     {
         crate::terminal::host_input::run_input_loop(pending, |event| send_input_event(&tx, event));
@@ -1742,7 +1751,12 @@ fn input_loop(tx: Sender<AppEvent>, pending: Vec<Event>) {
 
     #[cfg(not(windows))]
     {
-        terminal::theme_probe::run_input_loop(pending, |event| send_input_event(&tx, event));
+        terminal::theme_probe::run_input_loop(
+            pending,
+            partial,
+            |event| send_input_event(&tx, event),
+            |colors| tx.send(AppEvent::HostTerminalColors(colors)).is_ok(),
+        );
     }
 }
 
@@ -3403,14 +3417,26 @@ mod tests {
         );
 
         // All the way down: Down keeps stepping through every reference row until
-        // the last block (Mouse) is on screen — nothing is unreachable.
+        // the last block (Sidebar docks) is on screen — nothing is unreachable.
         for _ in 0..app.settings_rows(crate::app::SettingsTab::Keys) {
             app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
         let bottom = screen(&mut app);
         assert!(
-            bottom.contains("Mouse") && bottom.contains("right-click"),
-            "the last reference block (Mouse) is reachable:\n{bottom}"
+            bottom.contains("Sidebar docks") && bottom.contains("enter / a"),
+            "the last reference block (Sidebar docks) is reachable:\n{bottom}"
+        );
+        let mut mouse_view = bottom.clone();
+        for _ in 0..app.settings_rows(crate::app::SettingsTab::Keys) {
+            if mouse_view.contains("Mouse") && mouse_view.contains("right-click") {
+                break;
+            }
+            app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            mouse_view = screen(&mut app);
+        }
+        assert!(
+            mouse_view.contains("Mouse") && mouse_view.contains("right-click"),
+            "the Mouse reference stays reachable above Sidebar docks:\n{mouse_view}"
         );
         // Copy & paste is its own labeled section (just above Mouse), so a user
         // looking for it can reach it even when reference row counts change.
