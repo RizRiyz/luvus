@@ -42,6 +42,18 @@ impl SessionSnapshot {
         }
         discarded
     }
+
+    fn discard_program_resume(&mut self) {
+        for pane in self
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.tabs)
+            .flat_map(|tab| &mut tab.panes)
+            .map(|(_, pane)| pane)
+        {
+            pane.program_resume = None;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -479,7 +491,7 @@ fn ensure_private_server_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn ensure_private_dir(dir: &std::path::Path) {
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) {
     let _ = fs::create_dir_all(dir);
     #[cfg(unix)]
     {
@@ -1155,26 +1167,43 @@ fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
         return false;
     };
     let tmp = path.with_extension("json.tmp");
-    let Ok(mut file) = fs::File::create(&tmp) else {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(&tmp) else {
         log_persist_failure("persist_create");
         return false;
     };
     if file.write_all(json.as_bytes()).is_err() {
         log_persist_failure("persist_write");
+        let _ = fs::remove_file(&tmp);
         return false;
     }
     if file.flush().is_err() {
         log_persist_failure("persist_flush");
-        return false;
-    }
-    if crate::platform::atomic_replace_file(&tmp, path).is_err() {
-        log_persist_failure("persist_rename");
+        let _ = fs::remove_file(&tmp);
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let mode = file
+            .metadata()
+            .map(|meta| meta.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        if mode != 0o600 {
+            log_persist_failure("persist_mode");
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    if crate::platform::atomic_replace_file(&tmp, path).is_err() {
+        log_persist_failure("persist_rename");
+        return false;
     }
     crate::logging::event(
         crate::logging::EventKind::PersistSave,
@@ -1194,10 +1223,19 @@ fn log_persist_failure(error_code: &'static str) {
 
 /// Load a saved session, if one exists and parses at a known version.
 pub fn load() -> Option<SessionSnapshot> {
-    let data = fs::read_to_string(session_path()).ok()?;
-    let snap: SessionSnapshot = serde_json::from_str(&data).ok()?;
+    let path = session_path();
+    let data = fs::read_to_string(&path).ok()?;
+    let mut snap: SessionSnapshot = serde_json::from_str(&data).ok()?;
     if snap.version > SNAPSHOT_VERSION {
         return None; // newer than we understand — ignore rather than misparse
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = fs::metadata(&path).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0);
+        if !private {
+            snap.discard_program_resume();
+        }
     }
     Some(snap)
 }

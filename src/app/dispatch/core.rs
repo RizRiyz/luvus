@@ -292,6 +292,13 @@ impl App {
             pane.set_history_budget(history_budget);
         }
         crate::terminal::program_resume::set_enabled(next.session.program_resume);
+        if !next.session.program_resume {
+            for pane in self.panes.values() {
+                if let Ok(mut resume) = pane.resume().lock() {
+                    resume.clear_reports();
+                }
+            }
+        }
         self.config = next;
         self.refresh_host_draw();
         if let Some(colors) = self.host_terminal_colors.clone() {

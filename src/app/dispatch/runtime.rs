@@ -298,7 +298,7 @@ impl App {
     }
 
     fn proc_scan_demanded(&self) -> bool {
-        self.proc_scan_requested || !self.agent_starts.is_empty()
+        self.proc_scan_requested || !self.agent_starts.is_empty() || self.has_live_resume_owners()
     }
 
     pub(super) fn proc_scan_due(&self, now: Instant, include_runtime_dirty: bool) -> bool {

@@ -178,7 +178,7 @@ impl fmt::Debug for ResumeCommand {
 }
 
 /// Owner-only snapshot form. Never project it into session APIs or frames.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PrivateResume {
     pub argv: Vec<String>,
     #[serde(default)]
@@ -193,6 +193,19 @@ pub(crate) struct PrivateResume {
     pub direct: bool,
     #[serde(default)]
     pub depth: u16,
+}
+
+impl fmt::Debug for PrivateResume {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrivateResume")
+            .field(
+                "program",
+                &self.argv.first().map(String::as_str).unwrap_or("program"),
+            )
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -274,9 +287,22 @@ impl ProgramResume {
         self.token = token;
         self.stream = stream;
         self.pending = pending;
+        // The saved pid is already gone. Leave the hint eligible for the exit
+        // grace so a failed launch is not retried forever.
+        self.frozen = false;
+    }
+
+    pub(crate) fn clear_reports(&mut self) {
+        self.owners.clear();
+        self.pending.clear();
+        self.selected = None;
+        self.frozen = false;
     }
 
     pub(crate) fn ingest(&mut self, bytes: &[u8]) {
+        if !enabled() {
+            return;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -358,10 +384,23 @@ impl ProgramResume {
         }
         let Some(action) = report.action else {
             self.unfreeze();
-            self.owners.remove(&report.pid);
+            self.owners.insert(
+                report.pid,
+                OwnerRecord {
+                    latest: report.time,
+                    command: None,
+                    expires_at: None,
+                },
+            );
             self.reselect();
             return true;
         };
+        let Some(process) = process else {
+            return false;
+        };
+        if process.start.is_empty() || process.user.is_empty() {
+            return false;
+        }
         if matches!(action, ReportAction::Clear) {
             self.unfreeze();
             self.owners.insert(
@@ -374,12 +413,6 @@ impl ProgramResume {
             );
             self.reselect();
             return true;
-        }
-        let Some(process) = process else {
-            return false;
-        };
-        if process.start.is_empty() || process.user.is_empty() {
-            return false;
         }
         let ReportAction::Command { argv, cwd } = action else {
             return false;
@@ -487,20 +520,46 @@ pub(crate) struct ProcessIdentity {
     pub direct: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Report {
     pub pid: u32,
     pub time: u64,
     pub action: Option<ReportAction>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for Report {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Report")
+            .field("pid", &self.pid)
+            .field("time", &self.time)
+            .field("action", &self.action.as_ref().map(ReportAction::kind))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ReportAction {
     Clear,
     Command {
         argv: Vec<String>,
         cwd: Option<String>,
     },
+}
+
+impl ReportAction {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Command { .. } => "command",
+        }
+    }
+}
+
+impl fmt::Debug for ReportAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.kind())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -667,7 +726,11 @@ fn mac_matches(body: &[u8], token: &str, sent: &[u8]) -> bool {
     hasher.update(b":");
     hasher.update(token.as_bytes());
     let digest = hasher.finalize();
-    if sent.len() != 64 {
+    if sent.len() != 64
+        || !sent
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return false;
     }
     let mut difference = 0_u8;
@@ -874,11 +937,122 @@ pub(crate) fn launch_plan(record: &PrivateResume, pane_cwd: &Path) -> Option<Res
     Some(ResumeLaunch { program, cwd, mode })
 }
 
+/// Write an owner-only script whose body is the resume command. The shell is
+/// asked to source this path, so the secret arguments never appear as typed
+/// terminal input. The script removes itself after the command returns.
+pub(crate) fn private_shell_script(body: &str) -> Option<std::path::PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = body;
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let path = private_script_path("sh")?;
+        let contents = format!(
+            "{body}\nrm -f {}\n",
+            shell_quote(&path.display().to_string())
+        );
+        write_private(&path, contents.as_bytes()).then_some(path)
+    }
+}
+
+/// Direct launch wrapper. `exec` replaces this shell, so the program is the
+/// pane's first process. A failed `exec` continues the script and replaces it
+/// with the user's shell instead of closing the pane.
+pub(crate) fn private_exec_script(argv: &[String], shell: &str) -> Option<std::path::PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = (argv, shell);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if argv.is_empty() || shell.is_empty() || shell.contains('\'') {
+            return None;
+        }
+        let path = private_script_path("sh")?;
+        let contents = direct_exec_body(&path.display().to_string(), argv, shell);
+        write_private(&path, contents.as_bytes()).then_some(path)
+    }
+}
+
+fn direct_exec_body(path: &str, argv: &[String], shell: &str) -> String {
+    format!(
+        "rm -f {}\nexec {}\nexec {}\n",
+        shell_quote(path),
+        argv.iter()
+            .map(|item| shell_quote(item))
+            .collect::<Vec<_>>()
+            .join(" "),
+        shell_quote(shell),
+    )
+}
+
+fn private_script_path(extension: &str) -> Option<std::path::PathBuf> {
+    let dir = crate::persist::session_dir();
+    crate::persist::ensure_private_dir(&dir);
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce).ok()?;
+    let name = format!("resume-{}.{extension}", hex_bytes(&nonce));
+    Some(dir.join(name))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return false;
+    };
+    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map(|meta| meta.permissions().mode() & 0o777)
+            .unwrap_or(0o777);
+        if mode != 0o600 {
+            let _ = std::fs::remove_file(path);
+            return false;
+        }
+    }
+    true
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// Confirm the reporting pid is this pane's descendant and an ordinary user.
-pub(crate) fn observe_owner(root: u32, pid: u32) -> Option<(ProcessIdentity, u16)> {
+pub(crate) fn observe_owner(
+    root: u32,
+    root_start: Option<&str>,
+    pid: u32,
+) -> Option<(ProcessIdentity, u16)> {
     if root == 0 || pid == 0 {
         return None;
     }
+    let root_start = root_start?;
     let user = crate::platform::process_user_marker(pid)?;
     if current_user_marker().as_deref() != Some(user.as_str()) {
         return None;
@@ -889,7 +1063,7 @@ pub(crate) fn observe_owner(root: u32, pid: u32) -> Option<(ProcessIdentity, u16
     let mut seen = HashSet::new();
     let inside = loop {
         if current == root {
-            break true;
+            break crate::platform::process_start_marker(root).as_deref() == Some(root_start);
         }
         if !seen.insert(current) || depth == 64 {
             break false;
@@ -924,6 +1098,7 @@ fn is_token(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     const TOKEN: &str = "dummy-token-replace-me";
     const TIME: u64 = 1_795_543_200;
@@ -987,8 +1162,11 @@ mod tests {
             ]
         );
         let mut cleared = feed(NVIM, TIME);
-        cleared.feed_with_depth(&frame(CLEAR), at(TIME), |_| None, |_, _| Some(1));
+        cleared.feed_with_depth(&frame(CLEAR), at(TIME), |_| identity(1), |_, _| Some(1));
         assert!(cleared.command().is_none());
+        let mut refused = feed(NVIM, TIME);
+        refused.feed_with_depth(&frame(CLEAR), at(TIME), |_| None, |_, _| Some(1));
+        assert_eq!(refused.command().unwrap().program_name(), "nvim");
     }
 
     #[test]
@@ -1006,7 +1184,40 @@ mod tests {
             state.feed_with_depth(&frame(body), at(now), |_| None, |_, _| Some(1));
             assert_eq!(state.command(), Some(&kept));
         }
-        assert!(feed(CLEAR, TIME + 60).command().is_none());
+        let mut within_skew = feed(NVIM, TIME);
+        within_skew.feed_with_depth(
+            &frame(CLEAR),
+            at(TIME + 60),
+            |_| identity(1),
+            |_, _| Some(1),
+        );
+        assert!(within_skew.command().is_none());
+        let mut early = ProgramResume::restore(None);
+        early.token = ResumeToken::from_known(TOKEN);
+        early.feed_with_depth(&frame(NVIM), at(TIME - 60), |_| identity(1), |_, _| Some(1));
+        assert_eq!(early.command().unwrap().program_name(), "nvim");
+    }
+
+    #[test]
+    fn malformed_report_keeps_the_time_gate() {
+        let mut state = feed(NVIM, TIME);
+        let duplicate = format!("pid=74877:time={}:argv=bnZpbQ==:argv=bnZpbQ==", TIME + 1);
+        let body = format!("{duplicate}:mac={}", mac_for_test(&duplicate));
+        state.feed_with_depth(&frame(&body), at(TIME + 1), |_| identity(1), |_, _| Some(1));
+        assert!(state.command().is_none());
+        state.feed_with_depth(&frame(NVIM), at(TIME + 1), |_| identity(1), |_, _| Some(1));
+        assert!(
+            state.command().is_none(),
+            "an older report must not pass the tombstone"
+        );
+    }
+
+    fn mac_for_test(body: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.update(b":");
+        hasher.update(TOKEN.as_bytes());
+        hex_bytes(&hasher.finalize())
     }
 
     #[test]
@@ -1016,6 +1227,11 @@ mod tests {
         assert!(!rendered.contains(TOKEN));
         assert!(!rendered.contains("8f2c1d.vim"));
         assert!(rendered.contains("nvim"));
+        let private = state.command().unwrap().to_private();
+        let private_debug = format!("{private:?}");
+        assert!(!private_debug.contains("8f2c1d.vim"));
+        let uppercase = vec![b'A'; 64];
+        assert!(!mac_matches(b"pid=1:time=2", TOKEN, &uppercase));
     }
 
     #[test]
@@ -1043,6 +1259,19 @@ mod tests {
         let second = ResumeToken::generate();
         assert_ne!(first.as_str(), second.as_str());
         assert!(is_token(first.as_str()));
+    }
+
+    #[test]
+    fn direct_wrapper_execs_the_program_and_falls_back_only_if_exec_fails() {
+        let text = direct_exec_body(
+            "/tmp/resume.sh",
+            &["nvim".into(), "-S".into(), "a b".into()],
+            "/bin/zsh",
+        );
+        assert_eq!(
+            text,
+            "rm -f '/tmp/resume.sh'\nexec 'nvim' '-S' 'a b'\nexec '/bin/zsh'\n"
+        );
     }
 
     #[test]

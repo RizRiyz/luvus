@@ -4264,7 +4264,9 @@ impl App {
                             let Some((cwd, fallback_cwds)) = cwd_candidates.split_first() else {
                                 continue;
                             };
+                            let mut keep_program_hint = false;
                             let pane = if let Some(launch) = &program_launch {
+                                keep_program_hint = true;
                                 if let Some(name) = crate::logging::SafeId::new(&launch.program) {
                                     crate::logging::event(
                                         crate::logging::EventKind::ProgramResume,
@@ -4277,41 +4279,48 @@ impl App {
                                 match &launch.mode {
                                     crate::terminal::program_resume::ResumeLaunchMode::Direct(
                                         argv,
-                                    ) => Pane::spawn_program_deferred(
-                                        id,
-                                        80,
-                                        24,
-                                        launch.cwd.clone(),
-                                        app_tx.clone(),
-                                        ps.screen.as_deref(),
-                                        argv,
-                                        history_budget_bytes,
-                                        pane_appearance,
-                                    )
-                                    .ok(),
+                                    ) => {
+                                        let launched =
+                                            crate::terminal::program_resume::private_exec_script(
+                                                argv, &shell,
+                                            )
+                                            .map(|script| {
+                                                vec![
+                                                    "/bin/sh".to_string(),
+                                                    script.display().to_string(),
+                                                ]
+                                            })
+                                            .unwrap_or_else(|| argv.clone());
+                                        let mut pane = Pane::spawn_program_deferred(
+                                            id,
+                                            80,
+                                            24,
+                                            launch.cwd.clone(),
+                                            app_tx.clone(),
+                                            ps.screen.as_deref(),
+                                            &launched,
+                                            history_budget_bytes,
+                                            pane_appearance,
+                                        )
+                                        .ok();
+                                        if let Some(pane) = pane.as_mut() {
+                                            pane.command.clone_from(&launch.program);
+                                        }
+                                        pane
+                                    }
                                     crate::terminal::program_resume::ResumeLaunchMode::Shell(
                                         command,
                                     ) => {
-                                        match crate::platform::shell_run_then_interactive(
-                                            &shell, command,
-                                        ) {
-                                            Some(argv) => Pane::spawn_shell_with_deferred(
-                                                id,
-                                                80,
-                                                24,
-                                                launch.cwd.clone(),
-                                                &[],
-                                                app_tx.clone(),
-                                                ps.screen.as_deref(),
-                                                &shell,
-                                                &argv,
-                                                history_budget_bytes,
-                                                pane_appearance,
+                                        if let Some(script) =
+                                            crate::terminal::program_resume::private_shell_script(
+                                                command,
                                             )
-                                            .ok(),
-                                            None => {
-                                                program_shell_input = Some(format!("{command}\n"));
-                                                Some(Pane::spawn_restored(
+                                        {
+                                            match crate::platform::shell_run_then_interactive(
+                                                &shell,
+                                                &format!(". {}", script.display()),
+                                            ) {
+                                                Some(argv) => Pane::spawn_shell_with_deferred(
                                                     id,
                                                     80,
                                                     24,
@@ -4320,9 +4329,62 @@ impl App {
                                                     app_tx.clone(),
                                                     ps.screen.as_deref(),
                                                     &shell,
+                                                    &argv,
                                                     history_budget_bytes,
                                                     pane_appearance,
-                                                ))
+                                                )
+                                                .ok(),
+                                                None => {
+                                                    program_shell_input =
+                                                        Some(format!(". {}\n", script.display()));
+                                                    Some(Pane::spawn_restored(
+                                                        id,
+                                                        80,
+                                                        24,
+                                                        launch.cwd.clone(),
+                                                        &[],
+                                                        app_tx.clone(),
+                                                        ps.screen.as_deref(),
+                                                        &shell,
+                                                        history_budget_bytes,
+                                                        pane_appearance,
+                                                    ))
+                                                }
+                                            }
+                                        } else {
+                                            match crate::platform::shell_run_then_interactive(
+                                                &shell, command,
+                                            ) {
+                                                Some(argv) => Pane::spawn_shell_with_deferred(
+                                                    id,
+                                                    80,
+                                                    24,
+                                                    launch.cwd.clone(),
+                                                    &[],
+                                                    app_tx.clone(),
+                                                    ps.screen.as_deref(),
+                                                    &shell,
+                                                    &argv,
+                                                    history_budget_bytes,
+                                                    pane_appearance,
+                                                )
+                                                .ok(),
+                                                None => {
+                                                    program_shell_input =
+                                                        Some(format!("{command}\n"));
+                                                    Some(Pane::spawn_restored(
+                                                        id,
+                                                        80,
+                                                        24,
+                                                        launch.cwd.clone(),
+                                                        &[],
+                                                        app_tx.clone(),
+                                                        ps.screen.as_deref(),
+                                                        &shell,
+                                                        history_budget_bytes,
+                                                        pane_appearance,
+                                                    ))
+                                                }
                                             }
                                         }
                                     }
@@ -4360,9 +4422,11 @@ impl App {
                             let Some(pane) = pane else {
                                 continue;
                             };
-                            if let Some(record) = program_launch.as_ref().and(program_record) {
-                                if let Ok(mut resume) = pane.resume().lock() {
-                                    resume.install_private(record.clone());
+                            if keep_program_hint {
+                                if let Some(record) = program_launch.as_ref().and(program_record) {
+                                    if let Ok(mut resume) = pane.resume().lock() {
+                                        resume.install_private(record.clone());
+                                    }
                                 }
                             }
                             (pane, None)
@@ -5835,6 +5899,7 @@ impl App {
             }
         }
         for id in &changed {
+            self.collect_program_resume(*id);
             self.request_program_status_cleanup_scan(*id);
         }
         !changed.is_empty()
@@ -5909,6 +5974,7 @@ impl App {
         // Publish at the re-arm boundary so backend observers receive that
         // final revision even when no later command produces another wake.
         for id in changed {
+            self.collect_program_resume(id);
             self.request_program_status_cleanup_scan(id);
             self.backend_output_changed(id);
         }
@@ -10546,6 +10612,16 @@ impl App {
     /// Wait briefly for both OS child status and drained PTY output, regardless
     /// of which notification arrives first. The existing runtime deadline wakes
     /// a quiet server if either source fails to report.
+    fn has_live_resume_owners(&self) -> bool {
+        self.config.session.program_resume
+            && self.panes.values().any(|pane| {
+                pane.resume()
+                    .lock()
+                    .ok()
+                    .is_some_and(|resume| !resume.live_owners().is_empty())
+            })
+    }
+
     fn resume_owners(&self) -> Vec<(PaneId, u32, u32, String)> {
         if !self.config.session.program_resume {
             return Vec::new();
@@ -10595,19 +10671,31 @@ impl App {
     }
 
     fn collect_program_resume(&mut self, id: PaneId) {
-        if !self.config.session.program_resume {
-            return;
-        }
         let Some(pane) = self.panes.get(&id) else {
             return;
         };
         let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let root_start = pane
+            .terminal_runtime()
+            .and_then(|runtime| runtime.start_marker);
         let Ok(mut resume) = pane.resume().lock() else {
             return;
         };
+        if !self.config.session.program_resume {
+            resume.clear_reports();
+            return;
+        }
         let pending = resume.take_pending();
         drop(resume);
         if pending.is_empty() {
+            return;
+        }
+        if root == 0 || root_start.is_none() {
+            if let Some(pane) = self.panes.get(&id) {
+                if let Ok(mut resume) = pane.resume().lock() {
+                    resume.restore_pending(pending);
+                }
+            }
             return;
         }
         let queued = pending.clone();
@@ -10616,7 +10704,11 @@ impl App {
             let resolved: Vec<_> = queued
                 .into_iter()
                 .map(|report| {
-                    let observed = crate::terminal::program_resume::observe_owner(root, report.pid);
+                    let observed = crate::terminal::program_resume::observe_owner(
+                        root,
+                        root_start.as_deref(),
+                        report.pid,
+                    );
                     (report, observed)
                 })
                 .collect();
