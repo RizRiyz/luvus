@@ -34,6 +34,79 @@ pub fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
     }
 }
 
+/// Create an empty file that is readable only by the current user, and prove
+/// that privacy before the caller writes any secret bytes. `None` means the
+/// platform cannot prove the file is owner-only.
+pub(crate) fn create_private_file(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true).mode(0o600);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(path).ok()?;
+        let metadata = file.metadata().ok();
+        let private = metadata.as_ref().is_some_and(|metadata| {
+            let mode = metadata.permissions().mode() & 0o777;
+            metadata.file_type().is_file()
+                && mode == 0o600
+                && metadata.uid() == unsafe { libc::geteuid() }
+        });
+        if !private {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        Some(file)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_owner_file(path).ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Privacy of the already-open file, from that descriptor. Callers must not
+/// reopen the path: a replacement between open and check would be a different
+/// object.
+pub(crate) fn opened_file_is_user_private(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        let mode = metadata.permissions().mode() & 0o777;
+        metadata.file_type().is_file()
+            && mode & 0o077 == 0
+            && metadata.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        windows::handle_is_owner_private(file.as_raw_handle())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 /// Atomically move a completed same-directory temporary file over `destination`.
 /// Windows needs replace-existing semantics that `std::fs::rename` does not
 /// provide consistently; Unix rename already has the required behavior.
@@ -595,23 +668,26 @@ pub fn current_resume_user() -> Option<String> {
     windows::current_resume_user()
 }
 
-/// Parent of `pid`, when the platform can read a process table. `None` means
-/// the parent is unknown, not that the process has no parent.
-pub fn process_parent(pid: u32) -> Option<u32> {
+/// One parent map for the whole process table. Callers that walk several
+/// ancestors must reuse this snapshot instead of reading the table per hop.
+pub fn process_parents() -> Option<std::collections::HashMap<u32, u32>> {
     #[cfg(unix)]
     {
         let (_, children) = ps_table()?;
-        children
-            .iter()
-            .find_map(|(parent, kids)| kids.contains(&pid).then_some(*parent))
+        let mut parents = std::collections::HashMap::new();
+        for (parent, kids) in children {
+            for child in kids {
+                parents.insert(child, parent);
+            }
+        }
+        Some(parents)
     }
     #[cfg(windows)]
     {
-        windows::process_parent(pid)
+        windows::process_parents()
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = pid;
         None
     }
 }

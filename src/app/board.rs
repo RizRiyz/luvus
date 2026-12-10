@@ -6826,6 +6826,74 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_does_not_save_or_restore_a_program_resume_hint() {
+        let _env = crate::persist::test_env("worker-program-resume");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let interactive = app.layout().focus;
+        let worker = start_scheduled_worker(&mut app, "r1").pane;
+        let cwd = app.panes[&interactive].cwd.clone();
+        let user = crate::terminal::program_resume::current_user_marker()
+            .expect("an ordinary user can prove a resume hint would launch");
+        let record = crate::terminal::program_resume::PrivateResume {
+            argv: vec!["/usr/bin/true".into(), "secret arg".into()],
+            reported_cwd: Some(cwd.clone()),
+            owner_cwd: Some(cwd),
+            owner: 4,
+            start: "start".into(),
+            user,
+            reported_at: 10,
+            direct: true,
+            depth: 0,
+        };
+        for id in [interactive, worker] {
+            app.panes[&id]
+                .resume()
+                .lock()
+                .unwrap()
+                .install_private(record.clone());
+        }
+        let mut snap = crate::persist::snapshot(&app);
+        let hint = |snap: &crate::persist::SessionSnapshot, pane: PaneId| {
+            snap.workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.tabs)
+                .flat_map(|tab| &tab.panes)
+                .find(|(raw, _)| *raw == pane.0)
+                .and_then(|(_, saved)| saved.program_resume.clone())
+        };
+        assert!(hint(&snap, interactive).is_some());
+        assert!(hint(&snap, worker).is_none());
+        for pane in snap
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.tabs)
+            .flat_map(|tab| &mut tab.panes)
+            .map(|(_, pane)| pane)
+        {
+            if pane.automation_worker {
+                pane.program_resume = Some(record.clone());
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let restored = App::from_snapshot(snap, tx).expect("worker layout restores");
+        let restored_worker = *restored
+            .automation_worker_panes
+            .iter()
+            .next()
+            .expect("worker mark restored");
+        assert!(
+            restored.panes[&restored_worker]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_none(),
+            "a scheduled worker must not resume an OSC 7577 hint"
+        );
+    }
+
+    #[test]
     fn a_restored_worker_keeps_its_mark_across_restarts() {
         let _env = crate::persist::test_env("worker-mark-restored");
         let (tx, _rx) = std::sync::mpsc::channel();

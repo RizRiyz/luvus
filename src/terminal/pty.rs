@@ -334,6 +334,8 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            None,
+            Vec::new(),
         )
     }
 
@@ -368,6 +370,43 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// Like [`Pane::spawn_restored`], and remove `cleanup` if the shell cannot
+    /// be spawned. A successful shell deletes the files itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_restored_with_cleanup(
+        id: PaneId,
+        cols: u16,
+        rows: u16,
+        cwd: PathBuf,
+        fallback_cwds: &[PathBuf],
+        app_tx: Sender<AppEvent>,
+        initial: Option<&str>,
+        shell: &str,
+        history_budget_bytes: usize,
+        appearance: PaneAppearance,
+        cleanup: Vec<PathBuf>,
+    ) -> Pane {
+        let cmd = CommandBuilder::new(shell);
+        Self::build_deferred(
+            id,
+            cols,
+            rows,
+            cwd,
+            fallback_cwds,
+            app_tx,
+            initial,
+            cmd,
+            basename(shell),
+            &[],
+            history_budget_bytes,
+            appearance,
+            None,
+            cleanup,
         )
     }
 
@@ -382,6 +421,7 @@ impl Pane {
         app_tx: Sender<AppEvent>,
         initial: Option<&str>,
         argv: &[String],
+        fallback_shell: Option<&str>,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
     ) -> Result<Pane> {
@@ -392,6 +432,9 @@ impl Pane {
         for arg in args {
             cmd.arg(arg);
         }
+        let fallback = fallback_shell
+            .filter(|shell| !shell.is_empty())
+            .map(CommandBuilder::new);
         Ok(Self::build_deferred(
             id,
             cols,
@@ -405,6 +448,8 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            fallback,
+            Vec::new(),
         ))
     }
 
@@ -444,6 +489,8 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            None,
+            Vec::new(),
         ))
     }
 
@@ -575,6 +622,8 @@ impl Pane {
         extra_env: &[(String, String)],
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        fallback: Option<CommandBuilder>,
+        cleanup_on_failure: Vec<PathBuf>,
     ) -> Pane {
         // Everything a caller can observe before the child exists: the engine
         // (pane.read, detection, rendering) and the input queue.
@@ -610,6 +659,11 @@ impl Pane {
             .unwrap_or_else(|error| error.into_inner())
             .token()
             .to_string();
+        if !cleanup_on_failure.is_empty() {
+            if let Ok(mut state) = resume.lock() {
+                state.track_cleanup(cleanup_on_failure.clone());
+            }
+        }
 
         let worker = {
             let (
@@ -640,8 +694,12 @@ impl Pane {
             let worker_cwd = cwd.clone();
             let worker_fallback_cwds = fallback_cwds.to_vec();
             let worker_env = extra_env.to_vec();
+            let cleanup_on_failure = cleanup_on_failure.clone();
             thread::spawn(move || {
                 let fail = || {
+                    for path in &cleanup_on_failure {
+                        let _ = std::fs::remove_file(path);
+                    }
                     let _ = tx.send(AppEvent::PtyExit(id));
                 };
 
@@ -660,24 +718,30 @@ impl Pane {
                 if cancelled.load(Ordering::SeqCst) {
                     return;
                 }
-                let mut spawned = None;
-                for candidate in std::iter::once(worker_cwd)
+                let directories: Vec<PathBuf> = std::iter::once(worker_cwd)
                     .chain(worker_fallback_cwds)
                     .filter(|candidate| candidate.is_dir())
-                {
-                    let mut candidate_cmd = cmd.clone();
-                    apply_pane_env(
-                        &mut candidate_cmd,
-                        id,
-                        &candidate,
-                        &worker_env,
-                        Some(&resume_token),
-                    );
-                    if let Ok(child) = pair.slave.spawn_command(candidate_cmd) {
-                        spawned = Some((child, candidate));
-                        break;
+                    .collect();
+                let try_spawn = |command: &CommandBuilder| {
+                    for candidate in &directories {
+                        let mut candidate_cmd = command.clone();
+                        apply_pane_env(
+                            &mut candidate_cmd,
+                            id,
+                            candidate,
+                            &worker_env,
+                            Some(&resume_token),
+                        );
+                        if let Ok(child) = pair.slave.spawn_command(candidate_cmd) {
+                            return Some((child, candidate.clone()));
+                        }
                     }
-                }
+                    None
+                };
+                // A direct program that fails to spawn may be replaced by the
+                // user's shell. A program that starts and later exits, including
+                // with status 126 or 127, is not a spawn failure.
+                let spawned = try_spawn(&cmd).or_else(|| fallback.as_ref().and_then(try_spawn));
                 let Some((mut child, spawned_cwd)) = spawned else {
                     return fail();
                 };
@@ -1943,6 +2007,88 @@ mod reap_tests {
             "the surviving pane's child is untouched by its neighbour closing"
         );
         drop(keep);
+    }
+
+    #[test]
+    fn direct_resume_keeps_root_pid_and_falls_back_only_if_spawn_fails() {
+        let (tx, rx) = mpsc::channel();
+        let id = PaneId::alloc();
+        let pane = Pane::spawn_program_deferred(
+            id,
+            80,
+            24,
+            std::env::temp_dir(),
+            tx,
+            None,
+            &["/bin/sh".into(), "-c".into(), "exit 127".into()],
+            Some("/bin/sh"),
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("argv is non-empty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(AppEvent::PtyReaped(exited_id, _)) if exited_id == id => {
+                    reaped = true;
+                    break;
+                }
+                Ok(AppEvent::PtyExit(exited_id)) if exited_id == id => {
+                    panic!("the program failed to spawn instead of exiting 127")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            reaped,
+            "a program that exits 127 must not be replaced by a shell"
+        );
+        let pid = pane.child_pid.load(Ordering::SeqCst);
+        assert_ne!(pid, 0);
+        assert!(
+            wait_gone(pid),
+            "the exiting program stayed alive as a fallback shell"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let id = PaneId::alloc();
+        let pane = Pane::spawn_program_deferred(
+            id,
+            80,
+            24,
+            std::env::temp_dir(),
+            tx,
+            None,
+            &["/no/such/luvus-program-resume".into()],
+            Some("/bin/sh"),
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("argv is non-empty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(AppEvent::PtyReady { id: ready_id, .. }) if ready_id == id => {
+                    ready = true;
+                    break;
+                }
+                Ok(AppEvent::PtyExit(exited_id)) if exited_id == id => {
+                    panic!("spawn failure did not fall back to the shell")
+                }
+                Ok(_) => {}
+                Err(error) => panic!("fallback shell never became ready: {error}"),
+            }
+        }
+        assert!(ready);
+        let pid = pane.child_pid.load(Ordering::SeqCst);
+        assert!(alive(pid), "fallback shell is the pane root");
+        drop(pane);
+        assert!(wait_gone(pid));
     }
 }
 

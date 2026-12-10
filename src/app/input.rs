@@ -587,7 +587,9 @@ impl App {
                 return false; // detection decides which rendered consumers changed
             }
             AppEvent::IoCompleted(completion) => {
-                return completion.apply(self);
+                let changed = completion.apply(self);
+                self.retry_program_resume();
+                return changed;
             }
             AppEvent::BackendCreateReady {
                 id,
@@ -616,6 +618,7 @@ impl App {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = cwd;
                 }
+                self.collect_program_resume(id);
                 self.runtime_cwd_dirty = true;
                 self.runtime_proc_dirty = true;
                 self.register_backend_terminal(id);

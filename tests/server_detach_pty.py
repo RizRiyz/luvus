@@ -489,6 +489,70 @@ class DetachedServerTests(unittest.TestCase):
             wait_until(lambda: all(pid not in process_table() for pid in tree), "startup children leaked")
         self.cli(["--session", "timeout", "server", "start"])
 
+    @unittest.skipIf(os.geteuid() == 0, "program resume requires an ordinary user")
+    def test_program_resume_restores_interactive_job_after_restart(self):
+        self.check_program_resume(crash=False)
+
+    @unittest.skipIf(os.geteuid() == 0, "program resume requires an ordinary user")
+    def test_program_resume_restores_interactive_job_after_crash(self):
+        self.check_program_resume(crash=True)
+
+    def check_program_resume(self, crash):
+        import shlex
+
+        session = ["--session", "resume"]
+        fixture = self.home / "resume job.py"
+        fixture.write_text('''import base64, hashlib, json, os, signal, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+if len(sys.argv) == 1:
+    def field(value):
+        return base64.b64encode(os.fsencode(value)).decode()
+    argv = [sys.executable, __file__, "literal $value with spaces"]
+    body = f"pid={os.getpid()}:time={int(time.time())}:argv=" + ",".join(map(field, argv))
+    body += ":cwd=" + field(os.getcwd())
+    mac = hashlib.sha256((body + ":" + os.environ["OSC7577_TOKEN"]).encode()).hexdigest()
+    os.write(1, bytes([27]) + b"]7577;" + (body + ":mac=" + mac).encode() + bytes([7]))
+    signal.pause()
+else:
+    (root / "resumed").write_text(json.dumps([sys.argv[1:], os.getcwd(), os.isatty(0)]))
+    (root / "input").write_text(input())
+''')
+        self.cli([*session, "server", "start"])
+        self.cli([*session, "workspace", "open", str(self.home)])
+        self.cli([*session, "pane", "run", shlex.join([sys.executable, str(fixture)])])
+        snapshot = self.session_dir("resume") / "session.json"
+
+        def hint_saved():
+            if not snapshot.exists():
+                return False
+            workspaces = json.loads(snapshot.read_text())["workspaces"]
+            return any(pane.get("program_resume", {}).get("argv", [])[-1:] == ["literal $value with spaces"]
+                       for ws in workspaces for tab in ws["tabs"] for _, pane in tab["panes"])
+
+        wait_until(hint_saved, "live authenticated report never reached the private snapshot")
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        if crash:
+            pid = self.server_pid("resume")
+            executable = subprocess.check_output(["ps", "-p", str(pid), "-o", "comm="], text=True).strip()
+            self.assertTrue(BINARY.samefile(executable), executable)
+            os.kill(pid, signal.SIGKILL)
+            wait_until(lambda: pid not in process_table(), "isolated server did not exit")
+            self.cli([*session, "server", "start"])
+        else:
+            self.cli([*session, "server", "restart"])
+        resumed = self.home / "resumed"
+        wait_until(lambda: resumed.exists() and resumed.stat().st_size, "foreground job did not resume")
+        self.assertEqual(json.loads(resumed.read_text()), [["literal $value with spaces"], str(self.home), True])
+        output, _ = self.cli([*session, "pane", "read"])
+        self.assertNotIn(b"literal $value with spaces", output)
+        self.cli([*session, "pane", "run", "hello-from-keyboard"])
+        received = self.home / "input"
+        wait_until(lambda: received.exists() and received.read_text() == "hello-from-keyboard",
+                   "resumed job did not receive keyboard input")
+        self.cli([*session, "pane", "run", "touch shell-returned"])
+        wait_until((self.home / "shell-returned").exists, "shell did not regain the terminal")
+
     def test_helper_cancellation_parent_eof_and_invalid_request_reap_server(self):
         for index, request in enumerate((b"C", None, b"X")):
             with self.subTest(request=request):

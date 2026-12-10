@@ -411,6 +411,9 @@ pub fn run() -> Result<()> {
         }
     };
 
+    // Both listeners and the startup lock belong to this server. Only this
+    // process may clean up the previous lifetime’s unused launch files.
+    crate::terminal::program_resume::remove_staged_resume_files(&state_dir);
     let mut app = match App::restore_or_new(DEFAULT_SIZE.0, DEFAULT_SIZE.1, tx.clone()) {
         Ok(app) => app,
         Err(err) => {

@@ -417,13 +417,14 @@ impl ProcessSnapshot {
         self.names.get(&pid).cloned()
     }
 
-    fn parent(&self, pid: u32) -> Option<u32> {
-        self.children.iter().find_map(|(parent, children)| {
-            children
-                .iter()
-                .any(|child| *child == pid)
-                .then_some(*parent)
-        })
+    fn parents(&self) -> HashMap<u32, u32> {
+        let mut parents = HashMap::new();
+        for (parent, children) in &self.children {
+            for child in children {
+                parents.insert(*child, *parent);
+            }
+        }
+        parents
     }
 }
 
@@ -434,23 +435,248 @@ pub(super) fn process_executable(pid: u32) -> Option<String> {
     ProcessSnapshot::capture()?.executable(pid)
 }
 
-pub(super) fn process_parent(pid: u32) -> Option<u32> {
-    ProcessSnapshot::capture()?.parent(pid)
+pub(super) fn process_parents() -> Option<HashMap<u32, u32>> {
+    Some(ProcessSnapshot::capture()?.parents())
+}
+
+/// Create `path` with a fresh protected DACL for the current user. The returned
+/// handle has already been checked; the caller writes secret bytes afterwards.
+pub(super) fn create_owner_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+    };
+
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains a null character",
+            ));
+        }
+        value.push(0);
+        Ok(value)
+    }
+
+    let Some(sddl) = current_user_dacl_sddl() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "current user SID is unavailable",
+        ));
+    };
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is a null-terminated SDDL string. On success Windows
+    // allocates `descriptor`, which is freed before this function returns.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 || descriptor.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wide_path = wide(path)?;
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `path` and `security` stay alive for the call. CREATE_NEW fails
+    // if the name already exists, so this never opens a planted file.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &security,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: `descriptor` came from the successful conversion above.
+    unsafe {
+        LocalFree(descriptor as HLOCAL);
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` transferred ownership of a fresh file handle.
+    let file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+    if !handle_is_owner_private(file.as_raw_handle()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resume file ACL is not limited to the current user",
+        ));
+    }
+    Ok(file)
+}
+
+fn current_user_dacl_sddl() -> Option<Vec<u16>> {
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    // SAFETY: pseudo-handle is valid for this process and is not closed.
+    let buffer = token_user(unsafe { GetCurrentProcess() })?;
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut rendered = std::ptr::null_mut();
+    // SAFETY: the SID lives in `buffer` for this call. The returned string is freed below.
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut rendered) } == 0 || rendered.is_null() {
+        return None;
+    }
+    let mut len = 0_usize;
+    while len < 184 && unsafe { *rendered.add(len) } != 0 {
+        len += 1;
+    }
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(rendered, len) });
+    unsafe {
+        LocalFree(rendered.cast::<std::ffi::c_void>() as HLOCAL);
+    }
+    let text = owner_only_sddl(&sid)?;
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    Some(wide)
+}
+
+fn owner_only_sddl(sid: &str) -> Option<String> {
+    if sid.len() < 4
+        || sid.len() > 184
+        || !sid.starts_with("S-1-")
+        || !sid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(format!("D:P(A;;FA;;;{sid})"))
+}
+
+/// Owner and DACL of this open handle, compared with the current token.
+/// `GetSecurityInfo` does not reopen the path.
+pub(super) fn handle_is_owner_private(handle: HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        IsValidSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SE_DACL_PROTECTED,
+    };
+
+    const MAX_ACES: u32 = 8;
+    const MAX_ACL_BYTES: u32 = 4096;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let Some(current) = token_user(unsafe { GetCurrentProcess() }) else {
+        return false;
+    };
+    let current_sid = unsafe { (*current.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if current_sid.is_null() || unsafe { IsValidSid(current_sid) } == 0 {
+        return false;
+    }
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is a live file handle. On success `descriptor` owns the
+    // owner and DACL pointers and is freed before return.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor as HLOCAL) };
+        }
+        return false;
+    }
+    let mut control = 0_u16;
+    let mut revision = 0_u32;
+    let described =
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    let owner_matches = unsafe { EqualSid(owner, current_sid) } != 0;
+    let protected = control & SE_DACL_PROTECTED != 0;
+    let mut info = ACL_SIZE_INFORMATION::default();
+    let sized = unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    };
+    let mut only_current_user = false;
+    if described != 0
+        && owner_matches
+        && protected
+        && sized != 0
+        && info.AceCount == 1
+        && info.AceCount <= MAX_ACES
+        && info.AclBytesInUse <= MAX_ACL_BYTES
+    {
+        let mut ace = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, 0, &mut ace) } != 0 && !ace.is_null() {
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+            if header.AceType == ACCESS_ALLOWED_ACE_TYPE
+                && header.AceFlags == 0
+                && usize::from(header.AceSize) >= sid_offset + 8
+                && u32::from(header.AceSize) <= MAX_ACL_BYTES
+            {
+                let sid = unsafe { ace.cast::<u8>().add(sid_offset).cast() };
+                if unsafe { IsValidSid(sid) } != 0 {
+                    let sid_len = unsafe { GetLengthSid(sid) } as usize;
+                    if sid_len > 0
+                        && sid_offset + sid_len <= usize::from(header.AceSize)
+                        && unsafe { EqualSid(sid, current_sid) } != 0
+                    {
+                        only_current_user = true;
+                    }
+                }
+            }
+        }
+    }
+    unsafe { LocalFree(descriptor as HLOCAL) };
+    only_current_user
 }
 
 fn unelevated_sid(pid: Option<u32>) -> Option<String> {
     use windows_sys::Win32::Security::{
         GetLengthSid, GetTokenInformation, TokenElevation, TOKEN_ELEVATION,
     };
-    let process = match pid {
-        Some(pid) => open_process(pid)?,
-        None => {
-            // SAFETY: the pseudo-handle is valid for the rest of this call.
-            OwnedHandle::new(unsafe { GetCurrentProcess() })?
-        }
+    // `GetCurrentProcess` is a borrowed pseudo-handle. It is numerically
+    // `INVALID_HANDLE_VALUE`, so `OwnedHandle` rejects it, and closing it is
+    // undefined. Keep the owned process only for a real pid.
+    let owned = match pid {
+        Some(pid) => Some(open_process(pid)?),
+        None => None,
+    };
+    let process = match &owned {
+        Some(process) => process.0,
+        // SAFETY: the pseudo-handle stays valid for this process and is not closed.
+        None => unsafe { GetCurrentProcess() },
     };
     let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
     let token = OwnedHandle::new(token)?;
@@ -469,7 +695,7 @@ fn unelevated_sid(pid: Option<u32>) -> Option<String> {
     {
         return None;
     }
-    let buffer = token_user(process.0)?;
+    let buffer = token_user(process)?;
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     let length = unsafe { GetLengthSid(user.User.Sid) };
     if length == 0 || length > 256 {
@@ -647,6 +873,25 @@ mod tests {
         let first = process_start_marker(pid).expect("Windows process creation time");
         assert_eq!(process_start_marker(pid).as_deref(), Some(first.as_str()));
         assert!(first.starts_with("windows:"));
+    }
+
+    #[test]
+    fn owner_only_dacl_uses_the_user_sid_not_owner_rights() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let sddl = owner_only_sddl(sid).unwrap();
+        assert_eq!(sddl, format!("D:P(A;;FA;;;{sid})"));
+        assert!(!sddl.contains("OW"));
+        assert!(owner_only_sddl("OW").is_none());
+        assert!(owner_only_sddl("S-1-5;evil").is_none());
+    }
+
+    #[test]
+    fn current_resume_user_accepts_the_process_pseudo_handle() {
+        assert_eq!(
+            current_resume_user(),
+            process_resume_user(std::process::id()),
+            "GetCurrentProcess must yield the same unelevated SID as the real pid"
+        );
     }
 
     #[test]
