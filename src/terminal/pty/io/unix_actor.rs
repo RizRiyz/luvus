@@ -123,6 +123,7 @@ pub(super) fn start(
     engine: Arc<Mutex<dyn VtEngine>>,
     app_tx: mpsc::Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
+    resume_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
@@ -149,6 +150,7 @@ pub(super) fn start(
                 engine,
                 app_tx,
                 data_pending,
+                resume_pending,
                 content_revision,
                 cancelled,
                 resume,
@@ -166,6 +168,7 @@ fn actor_loop(
     engine: Arc<Mutex<dyn VtEngine>>,
     app_tx: mpsc::Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
+    resume_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
@@ -264,22 +267,28 @@ fn actor_loop(
                 &engine,
                 &content_revision,
                 &resume,
+                &resume_pending,
             ) {
-                Ok(ReadState::Data) => {
+                Ok((ReadState::Data, resume_wake)) => {
                     let now = Instant::now();
                     let started = *history_compaction_started.get_or_insert(now);
                     history_compaction_deadline = Some(
                         (now + HISTORY_COMPACTION_QUIET)
                             .min(started + HISTORY_COMPACTION_MAX_DEFER),
                     );
-                    if !data_pending.swap(true, Ordering::AcqRel)
-                        && app_tx.send(AppEvent::PtyData(id)).is_err()
-                    {
+                    let data_wake = !data_pending.swap(true, Ordering::AcqRel);
+                    if (data_wake || resume_wake) && app_tx.send(AppEvent::PtyData(id)).is_err() {
                         break;
                     }
                 }
-                Ok(ReadState::WouldBlock) if terminal_events & libc::POLLHUP == 0 => {}
-                Ok(ReadState::WouldBlock | ReadState::Eof) | Err(_) => {
+                Ok((ReadState::WouldBlock, resume_wake))
+                    if terminal_events & libc::POLLHUP == 0 =>
+                {
+                    if resume_wake && app_tx.send(AppEvent::PtyData(id)).is_err() {
+                        break;
+                    }
+                }
+                Ok((ReadState::WouldBlock | ReadState::Eof, _)) | Err(_) => {
                     let expired = engine.lock().is_ok_and(|mut terminal| {
                         let Some(deadline) = terminal.output_deadline() else {
                             return false;
@@ -477,10 +486,12 @@ fn read_available(
     engine: &Arc<Mutex<dyn VtEngine>>,
     content_revision: &AtomicU64,
     resume: &Mutex<crate::terminal::program_resume::ProgramResume>,
-) -> io::Result<ReadState> {
+    resume_pending: &AtomicBool,
+) -> io::Result<(ReadState, bool)> {
     let mut budget = IO_BUDGET;
     let mut read_any = false;
     let mut advanced_any = false;
+    let mut resume_wake = false;
     let mut state = ReadState::Data;
     // One actor exclusively advances this engine. Hold its lock across the
     // bounded nonblocking drain so a burst does not pay one mutex round trip
@@ -519,8 +530,9 @@ fn read_available(
             terminal.advance(&buffer[..count]);
             advanced_any = true;
         }
-        if let Ok(mut resume) = resume.lock() {
-            resume.ingest(&buffer[..count]);
+        if crate::terminal::program_resume::ingest_and_arm(resume, resume_pending, &buffer[..count])
+        {
+            resume_wake = true;
         }
         read_any = true;
         budget -= count;
@@ -528,7 +540,7 @@ fn read_available(
     if advanced_any {
         content_revision.fetch_add(1, Ordering::Release);
     }
-    Ok(state)
+    Ok((state, resume_wake))
 }
 
 #[cfg(test)]

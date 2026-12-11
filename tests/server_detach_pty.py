@@ -534,8 +534,18 @@ else:
         self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
         if crash:
             pid = self.server_pid("resume")
-            executable = subprocess.check_output(["ps", "-p", str(pid), "-o", "comm="], text=True).strip()
-            self.assertTrue(BINARY.samefile(executable), executable)
+            if sys.platform.startswith("linux"):
+                # `ps -o comm=` is the basename on Linux (`luvus`), which
+                # `samefile` cannot open. The exe symlink is the actual binary.
+                self.assertTrue(BINARY.samefile(Path(f"/proc/{pid}/exe")))
+            else:
+                executable = subprocess.check_output(
+                    ["ps", "-p", str(pid), "-o", "comm="], text=True
+                ).strip()
+                if os.path.isabs(executable):
+                    self.assertTrue(BINARY.samefile(Path(executable)), executable)
+                else:
+                    self.assertEqual(Path(executable).name, BINARY.name, executable)
             os.kill(pid, signal.SIGKILL)
             wait_until(lambda: pid not in process_table(), "isolated server did not exit")
             self.cli([*session, "server", "start"])

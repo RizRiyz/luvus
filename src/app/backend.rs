@@ -2327,7 +2327,12 @@ mod tests {
         )
         .unwrap();
         app.panes.insert(deferred, ready);
-        app.handle_event(AppEvent::PtyReady { id: deferred, cwd });
+        app.handle_event(AppEvent::PtyReady {
+            id: deferred,
+            cwd,
+            launched_command: None,
+            used_fallback: false,
+        });
         assert_eq!(
             app.backend_terminal_index
                 .get(&app.panes[&deferred].terminal_runtime().unwrap().terminal_id),

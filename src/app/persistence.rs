@@ -31,6 +31,7 @@ impl App {
     /// The final capture follows every earlier accepted write on the same worker.
     /// No synchronous fallback can race an old delayed write after a timeout.
     pub(crate) fn finish_session_persistence(&mut self) {
+        self.settle_program_resume();
         // Start the lazy worker if needed. A full queue still has a live worker;
         // its reserved shutdown slot remains available.
         let _ = self

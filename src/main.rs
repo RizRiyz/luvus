@@ -1700,6 +1700,11 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     }
 
     let detached = app.detach_requested;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::IoCompleted(_) = &ev {
+            app.handle_event(ev);
+        }
+    }
     app.finish_session_persistence();
     Ok(detached)
 }

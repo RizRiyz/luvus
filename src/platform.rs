@@ -56,16 +56,40 @@ pub(crate) fn create_private_file(path: &Path) -> Option<std::fs::File> {
         }
         let file = options.open(path).ok()?;
         let metadata = file.metadata().ok();
-        let private = metadata.as_ref().is_some_and(|metadata| {
-            let mode = metadata.permissions().mode() & 0o777;
+        let mode = metadata
+            .as_ref()
+            .map(|metadata| metadata.permissions().mode() & 0o777);
+        let owner_only = metadata.as_ref().is_some_and(|metadata| {
             metadata.file_type().is_file()
-                && mode == 0o600
                 && metadata.uid() == unsafe { libc::geteuid() }
+                && mode.is_some_and(|mode| mode & 0o077 == 0)
         });
-        if !private {
+        // `mode(0o600)` is still filtered by umask. `umask 0277` leaves
+        // `0400`, which is owner-only but not writable. Normalize that back
+        // to `0600`. Any group or other bit is a failed privacy proof.
+        if !owner_only {
             drop(file);
             let _ = std::fs::remove_file(path);
             return None;
+        }
+        if mode != Some(0o600) {
+            if file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+            let normalized = file
+                .metadata()
+                .ok()
+                .map(|metadata| metadata.permissions().mode() & 0o777);
+            if normalized != Some(0o600) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
         }
         Some(file)
     }

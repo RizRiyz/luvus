@@ -291,12 +291,24 @@ impl App {
         for pane in self.panes.values() {
             pane.set_history_budget(history_budget);
         }
+        let resume_turning_off = !next.session.program_resume;
+        let resume_was_enabled = self.config.session.program_resume;
+        let resume_had_hints = self.panes.values().any(|pane| {
+            pane.resume()
+                .lock()
+                .ok()
+                .is_some_and(|resume| resume.command().is_some())
+        });
         crate::terminal::program_resume::set_enabled(next.session.program_resume);
-        if !next.session.program_resume {
+        if resume_turning_off {
             for pane in self.panes.values() {
                 if let Ok(mut resume) = pane.resume().lock() {
                     resume.clear_reports();
                 }
+            }
+            if resume_was_enabled || resume_had_hints {
+                self.session_dirty = true;
+                self.persist_session_now = true;
             }
         }
         self.config = next;

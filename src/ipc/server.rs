@@ -808,6 +808,18 @@ pub fn run() -> Result<()> {
         }
     }
 
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::IoCompleted(_) = &ev {
+            apply(
+                ev,
+                &mut app,
+                &mut clients,
+                &mut foreground,
+                &mut interactive_size,
+                &mut next_activity,
+            );
+        }
+    }
     app.finish_session_persistence();
     Ok(())
 }

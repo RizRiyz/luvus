@@ -614,9 +614,42 @@ impl App {
                 let _ = reply.send(self.backend_create_preflight(&cwd, &placement));
                 return false;
             }
-            AppEvent::PtyReady { id, cwd } => {
+            AppEvent::PtyReady {
+                id,
+                cwd,
+                launched_command,
+                used_fallback,
+            } => {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = cwd;
+                    if used_fallback {
+                        if let Some(command) = launched_command.as_ref() {
+                            pane.command.clone_from(command);
+                        }
+                    }
+                }
+                if used_fallback {
+                    if let Some(command) = launched_command {
+                        if let Some(status) = self.status.get_mut(&id) {
+                            status.agent = command;
+                        }
+                    }
+                    if let Some(pane) = self.panes.get(&id) {
+                        if let Ok(mut resume) = pane.resume().lock() {
+                            resume.clear_reports();
+                        }
+                    }
+                    self.session_dirty = true;
+                } else if let Some(pane) = self.panes.get(&id) {
+                    let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+                    let root_start = pane
+                        .terminal_runtime()
+                        .and_then(|runtime| runtime.start_marker);
+                    if let Some(root_start) = root_start {
+                        if let Ok(mut resume) = pane.resume().lock() {
+                            resume.adopt_spawned_root(root, &root_start, false);
+                        }
+                    }
                 }
                 self.collect_program_resume(id);
                 self.runtime_cwd_dirty = true;
@@ -998,6 +1031,7 @@ impl App {
                     s.last_activity = Instant::now();
                 }
                 if let Some(pane) = self.panes.get(&id) {
+                    let _ = pane.take_resume_pending();
                     if let Some(text) = pane.take_pending_clipboard() {
                         self.pending_clipboard = Some(text);
                     }
@@ -1170,6 +1204,9 @@ impl App {
                 let now = std::time::Instant::now();
                 for (pane, pid, alive) in found.resume {
                     self.note_program_resume_owner(pane, pid, alive, now);
+                }
+                for (pane, alive) in found.foreground {
+                    self.note_program_resume_foreground(pane, alive, now);
                 }
                 let changed = self.apply_proc_scan(found.commands);
                 if scan_succeeded {

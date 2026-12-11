@@ -4,16 +4,90 @@ use super::projection::*;
 use super::*;
 use std::sync::Arc;
 
-fn resume_liveness(owners: &[(PaneId, u32, u32, String)]) -> Vec<(PaneId, u32, bool)> {
-    owners
+type OwnerLiveness = Vec<(PaneId, u32, bool)>;
+type ForegroundLiveness = Vec<(PaneId, bool)>;
+
+fn resume_liveness(
+    owners: &[(PaneId, u32, u32, String, String)],
+    foreground: &[(PaneId, u32, String)],
+) -> (OwnerLiveness, ForegroundLiveness) {
+    let Some(parents) = crate::platform::process_parents() else {
+        // Unknown ancestry must not expire a live owner.
+        return (Vec::new(), Vec::new());
+    };
+    let owners = owners
         .iter()
-        .map(|(pane, root, pid, start)| {
-            let alive = crate::platform::process_start_marker(*pid).as_deref()
-                == Some(start.as_str())
-                && crate::platform::process_is_within(*root, *pid) == Some(true);
+        .map(|(pane, root, pid, start, root_start)| {
+            let alive = owner_still_inside(&parents, *root, *pid, start, root_start);
             (*pane, *pid, alive)
         })
-        .collect()
+        .collect();
+    let foreground = foreground
+        .iter()
+        .map(|(pane, root, root_start)| {
+            let alive = foreground_still_running(&parents, *root, root_start);
+            (*pane, alive)
+        })
+        .collect();
+    (owners, foreground)
+}
+
+fn owner_still_inside(
+    parents: &std::collections::HashMap<u32, u32>,
+    root: u32,
+    pid: u32,
+    start: &str,
+    root_start: &str,
+) -> bool {
+    if root == 0 || pid == 0 {
+        return false;
+    }
+    if crate::platform::process_start_marker(pid).as_deref() != Some(start) {
+        return false;
+    }
+    if crate::platform::process_start_marker(root).as_deref() != Some(root_start) {
+        return false;
+    }
+    ancestry_reaches(parents, root, pid)
+}
+
+fn ancestry_reaches(parents: &std::collections::HashMap<u32, u32>, root: u32, pid: u32) -> bool {
+    if pid == root {
+        return true;
+    }
+    let mut current = pid;
+    let mut seen = std::collections::HashSet::new();
+    let mut hops = 0_u16;
+    while hops < 64 && seen.insert(current) {
+        let Some(&parent) = parents.get(&current) else {
+            return false;
+        };
+        if parent == 0 || parent == current {
+            return false;
+        }
+        hops = hops.saturating_add(1);
+        if parent == root {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn foreground_still_running(
+    parents: &std::collections::HashMap<u32, u32>,
+    root: u32,
+    root_start: &str,
+) -> bool {
+    if root == 0 {
+        return false;
+    }
+    if crate::platform::process_start_marker(root).as_deref() != Some(root_start) {
+        return false;
+    }
+    parents
+        .iter()
+        .any(|(child, parent)| *parent == root && *child != root && *child != 0)
 }
 
 impl App {
@@ -327,17 +401,19 @@ impl App {
             })
             .collect();
         let owners = self.resume_owners();
+        let foreground = self.resume_foreground();
         let tx = self.app_tx.clone();
         std::thread::spawn(move || {
             let found = crate::platform::descendant_commands(&pids);
-            let resume = if found.is_some() {
-                resume_liveness(&owners)
+            let (resume, foreground) = if found.is_some() {
+                resume_liveness(&owners, &foreground)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
                 commands: found,
                 resume,
+                foreground,
             }));
         });
     }
@@ -417,6 +493,7 @@ impl App {
                 Vec::new()
             };
             let owners = self.resume_owners();
+            let foreground = self.resume_foreground();
             let tx = self.app_tx.clone();
             std::thread::spawn(move || {
                 let pids: Vec<u32> = panes.iter().map(|(_, pid)| *pid).collect();
@@ -438,14 +515,15 @@ impl App {
                     branches,
                 });
                 if include_processes {
-                    let resume = if processes.is_some() {
-                        resume_liveness(&owners)
+                    let (resume, foreground) = if processes.is_some() {
+                        resume_liveness(&owners, &foreground)
                     } else {
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     };
                     let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
                         commands: processes,
                         resume,
+                        foreground,
                     }));
                 }
             });

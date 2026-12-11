@@ -6833,10 +6833,13 @@ mod tests {
         let interactive = app.layout().focus;
         let worker = start_scheduled_worker(&mut app, "r1").pane;
         let cwd = app.panes[&interactive].cwd.clone();
-        let user = crate::terminal::program_resume::current_user_marker()
-            .expect("an ordinary user can prove a resume hint would launch");
+        let Some(user) = crate::terminal::program_resume::current_user_marker() else {
+            // Root cannot prove the ordinary-user control that this hint would launch.
+            return;
+        };
+        let program = std::env::current_exe().unwrap().display().to_string();
         let record = crate::terminal::program_resume::PrivateResume {
-            argv: vec!["/usr/bin/true".into(), "secret arg".into()],
+            argv: vec![program, "secret arg".into()],
             reported_cwd: Some(cwd.clone()),
             owner_cwd: Some(cwd),
             owner: 4,
