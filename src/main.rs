@@ -68,6 +68,9 @@ const SERVER_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn main() -> Result<()> {
+    // A pane's resume token must not leak into a nested Luvus server or the
+    // panes that server starts. Each PTY installs its own token explicitly.
+    std::env::remove_var("OSC7577_TOKEN");
     // Run the whole process at 1ms timer resolution so the event loop's timed
     // waits aren't quantized to Windows' ~15.6ms default (the cause of laggy
     // typing in panes there). No-op on Unix; restored when `main` returns.
@@ -1556,6 +1559,9 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
 
     // Advertise the socket before spawning panes so they inherit LUVUS_SOCKET_PATH.
     ipc::api::set_socket_path(sock.clone());
+    // This process owns the session directory. Remove staging files from a
+    // previous crash before restore can launch anything they name.
+    crate::terminal::program_resume::remove_staged_resume_files(&state_dir);
     let mut app = match App::restore_or_new(cols, rows, tx.clone()) {
         Ok(app) => app,
         Err(err) => {
@@ -1697,7 +1703,9 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     }
 
     let detached = app.detach_requested;
-    app.finish_session_persistence();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    app.settle_shutdown_for_snapshot(&rx, deadline);
+    app.finish_session_persistence_within(deadline.saturating_duration_since(Instant::now()));
     Ok(detached)
 }
 

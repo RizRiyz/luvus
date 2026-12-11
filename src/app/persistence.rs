@@ -30,7 +30,16 @@ impl App {
 
     /// The final capture follows every earlier accepted write on the same worker.
     /// No synchronous fallback can race an old delayed write after a timeout.
+    #[cfg(test)]
     pub(crate) fn finish_session_persistence(&mut self) {
+        self.finish_session_persistence_within(Duration::from_secs(2));
+    }
+
+    /// Write the final snapshot within `timeout`. Callers that already spent
+    /// part of the shutdown budget on resume observations pass what remains.
+    /// Outstanding reports are queued by [`App::settle_shutdown_for_snapshot`];
+    /// this path does not scan processes itself.
+    pub(crate) fn finish_session_persistence_within(&mut self, timeout: Duration) {
         // Start the lazy worker if needed. A full queue still has a live worker;
         // its reserved shutdown slot remains available.
         let _ = self
@@ -42,7 +51,7 @@ impl App {
         let automation = self
             .automation_save_pending()
             .then(|| self.automation.clone());
-        if !self.io_jobs.finish(Duration::from_secs(2), move || {
+        if !self.io_jobs.finish(timeout, move || {
             let config_saved = config();
             let automation_saved = automation.is_none_or(|snapshot| snapshot.save().is_ok());
             let session_saved = capture.write();

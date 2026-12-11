@@ -137,6 +137,10 @@ pub struct Pane {
     /// the loop once per iteration instead of once per read (measured ~30% of
     /// a core of pure wakeup churn during a `yes` firehose).
     data_pending: Arc<AtomicBool>,
+    /// Resume reports are coalesced separately from terminal output. `send`
+    /// clears `data_pending` and must not drop a report that arrived while a
+    /// wake was already armed.
+    resume_pending: Arc<AtomicBool>,
     /// Set by the reaper once the child has been waited on. After that the OS may
     /// recycle its pid, so [`Drop`] must never signal it — it could hit an
     /// unrelated process.
@@ -146,6 +150,7 @@ pub struct Pane {
     size: Arc<Mutex<(u16, u16)>>,
     /// Set by `Drop` so a close-before-spawn aborts the spawn worker.
     cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 }
 
 impl Drop for Pane {
@@ -168,6 +173,18 @@ impl Drop for Pane {
         // that has forked is killed by the worker's own post-fork check.
         self.cancelled.store(true, Ordering::SeqCst);
         self.input_tx.wake();
+        // Remove any staged foreground-resume files that the launcher never
+        // reached (for example cancellation before spawn or quitting `--local`
+        // while a startup profile is waiting for input). Idempotent if already
+        // unlinked by the launcher or close path.
+        let cleanup = self
+            .resume
+            .lock()
+            .map(|mut resume| resume.take_cleanup())
+            .unwrap_or_default();
+        if !cleanup.is_empty() {
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
+        }
         // Already reaped → the pid may belong to someone else now.
         if self.child_exited.load(Ordering::SeqCst) {
             return;
@@ -333,6 +350,10 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            None,
+            None,
+            &[],
+            Vec::new(),
         )
     }
 
@@ -367,11 +388,73 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            None,
+            None,
+            &[],
+            Vec::new(),
         )
     }
 
+    /// Deferred direct exec of a program-resume argv. The command is the PTY's
+    /// first process, not text typed into a shell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_program_deferred(
+        id: PaneId,
+        cols: u16,
+        rows: u16,
+        cwd: PathBuf,
+        fallback_cwds: &[PathBuf],
+        app_tx: Sender<AppEvent>,
+        initial: Option<&str>,
+        argv: &[String],
+        fallback_shell: Option<&str>,
+        fallback_argv: Option<&[String]>,
+        history_budget_bytes: usize,
+        appearance: PaneAppearance,
+    ) -> Result<Pane> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(anyhow::anyhow!("empty resume command"));
+        };
+        let mut cmd = CommandBuilder::new(program);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        let (fallback, fallback_label) =
+            if let Some((command, label)) = command_from_argv(fallback_argv.unwrap_or(&[])) {
+                (Some(command), Some(label))
+            } else {
+                (
+                    fallback_shell
+                        .filter(|shell| !shell.is_empty())
+                        .map(CommandBuilder::new),
+                    fallback_shell
+                        .filter(|shell| !shell.is_empty())
+                        .map(basename),
+                )
+            };
+        Ok(Self::build_deferred(
+            id,
+            cols,
+            rows,
+            cwd,
+            &[],
+            app_tx,
+            initial,
+            cmd,
+            basename(program),
+            &[],
+            history_budget_bytes,
+            appearance,
+            fallback,
+            fallback_label,
+            fallback_cwds,
+            Vec::new(),
+        ))
+    }
+
     /// Deferred counterpart to [`Pane::spawn_shell_with`] for restoring a
-    /// PowerShell agent session without blocking server startup.
+    /// shell session (native-agent or OSC 7577 foreground resume) without
+    /// blocking server startup.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_shell_with_deferred(
         id: PaneId,
@@ -383,16 +466,35 @@ impl Pane {
         initial: Option<&str>,
         shell: &str,
         argv: &[String],
+        extra_env: &[(String, String)],
+        cleanup: Vec<PathBuf>,
+        ordinary_fallback_cwds: Option<&[PathBuf]>,
+        fallback_argv: Option<&[String]>,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
     ) -> Result<Pane> {
         let Some((program, args)) = argv.split_first() else {
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
             return Err(anyhow::anyhow!("empty shell command"));
         };
         let mut cmd = CommandBuilder::new(program);
         for arg in args {
             cmd.arg(arg);
         }
+        let shell_cwds = ordinary_fallback_cwds.unwrap_or(&[]);
+        let (fallback, fallback_label, fallback_shell_cwds) =
+            if let Some((command, label)) = command_from_argv(fallback_argv.unwrap_or(&[])) {
+                (Some(command), Some(label), shell_cwds)
+            } else {
+                match ordinary_fallback_cwds {
+                    Some(cwds) if !shell.is_empty() => (
+                        Some(CommandBuilder::new(shell)),
+                        Some(basename(shell)),
+                        cwds,
+                    ),
+                    _ => (None, None, &[][..]),
+                }
+            };
         Ok(Self::build_deferred(
             id,
             cols,
@@ -403,9 +505,13 @@ impl Pane {
             initial,
             cmd,
             basename(shell),
-            &[],
+            extra_env,
             history_budget_bytes,
             appearance,
+            fallback,
+            fallback_label,
+            fallback_shell_cwds,
+            cleanup,
         ))
     }
 
@@ -431,7 +537,15 @@ impl Pane {
             pixel_height: 0,
         })?;
 
-        apply_pane_env(&mut cmd, id, &cwd, extra_env);
+        let resume = Arc::new(Mutex::new(
+            crate::terminal::program_resume::ProgramResume::new(),
+        ));
+        let resume_token = resume
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .token()
+            .to_string();
+        apply_pane_env(&mut cmd, id, &cwd, extra_env, Some(&resume_token));
         let mut child = pair.slave.spawn_command(cmd)?;
         let child_pid = child
             .process_id()
@@ -465,6 +579,7 @@ impl Pane {
         }
 
         let data_pending = Arc::new(AtomicBool::new(false));
+        let resume_pending = Arc::new(AtomicBool::new(false));
         let content_revision = Arc::new(AtomicU64::new(0));
         let cancelled = Arc::new(AtomicBool::new(false));
         if let Err(error) = io::start(
@@ -474,8 +589,10 @@ impl Pane {
             engine.clone(),
             app_tx.clone(),
             data_pending.clone(),
+            resume_pending.clone(),
             content_revision.clone(),
             cancelled.clone(),
+            resume.clone(),
         ) {
             terminate_spawned_child(child.as_mut());
             return Err(error.into());
@@ -503,9 +620,11 @@ impl Pane {
             cwd,
             command,
             data_pending,
+            resume_pending,
             child_exited,
             size: Arc::new(Mutex::new((cols, rows))),
             cancelled,
+            resume,
         })
     }
 
@@ -527,6 +646,10 @@ impl Pane {
         extra_env: &[(String, String)],
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        fallback: Option<CommandBuilder>,
+        fallback_label: Option<String>,
+        fallback_shell_cwds: &[PathBuf],
+        cleanup_on_failure: Vec<PathBuf>,
     ) -> Pane {
         // Everything a caller can observe before the child exists: the engine
         // (pane.read, detection, rendering) and the input queue.
@@ -550,10 +673,24 @@ impl Pane {
         let terminal_runtime: Arc<Mutex<Option<TerminalRuntime>>> = Arc::new(Mutex::new(None));
         let master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> = Arc::new(Mutex::new(None));
         let data_pending = Arc::new(AtomicBool::new(false));
+        let resume_pending = Arc::new(AtomicBool::new(false));
         let content_revision = Arc::new(AtomicU64::new(0));
         let child_exited = Arc::new(AtomicBool::new(false));
         let size = Arc::new(Mutex::new((cols, rows)));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(Mutex::new(
+            crate::terminal::program_resume::ProgramResume::new(),
+        ));
+        let resume_token = resume
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .token()
+            .to_string();
+        if !cleanup_on_failure.is_empty() {
+            if let Ok(mut state) = resume.lock() {
+                state.track_cleanup(cleanup_on_failure.clone());
+            }
+        }
 
         let worker = {
             let (
@@ -562,28 +699,36 @@ impl Pane {
                 terminal_runtime,
                 master,
                 data_pending,
+                resume_pending,
                 content_revision,
                 child_exited,
                 size,
                 cancelled,
+                resume,
             ) = (
                 engine.clone(),
                 child_pid.clone(),
                 terminal_runtime.clone(),
                 master.clone(),
                 data_pending.clone(),
+                resume_pending.clone(),
                 content_revision.clone(),
                 child_exited.clone(),
                 size.clone(),
                 cancelled.clone(),
+                resume.clone(),
             );
             let tx = app_tx.clone();
             // Owned copies for the 'static worker thread.
             let worker_cwd = cwd.clone();
             let worker_fallback_cwds = fallback_cwds.to_vec();
+            let worker_fallback_shell_cwds = fallback_shell_cwds.to_vec();
             let worker_env = extra_env.to_vec();
+            let cleanup_on_failure = cleanup_on_failure.clone();
+            let launched_label = command.clone();
             thread::spawn(move || {
                 let fail = || {
+                    crate::terminal::program_resume::remove_resume_paths(&cleanup_on_failure);
                     let _ = tx.send(AppEvent::PtyExit(id));
                 };
 
@@ -600,20 +745,46 @@ impl Pane {
                 };
                 // Closed before the fork: abort without creating the child.
                 if cancelled.load(Ordering::SeqCst) {
+                    crate::terminal::program_resume::remove_resume_paths(&cleanup_on_failure);
                     return;
                 }
-                let mut spawned = None;
-                for candidate in std::iter::once(worker_cwd)
+                let directories: Vec<PathBuf> = std::iter::once(worker_cwd.clone())
                     .chain(worker_fallback_cwds)
                     .filter(|candidate| candidate.is_dir())
-                {
-                    let mut candidate_cmd = cmd.clone();
-                    apply_pane_env(&mut candidate_cmd, id, &candidate, &worker_env);
-                    if let Ok(child) = pair.slave.spawn_command(candidate_cmd) {
-                        spawned = Some((child, candidate));
-                        break;
+                    .collect();
+                let try_spawn = |command: &CommandBuilder,
+                                 dirs: &[PathBuf],
+                                 env: &[(String, String)]| {
+                    for candidate in dirs {
+                        let mut candidate_cmd = command.clone();
+                        apply_pane_env(&mut candidate_cmd, id, candidate, env, Some(&resume_token));
+                        if let Ok(child) = pair.slave.spawn_command(candidate_cmd) {
+                            return Some((child, candidate.clone()));
+                        }
                     }
-                }
+                    None
+                };
+                // A resumed command that fails to spawn (or whose selected
+                // directory vanished before spawn) may be replaced by an
+                // ordinary shell using the normal restore directories. A
+                // program that starts and later exits, including with status
+                // 126 or 127, is not a spawn failure.
+                let mut used_fallback = false;
+                let spawned = if let Some(found) = try_spawn(&cmd, &directories, &worker_env) {
+                    Some(found)
+                } else if let Some(fallback_cmd) = fallback.as_ref() {
+                    used_fallback = true;
+                    crate::terminal::program_resume::remove_resume_paths(&cleanup_on_failure);
+                    let mut fallback_dirs = directories.clone();
+                    for candidate in worker_fallback_shell_cwds {
+                        if candidate.is_dir() && !fallback_dirs.contains(&candidate) {
+                            fallback_dirs.push(candidate);
+                        }
+                    }
+                    try_spawn(fallback_cmd, &fallback_dirs, &[])
+                } else {
+                    None
+                };
                 let Some((mut child, spawned_cwd)) = spawned else {
                     return fail();
                 };
@@ -676,8 +847,10 @@ impl Pane {
                     engine,
                     tx.clone(),
                     data_pending,
+                    resume_pending,
                     content_revision,
                     cancelled.clone(),
+                    resume,
                 )
                 .is_err()
                 {
@@ -690,9 +863,16 @@ impl Pane {
                 *terminal_runtime
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
+                let launched_command = if used_fallback {
+                    fallback_label
+                } else {
+                    Some(launched_label)
+                };
                 let _ = ready_tx.send(AppEvent::PtyReady {
                     id,
                     cwd: spawned_cwd,
+                    launched_command,
+                    used_fallback,
                 });
                 // A fast child must not publish its reaped status before the
                 // app registers this deferred pane's backend identity.
@@ -716,15 +896,31 @@ impl Pane {
             cwd,
             command,
             data_pending,
+            resume_pending,
             child_exited,
             size,
             cancelled,
+            resume,
         }
     }
 
     /// Consume the pending-output flag (the loop's re-arm cadence). Returns
     /// whether it was set — i.e. output arrived since the last re-arm, so the
     /// caller may owe one more render for the tail of a burst.
+    pub(crate) fn resume(&self) -> &Mutex<crate::terminal::program_resume::ProgramResume> {
+        &self.resume
+    }
+
+    pub(crate) fn take_resume_pending(&self) -> bool {
+        self.resume_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingest_resume_for_test(&self, bytes: &[u8]) -> bool {
+        crate::terminal::program_resume::ingest_and_arm(&self.resume, &self.resume_pending, bytes)
+    }
+
     pub fn take_data_pending(&self) -> bool {
         let pending = self
             .data_pending
@@ -849,6 +1045,13 @@ impl Pane {
     pub fn rearm_pty_notify(&self) {
         self.data_pending
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Detach this pane's output-coalescing flag from the live reader so a
+    /// test can observe `send` clearing it without a shell-output race.
+    #[cfg(test)]
+    pub(crate) fn isolate_output_pending_for_test(&mut self) {
+        self.data_pending = Arc::new(AtomicBool::new(false));
     }
 
     pub fn send(&self, bytes: &[u8]) {
@@ -1218,6 +1421,18 @@ fn wrap_paste(text: &str, bracketed: bool) -> Vec<u8> {
     out
 }
 
+fn command_from_argv(argv: &[String]) -> Option<(CommandBuilder, String)> {
+    let (program, args) = argv.split_first()?;
+    if program.is_empty() {
+        return None;
+    }
+    let mut command = CommandBuilder::new(program);
+    for arg in args {
+        command.arg(arg);
+    }
+    Some((command, basename(program)))
+}
+
 /// The file-name component of a program path, for the pane's display command.
 fn basename(s: &str) -> String {
     std::path::Path::new(s)
@@ -1235,6 +1450,7 @@ fn apply_pane_env(
     id: PaneId,
     cwd: &std::path::Path,
     extra_env: &[(String, String)],
+    resume_token: Option<&str>,
 ) {
     cmd.cwd(cwd);
     // Caller-supplied env first, then luvus's identity vars (so they can't
@@ -1251,6 +1467,12 @@ fn apply_pane_env(
         cmd.env_remove(key);
     }
     cmd.env("TERM", "xterm-256color");
+    // A nested Luvus must not inherit another pane's resume token. Each PTY
+    // gets a fresh value, and only while program resume is enabled.
+    cmd.env_remove("OSC7577_TOKEN");
+    if let Some(token) = resume_token.filter(|_| crate::terminal::program_resume::enabled()) {
+        cmd.env("OSC7577_TOKEN", token);
+    }
     cmd.env("LUVUS_ENV", "1");
     cmd.env("LUVUS_PANE_ID", id.0.to_string());
     if let Some(sock) = crate::ipc::api::socket_path_env() {
@@ -1290,13 +1512,16 @@ fn path_with_server_binary(exe: &Path, inherited: Option<OsString>) -> Option<Os
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn read_loop(
     id: PaneId,
     mut reader: Box<dyn Read + Send>,
     engine: Arc<Mutex<dyn VtEngine>>,
     tx: Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
+    resume_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) {
     let output_timer = Arc::new(AtomicBool::new(false));
     let mut buf = [0u8; PTY_READ_BUFFER_BYTES];
@@ -1323,12 +1548,17 @@ fn read_loop(
                     content_revision.fetch_add(1, Ordering::Release);
                 }
                 arm_output_timer(id, &engine, &tx, &content_revision, &output_timer);
+                let resume_wake = crate::terminal::program_resume::ingest_and_arm(
+                    &resume,
+                    &resume_pending,
+                    &buf[..n],
+                );
                 // Announce new output only when no announcement is already in
                 // flight — the loop reads the engine's *latest* state anyway,
-                // so a burst needs one wakeup, not one per read.
-                if !data_pending.swap(true, Ordering::AcqRel)
-                    && tx.send(AppEvent::PtyData(id)).is_err()
-                {
+                // so a burst needs one wakeup, not one per read. A resume
+                // report still wakes when output coalescing is already armed.
+                let data_wake = !data_pending.swap(true, Ordering::AcqRel);
+                if (data_wake || resume_wake) && tx.send(AppEvent::PtyData(id)).is_err() {
                     break;
                 }
             }
@@ -1735,7 +1965,7 @@ mod reap_tests {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "the fallback PTY never became ready");
             match rx.recv_timeout(remaining) {
-                Ok(AppEvent::PtyReady { id: ready, cwd }) if ready == id => {
+                Ok(AppEvent::PtyReady { id: ready, cwd, .. }) if ready == id => {
                     assert_eq!(cwd, fallback);
                     break;
                 }
@@ -1777,7 +2007,7 @@ mod reap_tests {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "the fallback PTY never became ready");
             match rx.recv_timeout(remaining) {
-                Ok(AppEvent::PtyReady { id: ready, cwd }) if ready == id => {
+                Ok(AppEvent::PtyReady { id: ready, cwd, .. }) if ready == id => {
                     assert_eq!(cwd, fallback);
                     break;
                 }
@@ -1862,6 +2092,238 @@ mod reap_tests {
             "the surviving pane's child is untouched by its neighbour closing"
         );
         drop(keep);
+    }
+
+    #[test]
+    fn direct_resume_keeps_root_pid_and_falls_back_only_if_spawn_fails() {
+        let (tx, rx) = mpsc::channel();
+        let id = PaneId::alloc();
+        let pane = Pane::spawn_program_deferred(
+            id,
+            80,
+            24,
+            std::env::temp_dir(),
+            &[],
+            tx,
+            None,
+            &["/bin/sh".into(), "-c".into(), "exit 127".into()],
+            Some("/bin/sh"),
+            None,
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("argv is non-empty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(AppEvent::PtyReaped(exited_id, _)) if exited_id == id => {
+                    reaped = true;
+                    break;
+                }
+                Ok(AppEvent::PtyExit(exited_id)) if exited_id == id => {
+                    panic!("the program failed to spawn instead of exiting 127")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            reaped,
+            "a program that exits 127 must not be replaced by a shell"
+        );
+        let pid = pane.child_pid.load(Ordering::SeqCst);
+        assert_ne!(pid, 0);
+        assert!(
+            wait_gone(pid),
+            "the exiting program stayed alive as a fallback shell"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let id = PaneId::alloc();
+        let pane = Pane::spawn_program_deferred(
+            id,
+            80,
+            24,
+            std::env::temp_dir(),
+            &[],
+            tx,
+            None,
+            &["/no/such/luvus-program-resume".into()],
+            Some("/bin/sh"),
+            None,
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("argv is non-empty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(AppEvent::PtyReady {
+                    id: ready_id,
+                    used_fallback,
+                    ..
+                }) if ready_id == id => {
+                    assert!(used_fallback, "a missing program falls back to the shell");
+                    ready = true;
+                    break;
+                }
+                Ok(AppEvent::PtyExit(exited_id)) if exited_id == id => {
+                    panic!("spawn failure did not fall back to the shell")
+                }
+                Ok(_) => {}
+                Err(error) => panic!("fallback shell never became ready: {error}"),
+            }
+        }
+        assert!(ready);
+        let pid = pane.child_pid.load(Ordering::SeqCst);
+        assert!(alive(pid), "fallback shell is the pane root");
+        drop(pane);
+        assert!(wait_gone(pid));
+    }
+
+    #[test]
+    fn missing_resume_dir_uses_fallback_shell_and_cleans_staging_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-pty-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vanished = dir.join("vanished");
+        let staged = dir.join("staged.argv");
+        std::fs::write(&staged, b"secret").unwrap();
+
+        // 1. Direct resume whose selected directory vanished falls back to the
+        //    shell in `fallback_cwds` rather than emitting PtyExit.
+        let (tx, rx) = mpsc::channel();
+        let id = PaneId::alloc();
+        let pane = Pane::spawn_program_deferred(
+            id,
+            80,
+            24,
+            vanished.clone(),
+            std::slice::from_ref(&dir),
+            tx,
+            None,
+            &["/bin/sh".into()],
+            Some("/bin/sh"),
+            None,
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("direct spawn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(AppEvent::PtyReady {
+                    id: ready_id,
+                    cwd,
+                    used_fallback,
+                    ..
+                }) if ready_id == id => {
+                    assert!(used_fallback);
+                    assert_eq!(cwd, dir);
+                    ready = true;
+                    break;
+                }
+                Ok(AppEvent::PtyExit(exited_id)) if exited_id == id => {
+                    panic!("direct resume with vanished dir failed to fall back");
+                }
+                Ok(_) => {}
+                Err(error) => panic!("direct fallback timed out: {error}"),
+            }
+        }
+        assert!(ready);
+        drop(pane);
+
+        // 2. Staged foreground launch whose selected directory vanished falls
+        //    back to an ordinary shell in `ordinary_fallback_cwds` and deletes
+        //    its staging files.
+        let (tx, rx) = mpsc::channel();
+        let id = PaneId::alloc();
+        let pane = Pane::spawn_shell_with_deferred(
+            id,
+            80,
+            24,
+            vanished,
+            &[],
+            tx,
+            None,
+            "/bin/sh",
+            &["/bin/sh".into(), "-i".into()],
+            &[],
+            vec![staged.clone()],
+            Some(std::slice::from_ref(&dir)),
+            None,
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("foreground spawn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(AppEvent::PtyReady {
+                    id: ready_id,
+                    cwd,
+                    used_fallback,
+                    ..
+                }) if ready_id == id => {
+                    assert!(used_fallback);
+                    assert_eq!(cwd, dir);
+                    ready = true;
+                    break;
+                }
+                Ok(AppEvent::PtyExit(exited_id)) if exited_id == id => {
+                    panic!("staged foreground launch with vanished dir failed to fall back");
+                }
+                Ok(_) => {}
+                Err(error) => panic!("staged fallback timed out: {error}"),
+            }
+        }
+        assert!(ready);
+        assert!(!staged.exists(), "fallback must remove staged files");
+        drop(pane);
+
+        // 3. Dropping a pane removes tracked staging files even if the
+        //    launcher never ran.
+        let untouched = dir.join("untouched.argv");
+        std::fs::write(&untouched, b"secret").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let pane = Pane::spawn_shell_with_deferred(
+            PaneId::alloc(),
+            80,
+            24,
+            dir.clone(),
+            &[],
+            tx,
+            None,
+            "/bin/sh",
+            &["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+            &[],
+            vec![untouched.clone()],
+            None,
+            None,
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("pane with staging");
+        drop(pane);
+        assert!(
+            !untouched.exists(),
+            "Pane::drop must clean up tracked staging files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1948,6 +2410,7 @@ mod tests {
             PaneId(1),
             std::path::Path::new("."),
             &extra_env,
+            None,
         );
 
         for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {

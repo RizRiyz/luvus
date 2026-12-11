@@ -29,6 +29,40 @@ pub enum ClientInput {
     },
 }
 
+pub struct ProcScan {
+    pub commands: Option<std::collections::HashMap<u32, Vec<String>>>,
+    pub resume: Vec<(crate::ids::PaneId, u32, bool)>,
+    /// Restored foreground jobs. `true` means the shell still has a live
+    /// descendant; there is no reporting pid to key.
+    pub foreground: Vec<(crate::ids::PaneId, bool)>,
+}
+
+impl ProcScan {
+    #[cfg(test)]
+    pub fn commands(commands: Option<std::collections::HashMap<u32, Vec<String>>>) -> Self {
+        Self {
+            commands,
+            resume: Vec::new(),
+            foreground: Vec::new(),
+        }
+    }
+}
+
+/// Lifecycle results that can change the snapshot taken at shutdown.
+/// Other queued events are dropped: the process is already leaving.
+/// Normal exits settle only once both `PtyReaped` and `PtyIoClosed` have been
+/// applied, in either order; a single half of the pair does not close the pane.
+pub(crate) fn settles_before_snapshot(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::IoCompleted(_)
+            | AppEvent::PtyReady { .. }
+            | AppEvent::PtyExit(_)
+            | AppEvent::PtyIoClosed(_)
+            | AppEvent::PtyReaped(_, _)
+    )
+}
+
 pub enum AppEvent {
     IoCompleted(crate::app::io_jobs::Completion),
     Key(KeyEvent),
@@ -55,6 +89,11 @@ pub enum AppEvent {
     PtyReady {
         id: PaneId,
         cwd: std::path::PathBuf,
+        /// Basename of the process that actually became the PTY root.
+        launched_command: Option<String>,
+        /// The requested program could not be spawned, so the fallback shell
+        /// is the root. A resumed hint must not keep the missing program's name.
+        used_fallback: bool,
     },
     /// A terminal-backend create finished its filesystem and PTY work off-loop.
     /// The app loop performs only the bounded layout/index commit and response.
@@ -342,7 +381,7 @@ pub enum AppEvent {
     /// pane's child pid, from one `ps`. `None` means the platform cannot tell
     /// (Windows) or `ps` failed — detection then falls back to text heuristics
     /// rather than concluding that no agent is running.
-    ProcScanned(Option<std::collections::HashMap<u32, Vec<String>>>),
+    ProcScanned(ProcScan),
     /// One process-table snapshot resolved every requested pane cwd, plus
     /// branches for the affected stable workspace roots. Process and Git probes
     /// run off-loop; the app loop only validates and mutates.

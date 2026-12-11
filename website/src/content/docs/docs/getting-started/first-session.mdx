@@ -80,6 +80,17 @@ tabs, and layouts. It also **resumes each agent's own conversation** via its
 native session store. A Claude Code pane comes back *as the same Claude Code
 conversation*, no `--resume` flags to remember.
 
+A program can also name its own restart command with OSC 7577. After a crash
+or reboot, Luvus runs that command in the directory the program reported, even
+if the shell's startup files change directories. If the report omits the
+directory, Luvus tries the program's observed directory and then the saved
+pane directory. In a pane restored this way, **Running Cmd** shows executable
+names and the process tree and keeps command arguments private. The report
+is a hint: a bad signature, a relative path, or a missing working directory is
+ignored, and a pane you closed is not brought back. Programs that never report
+still restore exactly as before. Set `session.program_resume` to `false` to
+keep only the shell and native-agent behavior.
+
 The saved terminal image is a bounded copy of the live screen, not the portion
 of history you happen to be viewing. Scrolling before a save does not change
 that image. Wide characters, combining marks, and text styling are preserved

@@ -134,6 +134,40 @@ pub(in crate::app::dispatch) fn process_executables(commands: &[String]) -> Vec<
     result
 }
 
+/// Executable names for a pane whose restored argv must not be parsed.
+/// Scanned lines are accepted only when the final path component has no
+/// whitespace, so interpreter code and paths containing spaces are not split
+/// into tokens. `launched` and `program` are structured names, not scanned argv.
+pub(in crate::app::dispatch) fn private_process_executables(
+    commands: &[String],
+    launched: &str,
+    program: Option<&str>,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut push_structured = |token: &str| {
+        let name = crate::detect::binary_name(token.trim());
+        if name.is_empty() || result.iter().any(|item| item == name) {
+            return;
+        }
+        result.push(name.to_string());
+    };
+    push_structured(launched);
+    if let Some(program) = program {
+        push_structured(program);
+    }
+    for command in commands.iter().take(128) {
+        let base = crate::detect::binary_name(command.trim());
+        if base.is_empty() || base.chars().any(char::is_whitespace) {
+            continue;
+        }
+        if result.iter().any(|item| item == base) {
+            continue;
+        }
+        result.push(base.to_string());
+    }
+    result
+}
+
 pub(crate) fn state_str(s: State) -> &'static str {
     match s {
         State::Blocked => "blocked",

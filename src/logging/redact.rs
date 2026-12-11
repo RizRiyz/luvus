@@ -314,6 +314,7 @@ pub(crate) enum FieldKey {
     Utf16Class,
     ControlState,
     Bytes,
+    Program,
 }
 
 impl FieldKey {
@@ -356,6 +357,7 @@ impl FieldKey {
             Self::Utf16Class => "utf16_class",
             Self::ControlState => "control_state",
             Self::Bytes => "bytes",
+            Self::Program => "program",
         }
     }
 }
@@ -400,6 +402,7 @@ pub enum Field {
     Utf16Class(u64),
     ControlState(u64),
     Bytes(u64),
+    Program(SafeId),
 }
 
 impl Field {
@@ -442,6 +445,7 @@ impl Field {
             Self::Utf16Class(_) => FieldKey::Utf16Class,
             Self::ControlState(_) => FieldKey::ControlState,
             Self::Bytes(_) => FieldKey::Bytes,
+            Self::Program(_) => FieldKey::Program,
         }
     }
 
@@ -455,7 +459,8 @@ impl Field {
             | Self::RequestId(value)
             | Self::Agent(value)
             | Self::ModuleId(value)
-            | Self::InputKind(value) => value.as_str().into(),
+            | Self::InputKind(value)
+            | Self::Program(value) => value.as_str().into(),
             Self::IdOmitted(value) | Self::KeyDown(value) => value.into(),
             Self::PaneId(value)
             | Self::WorkspaceIndex(value)
@@ -540,6 +545,7 @@ pub enum EventKind {
     UhpRequestRejected,
     UhpSubscriptionOpen,
     UhpSubscriptionClose,
+    ProgramResume,
 }
 
 impl EventKind {
@@ -596,6 +602,7 @@ impl EventKind {
             Self::UhpRequestRejected => "uhp.request.rejected",
             Self::UhpSubscriptionOpen => "uhp.subscription.open",
             Self::UhpSubscriptionClose => "uhp.subscription.close",
+            Self::ProgramResume => "program.resume",
         }
     }
 
@@ -731,6 +738,7 @@ impl EventKind {
             E::UhpSubscriptionClose => {
                 matches!(key, F::RequestId | F::Method | F::Reason | F::IdOmitted)
             }
+            E::ProgramResume => matches!(key, F::PaneId | F::Program),
             E::ServerStop
             | E::ClientStop
             | E::ClientConnect

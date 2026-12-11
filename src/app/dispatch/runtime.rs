@@ -4,6 +4,130 @@ use super::projection::*;
 use super::*;
 use std::sync::Arc;
 
+type OwnerLiveness = Vec<(PaneId, u32, bool)>;
+type ForegroundLiveness = Vec<(PaneId, bool)>;
+
+fn resume_liveness(
+    owners: &[(PaneId, u32, u32, String, String)],
+    foreground: &[(PaneId, u32, String, std::path::PathBuf)],
+) -> (OwnerLiveness, ForegroundLiveness) {
+    if owners.is_empty() && foreground.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(parents) = crate::platform::process_parents() else {
+        // Unknown ancestry must not expire a live owner.
+        return (Vec::new(), Vec::new());
+    };
+    let owners = owners
+        .iter()
+        .map(|(pane, root, pid, start, root_start)| {
+            let alive = owner_still_inside(&parents, *root, *pid, start, root_start);
+            (*pane, *pid, alive)
+        })
+        .collect();
+    let foreground = foreground
+        .iter()
+        .filter_map(|(pane, root, root_start, marker)| {
+            foreground_still_running(&parents, *root, root_start, marker)
+                .map(|alive| (*pane, alive))
+        })
+        .collect();
+    (owners, foreground)
+}
+
+fn owner_still_inside(
+    parents: &std::collections::HashMap<u32, u32>,
+    root: u32,
+    pid: u32,
+    start: &str,
+    root_start: &str,
+) -> bool {
+    if root == 0 || pid == 0 {
+        return false;
+    }
+    if crate::platform::process_start_marker(pid).as_deref() != Some(start) {
+        return false;
+    }
+    if crate::platform::process_start_marker(root).as_deref() != Some(root_start) {
+        return false;
+    }
+    ancestry_reaches(parents, root, pid)
+}
+
+fn ancestry_reaches(parents: &std::collections::HashMap<u32, u32>, root: u32, pid: u32) -> bool {
+    if pid == root {
+        return true;
+    }
+    let mut current = pid;
+    let mut seen = std::collections::HashSet::new();
+    let mut hops = 0_u16;
+    while hops < 64 && seen.insert(current) {
+        let Some(&parent) = parents.get(&current) else {
+            return false;
+        };
+        if parent == 0 || parent == current {
+            return false;
+        }
+        hops = hops.saturating_add(1);
+        if parent == root {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Foreground job liveness follows the private launcher marker file rather
+/// than checking for any shell child:
+/// - `Some(false)` is one confirmed miss. The exit grace starts only after a
+///   second miss, so a snapshot race cannot drop a live job before the next
+///   scan arrives.
+/// - `None` means the marker or root identity could not be read safely. That
+///   observation is omitted and must not count as the job exiting.
+/// - Marker absent -> the launcher has exited (or was cleaned up), so the job
+///   is gone even if the user's startup file left a background job behind.
+/// - Marker empty -> the shell is still in startup (for example a slow profile
+///   waiting in built-in `read`) and the launcher has not started yet; keep
+///   the hint alive as long as the shell root itself is still running.
+/// - Marker contains a pid -> the launcher started; check that the recorded
+///   pid is still a descendant of this shell root (protecting against a hard
+///   kill that bypassed the launcher's exit trap).
+fn foreground_still_running(
+    parents: &std::collections::HashMap<u32, u32>,
+    root: u32,
+    root_start: &str,
+    marker: &std::path::Path,
+) -> Option<bool> {
+    if root == 0 {
+        return Some(false);
+    }
+    match crate::platform::process_start_marker(root).as_deref() {
+        Some(current) if current == root_start => {}
+        Some(_) => return Some(false),
+        None => return None,
+    }
+    match crate::terminal::program_resume::read_foreground_marker(marker) {
+        crate::terminal::program_resume::ForegroundMarker::Missing => Some(false),
+        crate::terminal::program_resume::ForegroundMarker::Unknown => None,
+        crate::terminal::program_resume::ForegroundMarker::Startup => Some(true),
+        crate::terminal::program_resume::ForegroundMarker::Pid(pid) => {
+            if !ancestry_reaches(parents, root, pid) {
+                return Some(false);
+            }
+            // Re-check that the marker still names this pid so a fast exit
+            // cannot be mistaken for a still-running launcher. A failed
+            // re-read is uncertain rather than a confirmed exit.
+            match crate::terminal::program_resume::read_foreground_marker(marker) {
+                crate::terminal::program_resume::ForegroundMarker::Pid(again) if again == pid => {
+                    Some(true)
+                }
+                crate::terminal::program_resume::ForegroundMarker::Missing => Some(false),
+                _ => None,
+            }
+        }
+    }
+}
+
 impl App {
     /// Retain cached processes for lifecycle recovery, but never let an
     /// unavailable scan's stale snapshot veto current PTY screen evidence.
@@ -178,6 +302,16 @@ impl App {
         {
             consider(exp, true);
         }
+        for pane in self.panes.values() {
+            if let Some(exp) = pane
+                .resume()
+                .lock()
+                .ok()
+                .and_then(|resume| resume.next_deadline())
+            {
+                consider(exp, true);
+            }
+        }
 
         if self.detection_work_pending(now, clients_attached) {
             consider(self.last_detect_at + DETECTION_INTERVAL, true);
@@ -276,7 +410,7 @@ impl App {
     }
 
     fn proc_scan_demanded(&self) -> bool {
-        self.proc_scan_requested || !self.agent_starts.is_empty()
+        self.proc_scan_requested || !self.agent_starts.is_empty() || self.has_live_resume_owners()
     }
 
     pub(super) fn proc_scan_due(&self, now: Instant, include_runtime_dirty: bool) -> bool {
@@ -304,10 +438,21 @@ impl App {
                 (pid != 0).then_some(pid)
             })
             .collect();
+        let owners = self.resume_owners();
+        let foreground = self.resume_foreground();
         let tx = self.app_tx.clone();
         std::thread::spawn(move || {
             let found = crate::platform::descendant_commands(&pids);
-            let _ = tx.send(AppEvent::ProcScanned(found));
+            let (resume, foreground) = if found.is_some() {
+                resume_liveness(&owners, &foreground)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
+                commands: found,
+                resume,
+                foreground,
+            }));
         });
     }
 
@@ -385,6 +530,8 @@ impl App {
             } else {
                 Vec::new()
             };
+            let owners = self.resume_owners();
+            let foreground = self.resume_foreground();
             let tx = self.app_tx.clone();
             std::thread::spawn(move || {
                 let pids: Vec<u32> = panes.iter().map(|(_, pid)| *pid).collect();
@@ -406,7 +553,16 @@ impl App {
                     branches,
                 });
                 if include_processes {
-                    let _ = tx.send(AppEvent::ProcScanned(processes));
+                    let (resume, foreground) = if processes.is_some() {
+                        resume_liveness(&owners, &foreground)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
+                        commands: processes,
+                        resume,
+                        foreground,
+                    }));
                 }
             });
             // Keep the FILES dock rooted at the active node and its open dirs
@@ -445,6 +601,7 @@ impl App {
     pub(crate) fn detect_tick_with(&mut self, now: Instant, clients_attached: bool) -> bool {
         self.runtime_clients_attached = clients_attached;
         let exited = self.tick_pty_exits(now);
+        let _resume_expired = self.tick_program_resume(now);
         let repaired_location = self.repair_active_location() || exited;
         self.schedule_config_save(now);
         self.schedule_automation_save(now);
@@ -1186,4 +1343,85 @@ pub(in crate::app::dispatch) fn log_agent_authority(
         4
     };
     crate::logging::event(crate::logging::EventKind::AgentAuthority, &fields[..count]);
+}
+
+#[cfg(test)]
+mod foreground_liveness_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn marker_tracks_launcher_startup_and_exit_independently_of_other_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-fg-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("resume.live");
+        let root = std::process::id();
+        let root_start = crate::platform::process_start_marker(root).expect("self start marker");
+
+        // 1. Slow startup (e.g. shell waiting in built-in `read`): marker is
+        //    present and empty, and the shell has NO children yet -> still alive.
+        crate::platform::create_private_file(&marker).unwrap();
+        let empty_parents = HashMap::new();
+        assert_eq!(
+            foreground_still_running(&empty_parents, root, &root_start, &marker),
+            Some(true),
+            "empty marker must preserve hint during childless shell startup"
+        );
+
+        // 2. Launcher started and wrote its pid (a child of root): alive.
+        let launcher_pid = root.saturating_add(1000).max(2);
+        let bg_pid = root.saturating_add(2000).max(3);
+        let mut parents = HashMap::new();
+        parents.insert(launcher_pid, root);
+        parents.insert(bg_pid, root);
+        std::fs::write(&marker, format!("{launcher_pid}\n")).unwrap();
+        assert_eq!(
+            foreground_still_running(&parents, root, &root_start, &marker),
+            Some(true)
+        );
+
+        // 3. Launcher exited cleanly (removed marker), while an unrelated
+        //    background child from the user's profile is still running: gone.
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            foreground_still_running(&parents, root, &root_start, &marker),
+            Some(false),
+            "unrelated background child must not keep hint alive after launcher exits"
+        );
+
+        // 4. Launcher hard-killed (marker lingers with stale pid no longer in
+        //    root's descendants): one confirmed miss, not an unreadable marker.
+        crate::platform::create_private_file(&marker).unwrap();
+        std::fs::write(&marker, format!("{launcher_pid}\n")).unwrap();
+        parents.remove(&launcher_pid);
+        assert_eq!(
+            foreground_still_running(&parents, root, &root_start, &marker),
+            Some(false),
+            "dead launcher pid must not keep hint alive"
+        );
+
+        // 5. An unreadable marker is not a confirmed exit.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert_eq!(
+            foreground_still_running(&parents, root, &root_start, &marker),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_resume_watches_do_not_need_a_parent_snapshot() {
+        let (owners, foreground) = resume_liveness(&[], &[]);
+        assert!(owners.is_empty());
+        assert!(foreground.is_empty());
+    }
 }

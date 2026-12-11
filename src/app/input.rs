@@ -340,7 +340,25 @@ impl App {
         let Some(req) = self.prepare_diff_api(req) else {
             return true;
         };
+        let retires_resume = matches!(
+            req.method.as_str(),
+            "pane.close"
+                | "tab.close"
+                | "workspace.close"
+                | "node.close"
+                | "terminal.backend.close"
+        );
+        if retires_resume {
+            self.arm_resume_close_reply(req.clone());
+        }
         let response = self.handle_api(&req);
+        if retires_resume && self.resume_close_reply_is_parked() {
+            // The filesystem worker replies after the close is actually durable.
+            return true;
+        }
+        if retires_resume {
+            self.clear_resume_close_reply();
+        }
         let pending = serde_json::from_str::<serde_json::Value>(&response)
             .ok()
             .and_then(|value| {
@@ -587,7 +605,9 @@ impl App {
                 return false; // detection decides which rendered consumers changed
             }
             AppEvent::IoCompleted(completion) => {
-                return completion.apply(self);
+                let changed = completion.apply(self);
+                self.retry_program_resume();
+                return changed;
             }
             AppEvent::BackendCreateReady {
                 id,
@@ -612,10 +632,55 @@ impl App {
                 let _ = reply.send(self.backend_create_preflight(&cwd, &placement));
                 return false;
             }
-            AppEvent::PtyReady { id, cwd } => {
+            AppEvent::PtyReady {
+                id,
+                cwd,
+                launched_command,
+                used_fallback,
+            } => {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = cwd;
+                    if used_fallback {
+                        if let Some(command) = launched_command.as_ref() {
+                            pane.command.clone_from(command);
+                        }
+                    }
                 }
+                if used_fallback {
+                    if let Some(command) = launched_command {
+                        if let Some(status) = self.status.get_mut(&id) {
+                            status.agent = command;
+                        }
+                    }
+                    let cleanup = self
+                        .panes
+                        .get(&id)
+                        .and_then(|pane| pane.resume().lock().ok())
+                        .map(|mut resume| resume.discard_failed_restore())
+                        .unwrap_or_default();
+                    crate::terminal::program_resume::remove_resume_paths(&cleanup);
+                    if let Some(text) = self.pending_native_resume.remove(&id) {
+                        if let Some(pane) = self.panes.get(&id) {
+                            pane.send(text.as_bytes());
+                        }
+                    }
+                    self.session_dirty = true;
+                } else if let Some(pane) = self.panes.get(&id) {
+                    self.pending_native_resume.remove(&id);
+                    let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+                    let root_start = pane
+                        .terminal_runtime()
+                        .and_then(|runtime| runtime.start_marker);
+                    if let Some(root_start) = root_start {
+                        let cleanup = pane
+                            .resume()
+                            .lock()
+                            .map(|mut resume| resume.adopt_spawned_root(root, &root_start, false))
+                            .unwrap_or_default();
+                        crate::terminal::program_resume::remove_resume_paths(&cleanup);
+                    }
+                }
+                self.collect_program_resume(id);
                 self.runtime_cwd_dirty = true;
                 self.runtime_proc_dirty = true;
                 self.register_backend_terminal(id);
@@ -995,12 +1060,14 @@ impl App {
                     s.last_activity = Instant::now();
                 }
                 if let Some(pane) = self.panes.get(&id) {
+                    let _ = pane.take_resume_pending();
                     if let Some(text) = pane.take_pending_clipboard() {
                         self.pending_clipboard = Some(text);
                     }
                     if let Some(store) = pane.take_pending_program_status() {
                         self.sync_program_status(id, store);
                     }
+                    self.collect_program_resume(id);
                 }
                 // The PTY grid has already advanced by the time this event is
                 // delivered. A path resolved under the pointer before that
@@ -1162,8 +1229,15 @@ impl App {
             // exit changes the visible sidebar immediately. `apply_proc_scan`
             // distinguishes those cases so the common scan stays render-free.
             AppEvent::ProcScanned(found) => {
-                let scan_succeeded = found.is_some();
-                let changed = self.apply_proc_scan(found);
+                let scan_succeeded = found.commands.is_some();
+                let now = std::time::Instant::now();
+                for (pane, pid, alive) in found.resume {
+                    self.note_program_resume_owner(pane, pid, alive, now);
+                }
+                for (pane, alive) in found.foreground {
+                    self.note_program_resume_foreground(pane, alive, now);
+                }
+                let changed = self.apply_proc_scan(found.commands);
                 if scan_succeeded {
                     changed | self.reconcile_durable_active_targets(None)
                 } else {
@@ -4450,8 +4524,16 @@ impl App {
         };
         let cwd = pane.cwd.clone();
         let pid = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let names_only = pane
+            .resume()
+            .lock()
+            .map_or(true, |resume| resume.hide_process_arguments());
         let procs = if pid != 0 {
-            ensure_process_tree_root(pid, &pane.command, crate::platform::process_tree(pid))
+            ensure_process_tree_root(
+                pid,
+                &pane.command,
+                crate::platform::inspect_process_tree(pid, names_only),
+            )
         } else {
             Vec::new()
         };

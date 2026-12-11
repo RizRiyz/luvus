@@ -660,9 +660,32 @@ impl App {
             .get(&id)
             .and_then(crate::terminal::pty::Pane::terminal_runtime);
         let observed = self.proc_commands.get(&id);
-        let executables = observed
-            .map(|commands| process_executables(commands))
-            .unwrap_or_default();
+        let pane = self.panes.get(&id);
+        let (private, program) = match pane.map(|pane| pane.resume().lock()) {
+            Some(Ok(resume)) => (
+                resume.hide_process_arguments(),
+                resume
+                    .command()
+                    .map(|command| command.program_name().to_string()),
+            ),
+            Some(Err(_)) => (true, None),
+            None => (false, None),
+        };
+        // Private restored argv stays in the scan cache for local detection.
+        // This projection must not parse it: interpreter source and paths
+        // that contain spaces are not safe to split, and the app loop must
+        // not ask the OS again.
+        let executables = if private {
+            private_process_executables(
+                observed.map(Vec::as_slice).unwrap_or(&[]),
+                pane.map(|pane| pane.command.as_str()).unwrap_or(""),
+                program.as_deref(),
+            )
+        } else {
+            observed
+                .map(|commands| process_executables(commands))
+                .unwrap_or_default()
+        };
         json!({
             "type":"pane_processes",
             "pane":id.0.to_string(),

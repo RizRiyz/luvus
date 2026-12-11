@@ -21,6 +21,83 @@ use crate::layout::{Axis, Dir, TileLayout};
 use crate::module::context::Target;
 use crate::persist::{self, SessionSnapshot};
 use crate::terminal::pty::Pane;
+
+const RESUME_CLOSE_PENDING: &str = "resume_close_pending";
+
+/// One already-observed resume batch. Replayed in this order so a failed
+/// retirement does not drop process identity or invert later reports.
+struct ResumeReplay {
+    pane: PaneId,
+    epoch: u64,
+    root: u32,
+    root_start: String,
+    reports: Vec<(
+        crate::terminal::program_resume::Report,
+        Option<(crate::terminal::program_resume::ProcessIdentity, u16)>,
+    )>,
+}
+
+enum ResumeCloseAction {
+    Pane {
+        id: PaneId,
+        restore_focus: Option<PaneId>,
+    },
+    Tab {
+        workspace_id: String,
+        tab_id: String,
+        ids: Vec<PaneId>,
+    },
+    Workspace {
+        workspace_id: String,
+        suppress_reopen: bool,
+        ids: Vec<PaneId>,
+    },
+    Reports(ResumeReplay),
+}
+
+struct PendingRetirement {
+    panes: Vec<PaneId>,
+    records: Vec<crate::terminal::program_resume::PrivateResume>,
+    action: ResumeCloseAction,
+    reply: Option<crate::ipc::api::ApiRequest>,
+    attempts: u8,
+}
+
+enum ResumeCloseGate {
+    /// No hint to retire, or retirement is already durable. Close now.
+    Ready,
+    /// The filesystem worker owns the write. The close is not visible yet.
+    Waiting,
+    /// The write could not be queued or proved. The close must not proceed.
+    Failed,
+}
+
+fn send_resume_close_reply(request: crate::ipc::api::ApiRequest, closed: bool) {
+    let body = if request.method.starts_with("terminal.backend.") {
+        if closed {
+            json!({"id":request.id,"result":{
+                "type":"terminal_backend_action","state":"succeeded","dispatch":"executed"
+            }})
+            .to_string()
+        } else {
+            crate::terminal::backend::BackendError::mutation(
+                "persist_failed",
+                "could not durably forget the resumed program",
+                crate::terminal::backend::DispatchEvidence::Rejected,
+            )
+            .envelope(&request.id)
+        }
+    } else if closed {
+        json!({"id":request.id,"result":{"type":"ok"}}).to_string()
+    } else {
+        json!({"id":request.id,"error":{
+            "code":"persist_failed",
+            "message":"could not durably forget the resumed program"
+        }})
+        .to_string()
+    };
+    let _ = request.reply.send(body);
+}
 use crate::ui::theme::{State, Theme};
 
 mod automation;
@@ -2673,6 +2750,28 @@ pub struct App {
     /// Panes started as scheduled automation workers. They restore as plain
     /// shells: the headless run's native session is never saved for resume.
     pub(crate) automation_worker_panes: HashSet<PaneId>,
+    /// Panes whose OSC 7577 batch could not be observed because the filesystem
+    /// worker was full or the PTY root was not ready yet. Retried from worker
+    /// completion and `PtyReady`, never from a timer.
+    program_resume_retry: HashSet<PaneId>,
+    /// Observations submitted to the filesystem worker and not yet applied.
+    /// Shutdown waits for these inside the same bounded budget as the final
+    /// snapshot write; it does not scan the process table on the app thread.
+    program_resume_inflight: HashMap<PaneId, u8>,
+    /// In-flight durable hint retirements. The app loop only queues them.
+    resume_retirements: HashMap<u64, PendingRetirement>,
+    resume_retirement_seq: u64,
+    /// API reply waiting on the retirement that was just queued, if any.
+    resume_close_reply: Option<crate::ipc::api::ApiRequest>,
+    /// Observed batches whose retirement write failed. Retried without
+    /// re-reading process identity, and not on the same completion that failed.
+    resume_replay: HashMap<PaneId, ResumeReplay>,
+    resume_replay_hold: HashSet<PaneId>,
+    /// Set while applying a batch whose suppression write already succeeded.
+    resume_apply_durable: bool,
+    /// POSIX native-agent text to type only if a deferred OSC program fails
+    /// to spawn. A successful program launch drops it without sending.
+    pending_native_resume: HashMap<PaneId, String>,
     /// Last terminal content revision announced to backend observers. PTY
     /// readers coalesce wakeups, so the re-arm boundary may need to publish a
     /// newer trailing revision without duplicating the first wake's event.
@@ -3544,6 +3643,7 @@ impl App {
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -3600,6 +3700,15 @@ impl App {
             backend_labels: HashMap::new(),
             backend_non_restorable: HashSet::new(),
             automation_worker_panes: HashSet::new(),
+            program_resume_retry: HashSet::new(),
+            program_resume_inflight: HashMap::new(),
+            resume_retirements: HashMap::new(),
+            resume_retirement_seq: 0,
+            resume_close_reply: None,
+            resume_replay: HashMap::new(),
+            resume_replay_hold: HashSet::new(),
+            resume_apply_durable: false,
+            pending_native_resume: HashMap::new(),
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -4013,6 +4122,7 @@ impl App {
         crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
         let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
         crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         // Opting out must also reject content written by an older run. Mark the
         // restored app for an immediate save so the on-disk snapshot is scrubbed
         // while layout and native agent resume metadata remain intact.
@@ -4039,6 +4149,7 @@ impl App {
         let mut restored_names: Vec<(String, PaneId)> = Vec::new();
         let mut restored_backend_labels: Vec<(PaneId, String)> = Vec::new();
         let mut automation_worker_panes = HashSet::new();
+        let mut pending_native_resume = HashMap::new();
         let mut workspaces = Vec::new();
         for ws in snap.workspaces {
             let mut tabs = Vec::new();
@@ -4198,14 +4309,27 @@ impl App {
                     // Resume the native agent session captured at save time (a
                     // precise hook report, or one discovered from the agent's
                     // on-disk store keyed by cwd — see `persist::snapshot`).
-                    // PowerShell can start directly on the resume command.
-                    // POSIX and unrecognised shells start normally and receive
-                    // it through the PTY after interactive profile setup.
+                    // PowerShell and supported POSIX shells start the
+                    // resumed command after their own startup files. Nothing
+                    // is typed into the PTY before the shell is ready.
                     // Re-apply the launch flags captured at save time (docs/62),
                     // unless Settings → General turns that off.
                     // A scheduled worker never resumes, even from a snapshot
                     // that still names a session for it.
                     let agent_session = ps.agent_session.as_ref().filter(|_| !ps.automation_worker);
+                    // A usable OSC 7577 launch replaces guessed agent or shell
+                    // resume. A hint that cannot be launched leaves the native
+                    // agent session in place.
+                    let program_record = ps
+                        .program_resume
+                        .as_ref()
+                        .filter(|_| config.session.program_resume && !ps.automation_worker);
+                    let program_launch = program_record.and_then(|record| {
+                        crate::terminal::program_resume::launch_plan(record, &ps.cwd)
+                    });
+                    // Keep the native session available even when an OSC plan
+                    // exists. It is the fallback if that program fails to spawn,
+                    // and it stays unused when the program starts.
                     let resume = agent_session.and_then(|(agent, sid)| {
                         crate::agent::resume_for(
                             agent,
@@ -4217,6 +4341,8 @@ impl App {
                     let resume_argv = resume.as_deref().and_then(|r| {
                         crate::platform::shell_run_then_interactive(&shell, r.trim())
                     });
+                    let mut defer_native_send = false;
+                    let mut native_immediate = program_launch.is_none();
                     // A module pane re-runs its entrypoint if the module is still
                     // installed + runnable; otherwise it falls back to a shell.
                     let restored = ps.module.as_ref().and_then(|(mid, ep)| {
@@ -4248,7 +4374,8 @@ impl App {
                             let Some((cwd, fallback_cwds)) = cwd_candidates.split_first() else {
                                 continue;
                             };
-                            let pane = match &resume_argv {
+                            let mut keep_program_hint = false;
+                            let spawn_native_or_shell = |screen: Option<&str>| match &resume_argv {
                                 Some(argv) => Pane::spawn_shell_with_deferred(
                                     id,
                                     80,
@@ -4256,9 +4383,13 @@ impl App {
                                     cwd.clone(),
                                     fallback_cwds,
                                     app_tx.clone(),
-                                    ps.screen.as_deref(),
+                                    screen,
                                     &shell,
                                     argv,
+                                    &[],
+                                    Vec::new(),
+                                    None,
+                                    None,
                                     history_budget_bytes,
                                     pane_appearance,
                                 )
@@ -4270,15 +4401,116 @@ impl App {
                                     cwd.clone(),
                                     fallback_cwds,
                                     app_tx.clone(),
-                                    ps.screen.as_deref(),
+                                    screen,
                                     &shell,
                                     history_budget_bytes,
                                     pane_appearance,
                                 )),
                             };
+                            let pane = if let Some(launch) = &program_launch {
+                                keep_program_hint = true;
+                                if let Some(name) = crate::logging::SafeId::new(&launch.program) {
+                                    crate::logging::event(
+                                        crate::logging::EventKind::ProgramResume,
+                                        &[
+                                            crate::logging::Field::PaneId(u64::from(id.0)),
+                                            crate::logging::Field::Program(name),
+                                        ],
+                                    );
+                                }
+                                match &launch.mode {
+                                    crate::terminal::program_resume::ResumeLaunchMode::Direct(
+                                        argv,
+                                    ) => {
+                                        let mut pane = Pane::spawn_program_deferred(
+                                            id,
+                                            80,
+                                            24,
+                                            launch.cwd.clone(),
+                                            &cwd_candidates,
+                                            app_tx.clone(),
+                                            ps.screen.as_deref(),
+                                            argv,
+                                            Some(&shell),
+                                            resume_argv.as_deref(),
+                                            history_budget_bytes,
+                                            pane_appearance,
+                                        )
+                                        .ok();
+                                        if let Some(pane) = pane.as_mut() {
+                                            pane.command.clone_from(&launch.program);
+                                            defer_native_send = resume_argv.is_none();
+                                        } else {
+                                            keep_program_hint = false;
+                                            native_immediate = true;
+                                            pane = spawn_native_or_shell(ps.screen.as_deref());
+                                        }
+                                        pane
+                                    }
+                                    crate::terminal::program_resume::ResumeLaunchMode::Shell(
+                                        argv,
+                                    ) => {
+                                        match crate::terminal::program_resume::foreground_resume(
+                                            &shell,
+                                            argv,
+                                            &launch.cwd,
+                                        ) {
+                                            Some(prepared) => {
+                                                let live_path = prepared.live_path;
+                                                match Pane::spawn_shell_with_deferred(
+                                                    id,
+                                                    80,
+                                                    24,
+                                                    launch.cwd.clone(),
+                                                    &[],
+                                                    app_tx.clone(),
+                                                    ps.screen.as_deref(),
+                                                    &shell,
+                                                    &prepared.argv,
+                                                    &prepared.extra_env,
+                                                    prepared.cleanup,
+                                                    Some(&cwd_candidates),
+                                                    resume_argv.as_deref(),
+                                                    history_budget_bytes,
+                                                    pane_appearance,
+                                                ) {
+                                                    Ok(pane) => {
+                                                        if let Ok(mut resume) = pane.resume().lock()
+                                                        {
+                                                            resume
+                                                                .track_foreground_marker(live_path);
+                                                        }
+                                                        defer_native_send = resume_argv.is_none();
+                                                        Some(pane)
+                                                    }
+                                                    Err(_) => {
+                                                        keep_program_hint = false;
+                                                        native_immediate = true;
+                                                        spawn_native_or_shell(ps.screen.as_deref())
+                                                    }
+                                                }
+                                            }
+                                            None => {
+                                                keep_program_hint = false;
+                                                native_immediate = true;
+                                                spawn_native_or_shell(ps.screen.as_deref())
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                spawn_native_or_shell(ps.screen.as_deref())
+                            };
                             let Some(pane) = pane else {
                                 continue;
                             };
+                            if keep_program_hint {
+                                if let Some(record) = program_launch.as_ref().and(program_record) {
+                                    if let Ok(mut resume) = pane.resume().lock() {
+                                        resume.install_private(record.clone());
+                                    }
+                                }
+                            }
                             (pane, None)
                         }
                     };
@@ -4295,8 +4527,14 @@ impl App {
                             session_id: sid.clone(),
                         });
                         if !direct_resume {
-                            if let Some(r) = &resume {
-                                pane.send(r.as_bytes());
+                            if defer_native_send {
+                                if let Some(text) = resume.clone() {
+                                    pending_native_resume.insert(id, text);
+                                }
+                            } else if native_immediate {
+                                if let Some(r) = &resume {
+                                    pane.send(r.as_bytes());
+                                }
                             }
                         }
                     }
@@ -4394,6 +4632,15 @@ impl App {
             backend_labels,
             backend_non_restorable: HashSet::new(),
             automation_worker_panes,
+            program_resume_retry: HashSet::new(),
+            program_resume_inflight: HashMap::new(),
+            resume_retirements: HashMap::new(),
+            resume_retirement_seq: 0,
+            resume_close_reply: None,
+            resume_replay: HashMap::new(),
+            resume_replay_hold: HashSet::new(),
+            resume_apply_durable: false,
+            pending_native_resume,
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -5732,23 +5979,34 @@ impl App {
     /// owe one more render for the tail of a burst. Non-short-circuiting `|`:
     /// every flag must be consumed.
     pub fn rearm_pty_notify(&mut self) -> bool {
-        let mut changed = Vec::new();
+        let mut output = Vec::new();
+        let mut resume_ids = Vec::new();
         for (id, pane) in &self.panes {
-            if !pane.take_data_pending() {
+            let data = pane.take_data_pending();
+            let resume = pane.take_resume_pending();
+            if !data && !resume {
                 continue;
             }
-            changed.push(*id);
-            if let Some(store) = pane.take_pending_program_status() {
-                if let Some(status) = self.status.get_mut(id) {
-                    status.sync_program_status(store, &self.manifests);
-                    self.detection_dirty.insert(*id);
+            if data {
+                output.push(*id);
+                if let Some(store) = pane.take_pending_program_status() {
+                    if let Some(status) = self.status.get_mut(id) {
+                        status.sync_program_status(store, &self.manifests);
+                        self.detection_dirty.insert(*id);
+                    }
                 }
             }
+            if resume {
+                resume_ids.push(*id);
+            }
         }
-        for id in &changed {
+        for id in output.iter().chain(resume_ids.iter()) {
+            self.collect_program_resume(*id);
+        }
+        for id in &output {
             self.request_program_status_cleanup_scan(*id);
         }
-        !changed.is_empty()
+        !output.is_empty()
     }
 
     /// Detached servers scan processes only on demand. An interrupted OSC 7501
@@ -5792,24 +6050,30 @@ impl App {
         let mut background = false;
         let mut title_changed = false;
         let mut changed = Vec::new();
+        let mut output_ids = Vec::new();
         let mut status_events = Vec::new();
         for (id, pane) in &self.panes {
             // Clear the wake flag before taking metadata. A reader that races
             // after this boundary will send a fresh wake rather than park a
             // final report behind an already-consumed notification.
-            if !pane.take_data_pending() {
+            let data = pane.take_data_pending();
+            let resume = pane.take_resume_pending();
+            if !data && !resume {
                 continue;
             }
-            if let Some(store) = pane.take_pending_program_status() {
-                status_events.push((*id, store));
+            if data {
+                output_ids.push(*id);
+                if let Some(store) = pane.take_pending_program_status() {
+                    status_events.push((*id, store));
+                }
+                if layout.is_some_and(|layout| layout.contains(*id)) {
+                    visible = true;
+                } else {
+                    background = true;
+                    title_changed |= self.hidden_title_changed(*id);
+                }
             }
             changed.push(*id);
-            if layout.is_some_and(|layout| layout.contains(*id)) {
-                visible = true;
-            } else {
-                background = true;
-                title_changed |= self.hidden_title_changed(*id);
-            }
         }
         for (id, store) in status_events {
             // Hidden-pane sidebar rows only need a repaint when the summary
@@ -5819,7 +6083,10 @@ impl App {
         // A reader can append more bytes while its wake flag is already set.
         // Publish at the re-arm boundary so backend observers receive that
         // final revision even when no later command produces another wake.
-        for id in changed {
+        for id in &changed {
+            self.collect_program_resume(*id);
+        }
+        for id in output_ids {
             self.request_program_status_cleanup_scan(id);
             self.backend_output_changed(id);
         }
@@ -10457,6 +10724,442 @@ impl App {
     /// Wait briefly for both OS child status and drained PTY output, regardless
     /// of which notification arrives first. The existing runtime deadline wakes
     /// a quiet server if either source fails to report.
+    fn has_live_resume_owners(&self) -> bool {
+        self.config.session.program_resume
+            && self.panes.values().any(|pane| {
+                pane.resume().lock().ok().is_some_and(|resume| {
+                    !resume.live_owners().is_empty() || resume.foreground_watch().is_some()
+                })
+            })
+    }
+
+    fn resume_owners(&self) -> Vec<(PaneId, u32, u32, String, String)> {
+        if !self.config.session.program_resume {
+            return Vec::new();
+        }
+        self.panes
+            .iter()
+            .flat_map(|(id, pane)| {
+                let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+                let root_start = pane
+                    .terminal_runtime()
+                    .and_then(|runtime| runtime.start_marker)
+                    .unwrap_or_default();
+                let owners = pane
+                    .resume()
+                    .lock()
+                    .ok()
+                    .map(|resume| resume.live_owners())
+                    .unwrap_or_default();
+                owners.into_iter().filter_map(move |(pid, start)| {
+                    (root != 0 && !root_start.is_empty())
+                        .then(|| (*id, root, pid, start, root_start.clone()))
+                })
+            })
+            .collect()
+    }
+
+    fn resume_foreground(&self) -> Vec<(PaneId, u32, String, PathBuf)> {
+        if !self.config.session.program_resume {
+            return Vec::new();
+        }
+        self.panes
+            .iter()
+            .filter_map(|(id, pane)| {
+                let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+                let (watch_root, start, marker) = pane.resume().lock().ok()?.foreground_watch()?;
+                (watch_root == root).then_some((*id, watch_root, start, marker))
+            })
+            .collect()
+    }
+
+    fn note_program_resume_owner(&mut self, id: PaneId, pid: u32, alive: bool, now: Instant) {
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let changed = pane
+            .resume()
+            .lock()
+            .ok()
+            .is_some_and(|mut resume| resume.note_owner(pid, alive, now));
+        if changed {
+            self.session_dirty = true;
+        }
+    }
+
+    fn note_program_resume_foreground(&mut self, id: PaneId, alive: bool, now: Instant) {
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let changed = pane
+            .resume()
+            .lock()
+            .ok()
+            .is_some_and(|mut resume| resume.note_foreground(alive, now));
+        if changed {
+            self.session_dirty = true;
+        }
+    }
+
+    fn tick_program_resume(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for pane in self.panes.values() {
+            if let Ok(mut resume) = pane.resume().lock() {
+                changed |= resume.tick(now);
+            }
+        }
+        if changed {
+            self.session_dirty = true;
+        }
+        changed
+    }
+
+    fn collect_program_resume(&mut self, id: PaneId) {
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let root_start = pane
+            .terminal_runtime()
+            .and_then(|runtime| runtime.start_marker);
+        let Ok(mut resume) = pane.resume().lock() else {
+            return;
+        };
+        if !self.config.session.program_resume {
+            let cleanup = resume.clear_reports();
+            drop(resume);
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
+            self.program_resume_retry.remove(&id);
+            return;
+        }
+        if (self.program_resume_inflight.contains_key(&id) || self.resume_retirement_waiting(id))
+            && resume.has_pending()
+        {
+            // Keep reports for this pane in arrival order while other panes may observe in parallel.
+            self.program_resume_retry.insert(id);
+            return;
+        }
+        let epoch = resume.epoch();
+        let pending = resume.take_pending();
+        drop(resume);
+        if pending.is_empty() {
+            self.program_resume_retry.remove(&id);
+            return;
+        }
+        let Some(root_start) = root_start else {
+            self.defer_program_resume(id, pending);
+            return;
+        };
+        if root == 0 {
+            self.defer_program_resume(id, pending);
+            return;
+        }
+        let queued = pending.clone();
+        let tx = self.app_tx.clone();
+        // A slow process query must never block the serial worker that writes the final snapshot.
+        let submitted = self.io_jobs.submit_parallel(tx, move |_| {
+            let observed = crate::terminal::program_resume::observe_batch(
+                root,
+                Some(root_start.as_str()),
+                &queued,
+            );
+            let resolved: Vec<_> = queued.into_iter().zip(observed).collect();
+            Box::new(move |app: &mut App| {
+                app.apply_program_resume(id, epoch, root, root_start, resolved)
+            })
+        });
+        if submitted.is_err() {
+            self.defer_program_resume(id, pending);
+        } else {
+            self.program_resume_retry.remove(&id);
+            let inflight = self.program_resume_inflight.entry(id).or_insert(0);
+            *inflight = inflight.saturating_add(1);
+        }
+    }
+
+    fn defer_program_resume(
+        &mut self,
+        id: PaneId,
+        pending: Vec<crate::terminal::program_resume::Report>,
+    ) {
+        if let Some(pane) = self.panes.get(&id) {
+            if let Ok(mut resume) = pane.resume().lock() {
+                resume.restore_pending(pending);
+            }
+        }
+        self.program_resume_retry.insert(id);
+    }
+
+    fn retry_program_resume(&mut self) {
+        let held = std::mem::take(&mut self.resume_replay_hold);
+        let ids: Vec<PaneId> = self.program_resume_retry.drain().collect();
+        for id in ids {
+            if held.contains(&id) {
+                self.program_resume_retry.insert(id);
+                continue;
+            }
+            if let Some(replay) = self.resume_replay.remove(&id) {
+                self.apply_program_resume(
+                    id,
+                    replay.epoch,
+                    replay.root,
+                    replay.root_start,
+                    replay.reports,
+                );
+                continue;
+            }
+            self.collect_program_resume(id);
+        }
+    }
+
+    /// Queue pane-local reports that have not been submitted yet. The process
+    /// snapshot runs on the filesystem worker; shutdown must not call `ps`
+    /// on the app thread.
+    fn prepare_resume_shutdown(&mut self) {
+        if !self.config.session.program_resume {
+            return;
+        }
+        // Shutdown may retry a retirement that the interactive loop held back
+        // for one completion so a failing write cannot spin.
+        self.resume_replay_hold.clear();
+        self.retry_program_resume();
+        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        for id in ids {
+            let pending = self
+                .panes
+                .get(&id)
+                .and_then(|pane| pane.resume().lock().ok())
+                .is_some_and(|resume| resume.has_pending());
+            if pending {
+                self.collect_program_resume(id);
+            }
+        }
+    }
+
+    fn resume_shutdown_blocked(&self) -> bool {
+        !self.program_resume_inflight.is_empty()
+            || !self.program_resume_retry.is_empty()
+            || !self.resume_retirements.is_empty()
+            || !self.resume_replay.is_empty()
+    }
+
+    /// Drop hints whose latest report could not be observed before the
+    /// snapshot. Panes with no outstanding report keep the command already
+    /// applied. A report that is still pending, even if it was never queued
+    /// as tracked work, is unresolved too.
+    fn fail_closed_unresolved_resume(&mut self) {
+        let mut ids: Vec<PaneId> = self.program_resume_inflight.keys().copied().collect();
+        ids.extend(self.program_resume_retry.iter().copied());
+        ids.extend(self.panes.iter().filter_map(|(id, pane)| {
+            pane.resume()
+                .lock()
+                .ok()
+                .is_some_and(|resume| resume.has_pending())
+                .then_some(*id)
+        }));
+        ids.sort_by_key(|id| id.0);
+        ids.dedup();
+        for id in ids {
+            let Some(pane) = self.panes.get(&id) else {
+                continue;
+            };
+            let cleanup = pane
+                .resume()
+                .lock()
+                .ok()
+                .map(|mut resume| resume.clear_reports())
+                .unwrap_or_default();
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
+        }
+        self.program_resume_inflight.clear();
+        self.program_resume_retry.clear();
+    }
+
+    /// Apply queued PTY lifecycle results and in-flight OSC observations
+    /// before the final snapshot. The wait shares the caller's shutdown
+    /// deadline and leaves time for the snapshot write.
+    pub(crate) fn settle_shutdown_for_snapshot(
+        &mut self,
+        events: &std::sync::mpsc::Receiver<crate::event::AppEvent>,
+        deadline: std::time::Instant,
+    ) {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+        let observe_end = deadline
+            .checked_sub(Duration::from_millis(250))
+            .unwrap_or(deadline);
+        self.prepare_resume_shutdown();
+        loop {
+            while Instant::now() < observe_end {
+                let Ok(event) = events.try_recv() else { break };
+                if crate::event::settles_before_snapshot(&event) {
+                    self.handle_event(event);
+                }
+            }
+            // A report can arrive after the previous collection, including
+            // while the last observation is finishing. Recollect before
+            // deciding that shutdown has nothing left to wait for.
+            self.prepare_resume_shutdown();
+            if !self.resume_shutdown_blocked() || std::time::Instant::now() >= observe_end {
+                break;
+            }
+            let slice = Duration::from_millis(20)
+                .min(observe_end.saturating_duration_since(std::time::Instant::now()));
+            if slice.is_zero() {
+                break;
+            }
+            match events.recv_timeout(slice) {
+                Ok(event) if crate::event::settles_before_snapshot(&event) => {
+                    self.handle_event(event);
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.fail_closed_unresolved_resume();
+    }
+
+    fn complete_resume_observation(&mut self, id: PaneId) {
+        if let Some(count) = self.program_resume_inflight.get_mut(&id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.program_resume_inflight.remove(&id);
+            }
+        }
+    }
+
+    fn apply_program_resume(
+        &mut self,
+        id: PaneId,
+        epoch: u64,
+        root: u32,
+        root_start: String,
+        reports: Vec<(
+            crate::terminal::program_resume::Report,
+            Option<(crate::terminal::program_resume::ProcessIdentity, u16)>,
+        )>,
+    ) -> bool {
+        self.complete_resume_observation(id);
+        if !self.config.session.program_resume {
+            return false;
+        }
+        let Some(pane) = self.panes.get(&id) else {
+            return false;
+        };
+        if pane.child_pid.load(std::sync::atomic::Ordering::SeqCst) != root {
+            return false;
+        }
+        let current_start = pane
+            .terminal_runtime()
+            .and_then(|runtime| runtime.start_marker);
+        if current_start.as_deref() != Some(root_start.as_str()) {
+            return false;
+        }
+        let Ok(resume) = pane.resume().lock() else {
+            return false;
+        };
+        if resume.epoch() != epoch {
+            return false;
+        }
+        drop(resume);
+        let mut changed = false;
+        let mut program = None;
+        let applied_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut reports = reports.into_iter();
+        while let Some((report, observed)) = reports.next() {
+            let retires = self
+                .panes
+                .get(&id)
+                .and_then(|pane| pane.resume().lock().ok())
+                .is_some_and(|resume| {
+                    resume.epoch() == epoch
+                        && resume.retires_command(
+                            &report,
+                            observed.as_ref().map(|(process, _)| process),
+                            applied_at,
+                        )
+                });
+            if retires && !self.resume_apply_durable && !self.resume_retirement_waiting(id) {
+                // Keep this report and every later one, with the process
+                // identity already observed, until the retirement write finishes
+                // off the app loop.
+                match self.resume_records(&[id]) {
+                    Ok(records) if records.is_empty() => {}
+                    outcome => {
+                        let mut pending = vec![(report, observed)];
+                        pending.extend(reports);
+                        let replay = ResumeReplay {
+                            pane: id,
+                            epoch,
+                            root,
+                            root_start: root_start.clone(),
+                            reports: pending,
+                        };
+                        match outcome {
+                            Ok(records) => {
+                                let _ = self.enqueue_resume_retirement(
+                                    &[id],
+                                    records,
+                                    ResumeCloseAction::Reports(replay),
+                                    0,
+                                );
+                            }
+                            Err(()) => self.park_failed_replay(replay),
+                        }
+                        break;
+                    }
+                }
+            }
+            let Some(pane) = self.panes.get(&id) else {
+                return false;
+            };
+            if pane.child_pid.load(std::sync::atomic::Ordering::SeqCst) != root {
+                return false;
+            }
+            let current_start = pane
+                .terminal_runtime()
+                .and_then(|runtime| runtime.start_marker);
+            if current_start.as_deref() != Some(root_start.as_str()) {
+                return false;
+            }
+            let Ok(mut resume) = pane.resume().lock() else {
+                return false;
+            };
+            if resume.epoch() != epoch {
+                return false;
+            }
+            let (process, depth) = match observed {
+                Some((process, depth)) => (Some(process), Some(depth)),
+                None => (None, None),
+            };
+            if resume.apply_observed(report, process, depth) {
+                changed = true;
+                program = resume
+                    .command()
+                    .map(|command| command.program_name().to_string());
+            }
+        }
+        if changed {
+            self.session_dirty = true;
+            if let Some(program) = program.as_deref() {
+                if let Some(name) = crate::logging::SafeId::new(program) {
+                    crate::logging::event(
+                        crate::logging::EventKind::ProgramResume,
+                        &[
+                            crate::logging::Field::PaneId(u64::from(id.0)),
+                            crate::logging::Field::Program(name),
+                        ],
+                    );
+                }
+            }
+        }
+        changed
+    }
+
     fn note_pty_exit(
         &mut self,
         id: PaneId,
@@ -10557,6 +11260,16 @@ impl App {
         self.backend_labels.remove(&id);
         self.backend_non_restorable.remove(&id);
         self.automation_worker_panes.remove(&id);
+        self.program_resume_retry.remove(&id);
+        self.program_resume_inflight.remove(&id);
+        self.pending_native_resume.remove(&id);
+        if let Some(pane) = self.panes.get(&id) {
+            if let Ok(mut resume) = pane.resume().lock() {
+                for path in resume.take_cleanup() {
+                    crate::terminal::program_resume::remove_resume_path(&path);
+                }
+            }
+        }
         self.backend_published_revisions.remove(&id);
         self.agent_title_panes.remove(&id);
         self.cancel_backend_revision_waits(id);
@@ -10632,7 +11345,247 @@ impl App {
         self.orch_unbind_pane(id.0);
     }
 
+    fn pane_holds_resume_hint(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|pane| {
+            pane.resume()
+                .lock()
+                .ok()
+                .is_some_and(|resume| resume.command().is_some())
+        })
+    }
+
+    fn resume_records(
+        &self,
+        ids: &[PaneId],
+    ) -> Result<Vec<crate::terminal::program_resume::PrivateResume>, ()> {
+        let mut records = Vec::new();
+        for id in ids {
+            let Some(pane) = self.panes.get(id) else {
+                continue;
+            };
+            match pane.resume().lock() {
+                Ok(resume) => records.extend(resume.snapshot_identities()),
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(records)
+    }
+
+    fn resume_retirement_waiting(&self, id: PaneId) -> bool {
+        self.resume_retirements
+            .values()
+            .any(|job| job.panes.contains(&id))
+    }
+
+    fn resume_records_covered(
+        written: &[crate::terminal::program_resume::PrivateResume],
+        current: &[crate::terminal::program_resume::PrivateResume],
+    ) -> bool {
+        current.iter().all(|record| {
+            let Some(fingerprint) = crate::terminal::program_resume::resume_fingerprint(record)
+            else {
+                return false;
+            };
+            written.iter().any(|saved| {
+                crate::terminal::program_resume::resume_fingerprint(saved).as_deref()
+                    == Some(fingerprint.as_str())
+            })
+        })
+    }
+
+    fn arm_resume_close_reply(&mut self, request: crate::ipc::api::ApiRequest) {
+        self.resume_close_reply = Some(request);
+    }
+
+    fn resume_close_reply_is_parked(&self) -> bool {
+        self.resume_close_reply.is_none()
+    }
+
+    fn clear_resume_close_reply(&mut self) {
+        self.resume_close_reply = None;
+    }
+
+    /// Queue a bounded suppression write. Empty input is already durable.
+    /// The app loop does not touch the filesystem here.
+    fn enqueue_resume_retirement(
+        &mut self,
+        panes: &[PaneId],
+        records: Vec<crate::terminal::program_resume::PrivateResume>,
+        action: ResumeCloseAction,
+        attempts: u8,
+    ) -> ResumeCloseGate {
+        if records.is_empty() {
+            return ResumeCloseGate::Ready;
+        }
+        let token = self.resume_retirement_seq.wrapping_add(1);
+        self.resume_retirement_seq = token;
+        let write_records = records.clone();
+        let reply = match &action {
+            ResumeCloseAction::Reports(_) => None,
+            _ => self.resume_close_reply.take(),
+        };
+        let pending = PendingRetirement {
+            panes: panes.to_vec(),
+            records,
+            action,
+            reply,
+            attempts,
+        };
+        self.resume_retirements.insert(token, pending);
+        let tx = self.app_tx.clone();
+        let submitted = self.io_jobs.submit(tx, move || {
+            let saved = persist::suppress_program_resumes(&write_records);
+            Box::new(move |app| {
+                app.finish_resume_retirement(token, saved);
+                true
+            })
+        });
+        if submitted.is_err() {
+            if let Some(pending) = self.resume_retirements.remove(&token) {
+                self.fail_resume_retirement(pending, true);
+            }
+            return ResumeCloseGate::Failed;
+        }
+        ResumeCloseGate::Waiting
+    }
+
+    fn park_failed_replay(&mut self, replay: ResumeReplay) {
+        let pane = replay.pane;
+        self.resume_replay.insert(pane, replay);
+        self.resume_replay_hold.insert(pane);
+        self.program_resume_retry.insert(pane);
+    }
+
+    fn fail_resume_retirement(&mut self, pending: PendingRetirement, notify: bool) {
+        if let ResumeCloseAction::Reports(replay) = pending.action {
+            self.park_failed_replay(replay);
+            return;
+        }
+        if notify {
+            self.show_toast("could not forget the resumed program; it stays open");
+        }
+        if let Some(request) = pending.reply {
+            send_resume_close_reply(request, false);
+        }
+    }
+
+    fn finish_resume_retirement(&mut self, token: u64, saved: bool) {
+        let Some(pending) = self.resume_retirements.remove(&token) else {
+            return;
+        };
+        if !saved {
+            self.fail_resume_retirement(pending, true);
+            return;
+        }
+        let current = self.resume_records(&pending.panes).unwrap_or_default();
+        if pending.attempts < 2 && !Self::resume_records_covered(&pending.records, &current) {
+            let panes = pending.panes.clone();
+            let action = pending.action;
+            let reply = pending.reply;
+            self.resume_close_reply = reply;
+            let _ = self.enqueue_resume_retirement(
+                &panes,
+                current,
+                action,
+                pending.attempts.saturating_add(1),
+            );
+            return;
+        }
+        let closed = self.commit_resume_close(pending.action);
+        if let Some(request) = pending.reply {
+            send_resume_close_reply(request, closed);
+        }
+    }
+
+    fn commit_resume_close(&mut self, action: ResumeCloseAction) -> bool {
+        match action {
+            ResumeCloseAction::Pane { id, restore_focus } => {
+                self.commit_close_pane(id);
+                if let Some(focus) = restore_focus {
+                    if self.pane_location(focus).is_some() {
+                        self.focus_pane_global(focus);
+                    }
+                }
+                !self.panes.contains_key(&id)
+            }
+            ResumeCloseAction::Tab {
+                workspace_id,
+                tab_id,
+                ids,
+            } => {
+                self.commit_close_tab(&workspace_id, &tab_id, &ids);
+                ids.iter().all(|id| !self.panes.contains_key(id))
+            }
+            ResumeCloseAction::Workspace {
+                workspace_id,
+                suppress_reopen,
+                ids,
+            } => {
+                self.commit_close_workspace(&workspace_id, suppress_reopen, &ids);
+                ids.iter().all(|id| !self.panes.contains_key(id))
+            }
+            ResumeCloseAction::Reports(replay) => {
+                let id = replay.pane;
+                self.resume_apply_durable = true;
+                self.apply_program_resume(
+                    id,
+                    replay.epoch,
+                    replay.root,
+                    replay.root_start,
+                    replay.reports,
+                );
+                self.resume_apply_durable = false;
+                true
+            }
+        }
+    }
+
+    fn begin_resume_close(
+        &mut self,
+        panes: &[PaneId],
+        action: ResumeCloseAction,
+    ) -> ResumeCloseGate {
+        match self.resume_records(panes) {
+            Ok(records) if records.is_empty() => ResumeCloseGate::Ready,
+            Ok(records) => self.enqueue_resume_retirement(panes, records, action, 0),
+            Err(()) => {
+                self.show_toast("could not forget the resumed program; it stays open");
+                if let ResumeCloseAction::Reports(replay) = action {
+                    self.park_failed_replay(replay);
+                }
+                ResumeCloseGate::Failed
+            }
+        }
+    }
+
     fn close_pane(&mut self, id: PaneId) {
+        self.close_pane_restoring(id, None);
+    }
+
+    fn resume_close_status(&self, ids: &[PaneId]) -> Result<(), (String, String)> {
+        if ids.iter().all(|id| !self.panes.contains_key(id)) {
+            return Ok(());
+        }
+        if ids.iter().any(|id| self.resume_retirement_waiting(*id)) {
+            return Err((
+                RESUME_CLOSE_PENDING.to_string(),
+                "saving resume retirement".to_string(),
+            ));
+        }
+        Err((
+            "persist_failed".to_string(),
+            "could not durably forget the resumed program".to_string(),
+        ))
+    }
+
+    fn close_pane_restoring(&mut self, id: PaneId, restore_focus: Option<PaneId>) {
+        match self.begin_resume_close(&[id], ResumeCloseAction::Pane { id, restore_focus }) {
+            ResumeCloseGate::Ready => self.commit_close_pane(id),
+            ResumeCloseGate::Waiting | ResumeCloseGate::Failed => {}
+        }
+    }
+
+    fn commit_close_pane(&mut self, id: PaneId) {
         self.focus_history_back.retain(|pane| *pane != id);
         self.focus_history_forward.retain(|pane| *pane != id);
         crate::orch::worker::discard(id);
@@ -10671,9 +11624,13 @@ impl App {
             "active-agent automation target pane closed",
             crate::automation::unix_now(),
         );
+        let resume_scrub = self.pane_holds_resume_hint(id);
         self.drop_leaf_runtime(id);
         self.release_leaf_ownership(id);
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         if let Some((workspace, tab)) = owner {
             let tab_is_empty = self.workspaces[workspace].tabs[tab].layout.remove(id);
             if tab_is_empty {
@@ -10791,6 +11748,57 @@ impl App {
         if index >= self.workspaces.len() {
             return;
         }
+        let ids: Vec<PaneId> = self.workspaces[index]
+            .tabs
+            .iter()
+            .flat_map(|t| t.layout.leaves())
+            .collect();
+        match self.begin_resume_close(
+            &ids,
+            ResumeCloseAction::Workspace {
+                workspace_id: self.workspaces[index].id.clone(),
+                suppress_reopen,
+                ids: ids.clone(),
+            },
+        ) {
+            ResumeCloseGate::Ready => self.commit_close_workspace(
+                &self.workspaces[index].id.clone(),
+                suppress_reopen,
+                &ids,
+            ),
+            ResumeCloseGate::Waiting | ResumeCloseGate::Failed => {}
+        }
+    }
+
+    fn commit_close_workspace(
+        &mut self,
+        workspace_id: &str,
+        suppress_reopen: bool,
+        ids: &[PaneId],
+    ) {
+        let Some(index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == workspace_id)
+        else {
+            return;
+        };
+        let leaves_match = self.workspaces.get(index).is_some_and(|workspace| {
+            let leaves: Vec<PaneId> = workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .collect();
+            ids.iter().all(|id| leaves.contains(id))
+        });
+        if !leaves_match {
+            for id in ids {
+                if self.panes.contains_key(id) {
+                    self.commit_close_pane(*id);
+                }
+            }
+            return;
+        }
         let closed_workspace_id = self.workspaces[index].id.clone();
         let closed_root = self.workspaces[index].cwd.clone();
         if self.workspaces.len() > 1 {
@@ -10803,18 +11811,17 @@ impl App {
                 "workspace closed while DIFF was refreshing",
             );
         }
-        let ids: Vec<PaneId> = self.workspaces[index]
-            .tabs
-            .iter()
-            .flat_map(|t| t.layout.leaves())
-            .collect();
+        let resume_scrub = ids.iter().any(|id| self.pane_holds_resume_hint(*id));
         for id in ids {
-            self.drop_leaf_runtime(id);
-            self.release_leaf_ownership(id);
+            self.drop_leaf_runtime(*id);
+            self.release_leaf_ownership(*id);
         }
         self.clear_workspace_transients(&closed_workspace_id);
         self.workspaces.remove(index);
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         if suppress_reopen {
             self.remember_closed_workspace_path(closed_root);
         }
@@ -10858,7 +11865,6 @@ impl App {
 
     /// Close a tab and all its panes (the "X" button / prefix+X).
     fn close_tab(&mut self, index: usize) {
-        let workspace_index = self.active_ws;
         let ids: Vec<PaneId> = {
             let ws = &self.workspaces[self.active_ws];
             if index >= ws.tabs.len() {
@@ -10866,20 +11872,69 @@ impl App {
             }
             ws.tabs[index].layout.leaves()
         };
-        for id in ids {
-            self.drop_leaf_runtime(id);
-            self.release_leaf_ownership(id);
+        match self.begin_resume_close(
+            &ids,
+            ResumeCloseAction::Tab {
+                workspace_id: self.workspaces[self.active_ws].id.clone(),
+                tab_id: self.workspaces[self.active_ws].tabs[index].id.clone(),
+                ids: ids.clone(),
+            },
+        ) {
+            ResumeCloseGate::Ready => {
+                let workspace_id = self.workspaces[self.active_ws].id.clone();
+                let tab_id = self.workspaces[self.active_ws].tabs[index].id.clone();
+                self.commit_close_tab(&workspace_id, &tab_id, &ids);
+            }
+            ResumeCloseGate::Waiting | ResumeCloseGate::Failed => {}
         }
-        let ws = &mut self.workspaces[self.active_ws];
+    }
+
+    fn commit_close_tab(&mut self, workspace_id: &str, tab_id: &str, ids: &[PaneId]) {
+        let Some(workspace_index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == workspace_id)
+        else {
+            return;
+        };
+        let Some(index) = self.workspaces[workspace_index]
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        let tab_matches = self
+            .workspaces
+            .get(workspace_index)
+            .and_then(|workspace| workspace.tabs.get(index))
+            .is_some_and(|tab| ids.iter().all(|id| tab.layout.leaves().contains(id)));
+        if !tab_matches {
+            for id in ids {
+                if self.panes.contains_key(id) {
+                    self.commit_close_pane(*id);
+                }
+            }
+            return;
+        }
+        let resume_scrub = ids.iter().any(|id| self.pane_holds_resume_hint(*id));
+        for id in ids {
+            self.drop_leaf_runtime(*id);
+            self.release_leaf_ownership(*id);
+        }
+        let ws = &mut self.workspaces[workspace_index];
         ws.tabs.remove(index);
         if ws.tabs.is_empty() {
-            self.close_active_ws();
+            self.commit_close_workspace(&self.workspaces[workspace_index].id.clone(), false, &[]);
         } else if ws.active_tab >= ws.tabs.len() {
             ws.active_tab = ws.tabs.len() - 1;
         } else if ws.active_tab > index {
             ws.active_tab -= 1;
         }
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         self.emit_event(
             "tab.closed",
             serde_json::json!({"tab": (index + 1).to_string()}),
@@ -13950,6 +15005,806 @@ mod tests {
     }
 
     #[test]
+    fn program_resume_results_are_fenced_across_disable_and_pty_identity() {
+        let _env = crate::persist::test_env("resume-fence");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let id = app.layout().focus;
+        let (root, start, epoch) = {
+            let pane = app.panes.get(&id).unwrap();
+            let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+            assert_ne!(root, 0);
+            let start = pane
+                .terminal_runtime()
+                .and_then(|runtime| runtime.start_marker)
+                .expect("pty start marker");
+            let epoch = pane.resume().lock().unwrap().epoch();
+            (root, start, epoch)
+        };
+        let cwd = std::env::temp_dir();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let report = crate::terminal::program_resume::Report {
+            pid: root,
+            time: now,
+            action: Some(crate::terminal::program_resume::ReportAction::Command {
+                argv: vec!["nvim".into()],
+                cwd: Some(cwd.display().to_string()),
+            }),
+        };
+        let observed = Some((
+            crate::terminal::program_resume::ProcessIdentity {
+                start: "start".into(),
+                user: "user".into(),
+                cwd: Some(cwd),
+                direct: true,
+            },
+            0,
+        ));
+        app.panes
+            .get(&id)
+            .unwrap()
+            .resume()
+            .lock()
+            .unwrap()
+            .clear_reports();
+        assert!(!app.apply_program_resume(
+            id,
+            epoch,
+            root,
+            start.clone(),
+            vec![(report.clone(), observed.clone())],
+        ));
+        let epoch = app.panes[&id].resume().lock().unwrap().epoch();
+        assert!(!app.apply_program_resume(
+            id,
+            epoch,
+            root.wrapping_add(1),
+            start.clone(),
+            vec![(report.clone(), observed.clone())],
+        ));
+        assert!(!app.apply_program_resume(
+            id,
+            epoch,
+            root,
+            "replaced-pty".into(),
+            vec![(report.clone(), observed.clone())],
+        ));
+        app.config.session.program_resume = false;
+        assert!(!app.apply_program_resume(
+            id,
+            epoch,
+            root,
+            start.clone(),
+            vec![(report.clone(), observed.clone())],
+        ));
+        app.config.session.program_resume = true;
+        let mut stale = report.clone();
+        stale.time = now.saturating_sub(120);
+        assert!(
+            !app.apply_program_resume(
+                id,
+                epoch,
+                root,
+                start.clone(),
+                vec![(stale, observed.clone())]
+            ),
+            "a delayed report must not reinstate a command"
+        );
+        assert!(app.apply_program_resume(id, epoch, root, start, vec![(report, observed)],));
+        assert_eq!(
+            app.panes[&id]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .unwrap()
+                .program_name(),
+            "nvim"
+        );
+    }
+
+    #[test]
+    fn resume_report_is_collected_after_send_clears_output_pending() {
+        let _env = crate::persist::test_env("resume-send-pending");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let id = app.layout().focus;
+        let token = app.panes[&id].resume().lock().unwrap().token().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let pid = app.panes[&id]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let body = format!("pid={pid}:time={now}:argv=bnZpbQ==");
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.update(b":");
+        hasher.update(token.as_bytes());
+        let mac = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let frame = format!("\x1b]7577;{body}:mac={mac}\x07");
+        // The live shell reader shares the original flag and can set it again
+        // between `send` and this assertion. Observe a flag the reader does
+        // not own so the clear is deterministic.
+        app.panes
+            .get_mut(&id)
+            .unwrap()
+            .isolate_output_pending_for_test();
+        app.panes[&id].mark_data_pending_for_test();
+        assert!(app.panes[&id].has_data_pending());
+        assert!(app.panes[&id].ingest_resume_for_test(frame.as_bytes()));
+        app.panes[&id].send(b"typed\n");
+        assert!(
+            !app.panes[&id].has_data_pending(),
+            "send clears output coalescing without dropping the resume wake"
+        );
+        app.rearm_pty_notify();
+        assert!(
+            app.panes[&id]
+                .resume()
+                .lock()
+                .unwrap()
+                .take_pending()
+                .is_empty(),
+            "Pane::send must not drop a resume report armed beside data_pending"
+        );
+    }
+
+    #[test]
+    fn fallback_shell_clears_the_restored_program_label() {
+        let _env = crate::persist::test_env("resume-fallback-label");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let id = app.layout().focus;
+        let cwd = app.panes[&id].cwd.clone();
+        let record = crate::terminal::program_resume::PrivateResume {
+            argv: vec!["missing-program".into(), "secret".into()],
+            reported_cwd: Some(cwd.clone()),
+            owner_cwd: Some(cwd.clone()),
+            owner: 4,
+            start: "old".into(),
+            user: "user".into(),
+            reported_at: 10,
+            direct: true,
+            depth: 0,
+        };
+        app.panes[&id]
+            .resume()
+            .lock()
+            .unwrap()
+            .install_private(record);
+        let token = app.panes[&id].resume().lock().unwrap().token().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let body = format!("pid=9:time={now}:argv=bnZpbQ==");
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.update(b":");
+        hasher.update(token.as_bytes());
+        let mac = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let frame = format!("\x1b]7577;{body}:mac={mac}\x07");
+        assert!(app.panes[&id].ingest_resume_for_test(frame.as_bytes()));
+        let epoch = app.panes[&id].resume().lock().unwrap().epoch();
+        app.panes.get_mut(&id).unwrap().command = "missing-program".into();
+        app.status.get_mut(&id).unwrap().agent = "missing-program".into();
+        app.handle_event(crate::event::AppEvent::PtyReady {
+            id,
+            cwd,
+            launched_command: Some("sh".into()),
+            used_fallback: true,
+        });
+        assert!(app.panes[&id].resume().lock().unwrap().command().is_none());
+        assert_eq!(
+            app.panes[&id].resume().lock().unwrap().epoch(),
+            epoch,
+            "fallback must not invalidate an in-flight report"
+        );
+        let still_queued = app.panes[&id].resume().lock().unwrap().take_pending().len();
+        let submitted = app.program_resume_inflight.get(&id).copied().unwrap_or(0);
+        assert!(
+            still_queued + usize::from(submitted) >= 1,
+            "fallback keeps the new root's report queued or in flight, not discarded"
+        );
+        assert_eq!(app.panes[&id].command, "sh");
+        assert_eq!(app.status[&id].agent, "sh");
+    }
+
+    #[test]
+    fn unresolved_resume_observation_fails_closed_for_that_pane_only() {
+        let _env = crate::persist::test_env("resume-fail-closed");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let affected = app.layout().focus;
+        let other_id = crate::ids::PaneId::alloc();
+        let other = crate::terminal::pty::Pane::spawn_restored(
+            other_id,
+            80,
+            24,
+            std::env::temp_dir(),
+            &[],
+            app.app_tx.clone(),
+            None,
+            "/bin/sh",
+            500,
+            crate::terminal::appearance::PaneAppearance::default(),
+        );
+        let record = |owner| crate::terminal::program_resume::PrivateResume {
+            argv: vec!["nvim".into(), "secret".into()],
+            reported_cwd: Some(std::env::temp_dir()),
+            owner_cwd: Some(std::env::temp_dir()),
+            owner,
+            start: "start".into(),
+            user: "user".into(),
+            reported_at: 10,
+            direct: true,
+            depth: 0,
+        };
+        app.panes[&affected]
+            .resume()
+            .lock()
+            .unwrap()
+            .install_private(record(4));
+        other.resume().lock().unwrap().install_private(record(5));
+        app.panes.insert(other_id, other);
+        app.fail_closed_unresolved_resume();
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_some(),
+            "a resolved hint is saved"
+        );
+        assert!(app.panes[&other_id]
+            .resume()
+            .lock()
+            .unwrap()
+            .command()
+            .is_some());
+        app.program_resume_inflight.insert(affected, 1);
+        app.fail_closed_unresolved_resume();
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_none(),
+            "an observation that did not finish is not saved"
+        );
+        assert!(
+            app.panes[&other_id]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_some(),
+            "another pane's hint is unaffected"
+        );
+        assert!(app.program_resume_inflight.is_empty());
+    }
+
+    #[test]
+    fn shutdown_snapshot_keeps_spawn_results() {
+        let id = crate::ids::PaneId::alloc();
+        assert!(crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyExit(id)
+        ));
+        assert!(crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyReady {
+                id,
+                cwd: std::env::temp_dir(),
+                launched_command: Some("sh".into()),
+                used_fallback: true,
+            }
+        ));
+        assert!(crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyReaped(id, PtyExitStatus::default())
+        ));
+        assert!(crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyIoClosed(id)
+        ));
+        assert!(!crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyData(id)
+        ));
+    }
+
+    fn install_resume_hint(app: &mut App, id: PaneId, program: &str, owner: u32) {
+        let cwd = app.panes[&id].cwd.clone();
+        app.panes[&id].resume().lock().unwrap().install_private(
+            crate::terminal::program_resume::PrivateResume {
+                argv: vec![program.into(), "secret-marker".into()],
+                reported_cwd: Some(cwd.clone()),
+                owner_cwd: Some(cwd),
+                owner,
+                start: format!("start-{owner}"),
+                user: "user".into(),
+                reported_at: 10 + u64::from(owner),
+                direct: true,
+                depth: 0,
+            },
+        );
+    }
+
+    fn saved_resume_programs(snap: &persist::SessionSnapshot) -> Vec<String> {
+        let mut programs = snap
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .flat_map(|tab| &tab.panes)
+            .filter_map(|(_, pane)| {
+                pane.program_resume
+                    .as_ref()
+                    .and_then(|record| record.argv.first().cloned())
+            })
+            .collect::<Vec<_>>();
+        programs.sort();
+        programs
+    }
+
+    fn pump_resume_io(app: &mut App, rx: &mpsc::Receiver<AppEvent>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let retry_ready = app
+                .program_resume_retry
+                .iter()
+                .any(|id| !app.resume_replay_hold.contains(id));
+            let busy = !app.resume_retirements.is_empty()
+                || !app.program_resume_inflight.is_empty()
+                || retry_ready;
+            if !busy {
+                match rx.try_recv() {
+                    Ok(event) => {
+                        app.handle_event(event);
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Ok(event) = rx.recv_timeout(Duration::from_millis(100)) {
+                app.handle_event(event);
+            }
+        }
+    }
+
+    fn queue_resume_report(app: &App, id: PaneId) {
+        let token = app.panes[&id].resume().lock().unwrap().token().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let body = format!("pid=9:time={now}:clear=1");
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.update(b":");
+        hasher.update(token.as_bytes());
+        let mac = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let frame = format!("\x1b]7577;{body}:mac={mac}\x07");
+        assert!(
+            app.panes[&id].ingest_resume_for_test(frame.as_bytes()),
+            "the report must stay pending"
+        );
+    }
+
+    #[test]
+    fn capture_omits_a_pending_resume_hint_and_keeps_the_other_pane() {
+        let _env = crate::persist::test_env("resume-capture-pending");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let affected = app.layout().focus;
+        install_resume_hint(&mut app, affected, "nvim", 4);
+        let other = app
+            .split_pane(affected, Axis::Col, false)
+            .expect("sibling pane");
+        install_resume_hint(&mut app, other, "vim", 5);
+        queue_resume_report(&app, affected);
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_some(),
+            "a pending report does not erase the in-memory command by itself"
+        );
+        assert!(persist::capture_session(&app).write());
+        assert_eq!(
+            saved_resume_programs(&persist::load().unwrap()),
+            vec!["vim".to_string()],
+            "the unresolved pane is omitted and the sibling hint is kept"
+        );
+        app.drain_io_jobs();
+    }
+
+    #[test]
+    fn shutdown_clears_a_trailing_pending_report_without_the_other_pane() {
+        let _env = crate::persist::test_env("resume-shutdown-pending");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let affected = app.layout().focus;
+        install_resume_hint(&mut app, affected, "nvim", 4);
+        let other = app
+            .split_pane(affected, Axis::Col, false)
+            .expect("sibling pane");
+        install_resume_hint(&mut app, other, "vim", 5);
+        queue_resume_report(&app, affected);
+        app.settle_shutdown_for_snapshot(&rx, Instant::now());
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_none(),
+            "an unresolved trailing report is not saved"
+        );
+        assert_eq!(
+            app.panes[&other]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .unwrap()
+                .program_name(),
+            "vim"
+        );
+        assert!(app.program_resume_inflight.is_empty());
+        assert!(app.program_resume_retry.is_empty());
+        app.drain_io_jobs();
+    }
+
+    #[test]
+    fn shutdown_settles_paired_pty_exit_in_either_order() {
+        for io_first in [true, false] {
+            let _env = crate::persist::test_env(&format!("resume-exit-order-{io_first}"));
+            let (tx, rx) = mpsc::channel();
+            let mut app = App::new(80, 24, tx.clone()).unwrap();
+            let hinted = app.layout().focus;
+            install_resume_hint(&mut app, hinted, "nvim", 4);
+            let other = app
+                .split_pane(hinted, Axis::Col, false)
+                .expect("sibling pane");
+            install_resume_hint(&mut app, other, "vim", 5);
+            let status = PtyExitStatus {
+                exit_code: Some(0),
+                signal: None,
+            };
+            if io_first {
+                tx.send(AppEvent::PtyIoClosed(hinted)).unwrap();
+                tx.send(AppEvent::PtyReaped(hinted, status)).unwrap();
+            } else {
+                tx.send(AppEvent::PtyReaped(hinted, status)).unwrap();
+                tx.send(AppEvent::PtyIoClosed(hinted)).unwrap();
+            }
+            app.settle_shutdown_for_snapshot(&rx, Instant::now() + Duration::from_secs(2));
+            assert!(
+                !app.panes.contains_key(&hinted),
+                "both exit halves close the pane before the snapshot, io_first={io_first}"
+            );
+            assert_eq!(
+                app.panes[&other]
+                    .resume()
+                    .lock()
+                    .unwrap()
+                    .command()
+                    .unwrap()
+                    .program_name(),
+                "vim"
+            );
+            app.drain_io_jobs();
+        }
+    }
+
+    #[test]
+    fn shutdown_keeps_a_pane_after_only_one_exit_event() {
+        let _env = crate::persist::test_env("resume-exit-half");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx.clone()).unwrap();
+        let hinted = app.layout().focus;
+        install_resume_hint(&mut app, hinted, "nvim", 4);
+        tx.send(AppEvent::PtyReaped(
+            hinted,
+            PtyExitStatus {
+                exit_code: Some(0),
+                signal: None,
+            },
+        ))
+        .unwrap();
+        app.settle_shutdown_for_snapshot(&rx, Instant::now() + Duration::from_secs(2));
+        assert!(
+            app.panes.contains_key(&hinted),
+            "one half of a normal exit does not close the pane"
+        );
+        assert_eq!(
+            app.panes[&hinted]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .unwrap()
+                .program_name(),
+            "nvim"
+        );
+        app.drain_io_jobs();
+    }
+
+    #[test]
+    fn closed_and_cleared_resume_hints_do_not_return_from_a_stale_snapshot() {
+        let _env = crate::persist::test_env("resume-close-suppress");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let affected = app.layout().focus;
+        install_resume_hint(&mut app, affected, "nvim", 4);
+        let other = app
+            .split_pane(affected, Axis::Col, false)
+            .expect("sibling pane");
+        install_resume_hint(&mut app, other, "vim", 5);
+        let stale = persist::capture_session(&app);
+        let root = app.panes[&affected]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let start = app.panes[&affected]
+            .terminal_runtime()
+            .and_then(|runtime| runtime.start_marker)
+            .expect("synchronous pane has a start marker");
+        let epoch = app.panes[&affected].resume().lock().unwrap().epoch();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let cwd = app.panes[&affected].cwd.clone();
+        let _ = app.apply_program_resume(
+            affected,
+            epoch,
+            root,
+            start,
+            vec![(
+                crate::terminal::program_resume::Report {
+                    pid: root,
+                    time: now,
+                    action: Some(crate::terminal::program_resume::ReportAction::Clear),
+                },
+                Some((
+                    crate::terminal::program_resume::ProcessIdentity {
+                        start: "live".into(),
+                        user: "user".into(),
+                        cwd: Some(cwd),
+                        direct: true,
+                    },
+                    0,
+                )),
+            )],
+        );
+        pump_resume_io(&mut app, &rx);
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_none(),
+            "a durable clear removes the in-memory hint"
+        );
+        assert!(
+            stale.write(),
+            "an older snapshot is still allowed to finish"
+        );
+        assert_eq!(
+            saved_resume_programs(&persist::load().unwrap()),
+            vec!["vim".to_string()],
+            "the cleared hint does not return, and the other pane stays"
+        );
+
+        install_resume_hint(&mut app, affected, "nvim", 6);
+        assert!(persist::capture_session(&app).write());
+        let path = crate::persist::session_dir().join("session.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for workspace in value["workspaces"].as_array_mut().unwrap() {
+            for tab in workspace["tabs"].as_array_mut().unwrap() {
+                for pane in tab["panes"].as_array_mut().unwrap() {
+                    if pane[1]["program_resume"]["argv"][0].as_str() == Some("nvim") {
+                        pane[0] = json!(424_242);
+                    }
+                }
+            }
+        }
+        app.close_pane(affected);
+        pump_resume_io(&mut app, &rx);
+        assert!(!app.panes.contains_key(&affected));
+        assert_eq!(
+            app.panes[&other]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .unwrap()
+                .program_name(),
+            "vim"
+        );
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            saved_resume_programs(&persist::load().unwrap()),
+            vec!["vim".to_string()],
+            "a remapped id does not resurrect a closed hint"
+        );
+        app.drain_io_jobs();
+    }
+
+    #[test]
+    fn close_stays_open_when_resume_retirement_cannot_be_saved() {
+        let _env = crate::persist::test_env("resume-close-persist-failed");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let id = app.layout().focus;
+        install_resume_hint(&mut app, id, "nvim", 4);
+        std::fs::create_dir_all(crate::persist::resume_suppression_path()).unwrap();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        app.handle_event(AppEvent::Api(crate::ipc::api::ApiRequest {
+            id: "close".into(),
+            method: "pane.close".into(),
+            params: json!({}),
+            reply: reply_tx,
+        }));
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "the close is not reported before retirement is durable"
+        );
+        pump_resume_io(&mut app, &rx);
+        let response = reply_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("retirement replies");
+        assert!(response.contains("persist_failed"), "{response}");
+        assert!(app.panes.contains_key(&id));
+        assert_eq!(
+            app.panes[&id]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .unwrap()
+                .program_name(),
+            "nvim"
+        );
+        let tab_error = app
+            .dispatch("tab.close", &json!({}))
+            .expect_err("tab close waits for retirement");
+        assert_eq!(tab_error.0, RESUME_CLOSE_PENDING);
+        pump_resume_io(&mut app, &rx);
+        assert!(app.panes.contains_key(&id));
+        let workspace_error = app
+            .dispatch("workspace.close", &json!({}))
+            .expect_err("workspace close waits for retirement");
+        assert_eq!(workspace_error.0, RESUME_CLOSE_PENDING);
+        pump_resume_io(&mut app, &rx);
+        assert!(app.panes.contains_key(&id));
+        app.drain_io_jobs();
+    }
+
+    #[test]
+    fn failed_clear_retirement_keeps_report_order_and_observation() {
+        let _env = crate::persist::test_env("resume-replay-order");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let id = app.layout().focus;
+        install_resume_hint(&mut app, id, "nvim", 4);
+        std::fs::create_dir_all(crate::persist::resume_suppression_path()).unwrap();
+        let root = app.panes[&id]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let start = app.panes[&id]
+            .terminal_runtime()
+            .and_then(|runtime| runtime.start_marker)
+            .unwrap();
+        let epoch = app.panes[&id].resume().lock().unwrap().epoch();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let cwd = app.panes[&id].cwd.clone();
+        let clear = (
+            crate::terminal::program_resume::Report {
+                pid: root,
+                time: now,
+                action: Some(crate::terminal::program_resume::ReportAction::Clear),
+            },
+            Some((
+                crate::terminal::program_resume::ProcessIdentity {
+                    start: "live".into(),
+                    user: "user".into(),
+                    cwd: Some(cwd.clone()),
+                    direct: true,
+                },
+                0,
+            )),
+        );
+        let followed = (
+            crate::terminal::program_resume::Report {
+                pid: root,
+                time: now,
+                action: Some(crate::terminal::program_resume::ReportAction::Command {
+                    argv: vec!["vim".into()],
+                    cwd: Some(cwd.display().to_string()),
+                }),
+            },
+            Some((
+                crate::terminal::program_resume::ProcessIdentity {
+                    start: "followed".into(),
+                    user: "user".into(),
+                    cwd: Some(cwd),
+                    direct: false,
+                },
+                3,
+            )),
+        );
+        let _ = app.apply_program_resume(id, epoch, root, start, vec![clear, followed]);
+        pump_resume_io(&mut app, &rx);
+        let replay = app
+            .resume_replay
+            .get(&id)
+            .expect("failed clear is replayed");
+        assert_eq!(replay.reports.len(), 2);
+        assert!(matches!(
+            replay.reports[0].0.action,
+            Some(crate::terminal::program_resume::ReportAction::Clear)
+        ));
+        assert_eq!(
+            replay.reports[0]
+                .1
+                .as_ref()
+                .map(|item| item.0.start.as_str()),
+            Some("live")
+        );
+        assert_eq!(replay.reports[1].1.as_ref().map(|item| item.1), Some(3));
+        assert_eq!(
+            replay.reports[1]
+                .1
+                .as_ref()
+                .map(|item| item.0.start.as_str()),
+            Some("followed")
+        );
+        assert_eq!(
+            app.panes[&id]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .unwrap()
+                .program_name(),
+            "nvim",
+            "a failed retirement does not drop the hint"
+        );
+        app.drain_io_jobs();
+    }
+
+    #[test]
     fn agents_filter_config_controls_fresh_and_restored_apps() {
         let _env = crate::persist::test_env("agents-filter-construction");
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -16539,7 +18394,11 @@ fi
         // dirty persistence. A detach may now leave this pane alive as a shell;
         // a later server restart must not relaunch the exited agent.
         app.session_dirty = false;
-        assert!(!app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))));
+        assert!(
+            !app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            )))
+        );
         assert!(app.status.get(&id).unwrap().agent_session.is_some());
         assert!(
             app.proc_scan_requested,
@@ -16547,7 +18406,9 @@ fi
         );
         app.proc_scan_requested = false;
         assert!(
-            app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))),
+            app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            ))),
             "the confirmed exit dirties the sidebar through the event path"
         );
         let st = app.status.get(&id).unwrap();

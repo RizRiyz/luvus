@@ -162,12 +162,17 @@ pub struct SessionConfig {
     /// be replayed immediately while the restored PTY starts.
     #[serde(default = "yes")]
     pub persist_pane_screen: bool,
+    /// Honor OSC 7577 program-resume reports. Existing configs stay enabled.
+    /// Turning this off keeps today's shell and native-agent restore.
+    #[serde(default = "yes")]
+    pub program_resume: bool,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             persist_pane_screen: true,
+            program_resume: true,
         }
     }
 }
@@ -987,6 +992,10 @@ mod tests {
         assert!(
             from_empty.session.persist_pane_screen,
             "existing configs retain instant pane-screen restore"
+        );
+        assert!(
+            from_empty.session.program_resume,
+            "existing configs keep program resume enabled"
         );
         assert!(
             from_empty.direct_keybindings.is_empty(),
