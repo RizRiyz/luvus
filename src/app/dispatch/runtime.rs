@@ -9,7 +9,7 @@ type ForegroundLiveness = Vec<(PaneId, bool)>;
 
 fn resume_liveness(
     owners: &[(PaneId, u32, u32, String, String)],
-    foreground: &[(PaneId, u32, String)],
+    foreground: &[(PaneId, u32, String, std::path::PathBuf)],
 ) -> (OwnerLiveness, ForegroundLiveness) {
     let Some(parents) = crate::platform::process_parents() else {
         // Unknown ancestry must not expire a live owner.
@@ -24,8 +24,8 @@ fn resume_liveness(
         .collect();
     let foreground = foreground
         .iter()
-        .map(|(pane, root, root_start)| {
-            let alive = foreground_still_running(&parents, *root, root_start);
+        .map(|(pane, root, root_start, marker)| {
+            let alive = foreground_still_running(&parents, *root, root_start, marker);
             (*pane, alive)
         })
         .collect();
@@ -74,10 +74,21 @@ fn ancestry_reaches(parents: &std::collections::HashMap<u32, u32>, root: u32, pi
     false
 }
 
+/// Foreground job liveness follows the private launcher marker file rather
+/// than checking for any shell child:
+/// - Marker absent -> the launcher has exited (or was cleaned up), so the job
+///   is gone even if the user's startup file left a background job behind.
+/// - Marker empty -> the shell is still in startup (for example a slow profile
+///   waiting in built-in `read`) and the launcher has not started yet; keep
+///   the hint alive as long as the shell root itself is still running.
+/// - Marker contains a pid -> the launcher started; check that the recorded
+///   pid is still a descendant of this shell root (protecting against a hard
+///   kill that bypassed the launcher's exit trap).
 fn foreground_still_running(
     parents: &std::collections::HashMap<u32, u32>,
     root: u32,
     root_start: &str,
+    marker: &std::path::Path,
 ) -> bool {
     if root == 0 {
         return false;
@@ -85,9 +96,26 @@ fn foreground_still_running(
     if crate::platform::process_start_marker(root).as_deref() != Some(root_start) {
         return false;
     }
-    parents
-        .iter()
-        .any(|(child, parent)| *parent == root && *child != root && *child != 0)
+    let Ok(text) = std::fs::read_to_string(marker) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let pid = match trimmed.parse::<u32>() {
+        Ok(pid) if pid != 0 => pid,
+        _ => return false,
+    };
+    if !ancestry_reaches(parents, root, pid) {
+        return false;
+    }
+    // Re-check that the marker still names this pid so a fast exit+recycle
+    // cannot be mistaken for a still-running launcher.
+    std::fs::read_to_string(marker)
+        .ok()
+        .and_then(|again| again.trim().parse::<u32>().ok())
+        == Some(pid)
 }
 
 impl App {
@@ -1305,4 +1333,68 @@ pub(in crate::app::dispatch) fn log_agent_authority(
         4
     };
     crate::logging::event(crate::logging::EventKind::AgentAuthority, &fields[..count]);
+}
+
+#[cfg(test)]
+mod foreground_liveness_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn marker_tracks_launcher_startup_and_exit_independently_of_other_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-fg-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("resume.live");
+        let root = std::process::id();
+        let root_start = crate::platform::process_start_marker(root).expect("self start marker");
+
+        // 1. Slow startup (e.g. shell waiting in built-in `read`): marker is
+        //    present and empty, and the shell has NO children yet -> still alive.
+        std::fs::write(&marker, b"").unwrap();
+        let empty_parents = HashMap::new();
+        assert!(
+            foreground_still_running(&empty_parents, root, &root_start, &marker),
+            "empty marker must preserve hint during childless shell startup"
+        );
+
+        // 2. Launcher started and wrote its pid (a child of root): alive.
+        let launcher_pid = root.saturating_add(1000).max(2);
+        let bg_pid = root.saturating_add(2000).max(3);
+        let mut parents = HashMap::new();
+        parents.insert(launcher_pid, root);
+        parents.insert(bg_pid, root);
+        std::fs::write(&marker, format!("{launcher_pid}\n")).unwrap();
+        assert!(foreground_still_running(
+            &parents,
+            root,
+            &root_start,
+            &marker
+        ));
+
+        // 3. Launcher exited cleanly (removed marker), while an unrelated
+        //    background child from the user's profile is still running: gone.
+        std::fs::remove_file(&marker).unwrap();
+        assert!(
+            !foreground_still_running(&parents, root, &root_start, &marker),
+            "unrelated background child must not keep hint alive after launcher exits"
+        );
+
+        // 4. Launcher hard-killed (marker lingers with stale pid no longer in
+        //    root's descendants): gone even though background child exists.
+        std::fs::write(&marker, format!("{launcher_pid}\n")).unwrap();
+        parents.remove(&launcher_pid);
+        assert!(
+            !foreground_still_running(&parents, root, &root_start, &marker),
+            "dead launcher pid must not keep hint alive"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

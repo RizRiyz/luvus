@@ -175,6 +175,7 @@ fn actor_loop(
 ) {
     let mut pending = VecDeque::new();
     let mut read_buffer = [0u8; PTY_READ_BUFFER_BYTES];
+    let mut resume_scratch = Vec::new();
     let mut history_compaction_started = None;
     let mut history_compaction_deadline = None;
     loop {
@@ -264,6 +265,7 @@ fn actor_loop(
             match read_available(
                 master.as_raw_fd(),
                 &mut read_buffer,
+                &mut resume_scratch,
                 &engine,
                 &content_revision,
                 &resume,
@@ -480,9 +482,11 @@ enum ReadState {
     Eof,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_available(
     fd: RawFd,
     buffer: &mut [u8],
+    resume_scratch: &mut Vec<u8>,
     engine: &Arc<Mutex<dyn VtEngine>>,
     content_revision: &AtomicU64,
     resume: &Mutex<crate::terminal::program_resume::ProgramResume>,
@@ -491,11 +495,12 @@ fn read_available(
     let mut budget = IO_BUDGET;
     let mut read_any = false;
     let mut advanced_any = false;
-    let mut resume_wake = false;
     let mut state = ReadState::Data;
+    resume_scratch.clear();
     // One actor exclusively advances this engine. Hold its lock across the
     // bounded nonblocking drain so a burst does not pay one mutex round trip
-    // and one revision update per kernel read.
+    // and one revision update per kernel read, then release it before taking
+    // the resume mutex.
     let mut terminal = engine.lock().ok();
     while budget > 0 {
         let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len().min(budget)) };
@@ -530,16 +535,16 @@ fn read_available(
             terminal.advance(&buffer[..count]);
             advanced_any = true;
         }
-        if crate::terminal::program_resume::ingest_and_arm(resume, resume_pending, &buffer[..count])
-        {
-            resume_wake = true;
-        }
+        resume_scratch.extend_from_slice(&buffer[..count]);
         read_any = true;
         budget -= count;
     }
     if advanced_any {
         content_revision.fetch_add(1, Ordering::Release);
     }
+    drop(terminal);
+    let resume_wake = !resume_scratch.is_empty()
+        && crate::terminal::program_resume::ingest_and_arm(resume, resume_pending, resume_scratch);
     Ok((state, resume_wake))
 }
 

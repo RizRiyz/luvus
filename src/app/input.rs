@@ -634,11 +634,13 @@ impl App {
                             status.agent = command;
                         }
                     }
-                    if let Some(pane) = self.panes.get(&id) {
-                        if let Ok(mut resume) = pane.resume().lock() {
-                            resume.clear_reports();
-                        }
-                    }
+                    let cleanup = self
+                        .panes
+                        .get(&id)
+                        .and_then(|pane| pane.resume().lock().ok())
+                        .map(|mut resume| resume.clear_reports())
+                        .unwrap_or_default();
+                    crate::terminal::program_resume::remove_resume_paths(&cleanup);
                     self.session_dirty = true;
                 } else if let Some(pane) = self.panes.get(&id) {
                     let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
@@ -646,9 +648,12 @@ impl App {
                         .terminal_runtime()
                         .and_then(|runtime| runtime.start_marker);
                     if let Some(root_start) = root_start {
-                        if let Ok(mut resume) = pane.resume().lock() {
-                            resume.adopt_spawned_root(root, &root_start, false);
-                        }
+                        let cleanup = pane
+                            .resume()
+                            .lock()
+                            .map(|mut resume| resume.adopt_spawned_root(root, &root_start, false))
+                            .unwrap_or_default();
+                        crate::terminal::program_resume::remove_resume_paths(&cleanup);
                     }
                 }
                 self.collect_program_resume(id);

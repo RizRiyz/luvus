@@ -1701,7 +1701,7 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
 
     let detached = app.detach_requested;
     while let Ok(ev) = rx.try_recv() {
-        if let AppEvent::IoCompleted(_) = &ev {
+        if matches!(ev, AppEvent::IoCompleted(_) | AppEvent::PtyReady { .. }) {
             app.handle_event(ev);
         }
     }

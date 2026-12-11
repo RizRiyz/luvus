@@ -223,9 +223,12 @@ pub(crate) struct ProgramResume {
     /// Restored hints stay until a live report replaces them. Their old pid
     /// is already gone and must not expire the hint.
     frozen: bool,
-    /// Shell root of a restored foreground job, with that shell's start
-    /// marker. `None` for direct resumes and ordinary live reports.
-    foreground_root: Option<(u32, String)>,
+    /// Private marker file tracking the restored foreground launcher's
+    /// startup and exit.
+    foreground_marker: Option<PathBuf>,
+    /// Shell root and launcher marker of a restored foreground job, with that
+    /// shell's start marker. `None` for direct resumes and ordinary reports.
+    foreground_root: Option<(u32, String, PathBuf)>,
 }
 
 impl fmt::Debug for ProgramResume {
@@ -251,6 +254,7 @@ impl ProgramResume {
             epoch: 0,
             cleanup: Vec::new(),
             frozen: false,
+            foreground_marker: None,
             foreground_root: None,
         }
     }
@@ -294,6 +298,7 @@ impl ProgramResume {
         let pending = std::mem::take(&mut self.pending);
         let next_seq = self.next_seq;
         let cleanup = std::mem::take(&mut self.cleanup);
+        let foreground_marker = self.foreground_marker.take();
         let epoch = self.epoch;
         *self = Self::restore(Some(private));
         self.token = token;
@@ -301,6 +306,7 @@ impl ProgramResume {
         self.pending = pending;
         self.next_seq = next_seq;
         self.cleanup = cleanup;
+        self.foreground_marker = foreground_marker;
         self.epoch = epoch;
         // The saved pid is already dead. Stay frozen until the spawned root
         // adopts the hint, so restart does not start the exit grace early.
@@ -310,24 +316,24 @@ impl ProgramResume {
         self.cleanup.extend(paths);
     }
 
+    pub(crate) fn track_foreground_marker(&mut self, path: PathBuf) {
+        self.foreground_marker = Some(path);
+    }
+
     pub(crate) fn take_cleanup(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.cleanup)
     }
 
-    pub(crate) fn clear_reports(&mut self) {
-        self.delete_cleanup();
+    pub(crate) fn clear_reports(&mut self) -> Vec<PathBuf> {
+        let cleanup = std::mem::take(&mut self.cleanup);
         self.owners.clear();
         self.pending.clear();
         self.selected = None;
         self.frozen = false;
+        self.foreground_marker = None;
         self.foreground_root = None;
         self.epoch = self.epoch.wrapping_add(1);
-    }
-
-    fn delete_cleanup(&mut self) {
-        for path in self.cleanup.drain(..) {
-            remove_resume_path(&path);
-        }
+        cleanup
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -448,6 +454,7 @@ impl ProgramResume {
                 .any(|record| record.foreground && record.command.is_some())
         {
             self.foreground_root = None;
+            self.foreground_marker = None;
         }
         self.reselect();
         self.owners.len() != before
@@ -572,6 +579,7 @@ impl ProgramResume {
             self.frozen = false;
         }
         self.foreground_root = None;
+        self.foreground_marker = None;
         for record in self.owners.values_mut() {
             record.foreground = false;
         }
@@ -580,25 +588,30 @@ impl ProgramResume {
     /// Point a restored hint at the process that actually spawned.
     ///
     /// Direct launches take the new root's pid and start time, so the exit
-    /// grace belongs to that process. Foreground launches stay selected while
-    /// the shell has a descendant and are not keyed to the dead pre-restart
-    /// pid. A fallback shell is not the resumed program: drop the hint.
-    pub(crate) fn adopt_spawned_root(&mut self, root: u32, root_start: &str, used_fallback: bool) {
+    /// grace belongs to that process. Foreground launches follow their own
+    /// launcher marker rather than unrelated shell children. A fallback shell
+    /// is not the resumed program: drop the hint and return staging paths for
+    /// out-of-lock removal.
+    pub(crate) fn adopt_spawned_root(
+        &mut self,
+        root: u32,
+        root_start: &str,
+        used_fallback: bool,
+    ) -> Vec<PathBuf> {
         if used_fallback {
-            self.clear_reports();
-            return;
+            return self.clear_reports();
         }
         if !self.frozen || root == 0 || root_start.is_empty() {
-            return;
+            return Vec::new();
         }
         let Some(owner) = self.selected else {
-            return;
+            return Vec::new();
         };
         let Some(existing) = self.owners.get(&owner) else {
-            return;
+            return Vec::new();
         };
         let Some(command) = existing.command.as_ref() else {
-            return;
+            return Vec::new();
         };
         if command.direct {
             let mut record = self.owners.remove(&owner).expect("selected owner");
@@ -612,21 +625,26 @@ impl ProgramResume {
             self.owners.insert(root, record);
             self.selected = Some(root);
             self.foreground_root = None;
+            self.foreground_marker = None;
             self.frozen = false;
         } else if let Some(record) = self.owners.get_mut(&owner) {
             record.foreground = true;
             record.expires_at = None;
-            self.foreground_root = Some((root, root_start.to_string()));
+            self.foreground_root = self
+                .foreground_marker
+                .clone()
+                .map(|marker| (root, root_start.to_string(), marker));
         }
+        Vec::new()
     }
 
-    /// Shell root whose descendants keep a restored foreground hint alive.
-    pub(crate) fn foreground_watch(&self) -> Option<(u32, String)> {
-        let (root, start) = self.foreground_root.clone()?;
+    /// Shell root and private launcher marker for a restored foreground hint.
+    pub(crate) fn foreground_watch(&self) -> Option<(u32, String, PathBuf)> {
+        let (root, start, marker) = self.foreground_root.clone()?;
         self.owners
             .values()
             .any(|record| record.foreground && record.command.is_some())
-            .then_some((root, start))
+            .then_some((root, start, marker))
     }
 
     /// `alive` means the shell still has a descendant running the foreground
@@ -1126,6 +1144,7 @@ pub(crate) struct ForegroundResume {
     pub argv: Vec<String>,
     pub extra_env: Vec<(String, String)>,
     pub cleanup: Vec<PathBuf>,
+    pub live_path: PathBuf,
 }
 
 /// A stored hint launches only for the same ordinary user. `cwd` in the
@@ -1174,8 +1193,9 @@ pub(crate) fn foreground_resume(shell: &str, argv: &[String]) -> Option<Foregrou
 fn foreground_resume_in(dir: &Path, shell: &str, argv: &[String]) -> Option<ForegroundResume> {
     let kind = shell_kind(shell)?;
     let argv_path = private_nonce_path(dir, "argv")?;
-    let mut cleanup = vec![argv_path.clone()];
-    if !write_secret(&argv_path, &argv_bytes(argv)) {
+    let live_path = private_nonce_path(dir, "live")?;
+    let mut cleanup = vec![argv_path.clone(), live_path.clone()];
+    if !write_secret(&argv_path, &argv_bytes(argv)) || !write_secret(&live_path, b"") {
         remove_resume_paths(&cleanup);
         return None;
     }
@@ -1185,13 +1205,14 @@ fn foreground_resume_in(dir: &Path, shell: &str, argv: &[String]) -> Option<Fore
                 shell.to_string(),
                 "-NoExit".to_string(),
                 "-Command".to_string(),
-                powershell_command(&argv_path),
+                powershell_command(&argv_path, &live_path),
             ],
             extra_env: Vec::new(),
             cleanup: cleanup.clone(),
+            live_path,
         }),
         ShellKind::Fish | ShellKind::Bash | ShellKind::Zsh | ShellKind::Env => {
-            posix_script_launch(dir, shell, kind, &argv_path, &mut cleanup)
+            posix_script_launch(dir, shell, kind, &argv_path, &live_path, &mut cleanup)
         }
     };
     if prepared.is_none() {
@@ -1205,11 +1226,12 @@ fn posix_script_launch(
     shell: &str,
     kind: ShellKind,
     argv_path: &Path,
+    live_path: &Path,
     cleanup: &mut Vec<PathBuf>,
 ) -> Option<ForegroundResume> {
     let script_path = private_nonce_path(dir, "sh")?;
     cleanup.push(script_path.clone());
-    let script = posix_launcher(argv_path, &script_path);
+    let script = posix_launcher(argv_path, &script_path, live_path);
     if !write_secret(&script_path, script.as_bytes()) {
         return None;
     }
@@ -1277,6 +1299,7 @@ fn posix_script_launch(
         argv,
         extra_env,
         cleanup: cleanup.clone(),
+        live_path: live_path.to_path_buf(),
     })
 }
 
@@ -1336,7 +1359,7 @@ fn zsh_startup_file(name: &str, private_dir: &str, script_quoted: &str, finish: 
         ));
     } else {
         script.push_str(
-            "if [ -n \"${ZDOTDIR+x}\" ] && [ \"$ZDOTDIR\" != \"$_luvus_private\" ]; then\n  LUVUS_ORIG_ZDOTDIR=\"$ZDOTDIR\"\n  export LUVUS_ORIG_ZDOTDIR\nfi\nZDOTDIR=\"$_luvus_private\"\nexport ZDOTDIR\nunset _luvus_private _luvus_user\n",
+            "if [ -n \"${ZDOTDIR+x}\" ]; then\n  if [ \"$ZDOTDIR\" != \"$_luvus_private\" ]; then\n    LUVUS_ORIG_ZDOTDIR=\"$ZDOTDIR\"\n    export LUVUS_ORIG_ZDOTDIR\n  fi\nelse\n  LUVUS_ORIG_ZDOTDIR=\"\"\n  export LUVUS_ORIG_ZDOTDIR\nfi\nZDOTDIR=\"$_luvus_private\"\nexport ZDOTDIR\nunset _luvus_private _luvus_user\n",
         );
     }
     script
@@ -1376,38 +1399,46 @@ fn create_private_dir(path: &Path) -> bool {
     }
 }
 
-fn posix_launcher(argv_file: &Path, script_file: &Path) -> String {
+fn posix_launcher(argv_file: &Path, script_file: &Path, live_file: &Path) -> String {
     let argv_file = shell_quote(&argv_file.display().to_string());
     let script_file = shell_quote(&script_file.display().to_string());
-    // Open the argv bytes on fd 9, unlink both staging files, then run xargs
-    // once from that fd. The program's stdin is the controlling terminal, and
-    // the private fd is closed before exec so the child does not inherit it.
-    // Reports are capped at MAX_ARGS, so `-n` is one invocation. macOS `-x`
-    // ignores that cap and runs once per argument; other systems use it to
-    // refuse a split instead of launching twice.
+    let live_file = shell_quote(&live_file.display().to_string());
+    let trap_cmd = shell_quote(&format!("rm -f {live_file}"));
+    // Open the argv bytes on fd 9, unlink the argv/script files, record this
+    // launcher's pid in the private live marker, then run xargs once from fd 9.
+    // The live marker is removed on EXIT so liveness tracks this job rather
+    // than unrelated shell children or slow startup files.
     let once = if cfg!(target_os = "macos") {
         format!("-n {MAX_ARGS}")
     } else {
         format!("-n {MAX_ARGS} -x")
     };
     format!(
-        "#!/bin/sh\nexec 9< {argv_file} || exit 1\nrm -f {argv_file} {script_file}\nxargs -0 {once} sh -c 'exec 9<&-; exec < /dev/tty; exec \"$0\" \"$@\"' <&9\n"
+        "#!/bin/sh\ntrap {trap_cmd} EXIT\n[ -f {live_file} ] && printf '%s\\n' \"$$\" > {live_file}\nexec 9< {argv_file} || exit 1\nrm -f {argv_file} {script_file}\nxargs -0 {once} sh -c 'exec 9<&-; exec < /dev/tty; exec \"$0\" \"$@\"' <&9\n"
     )
 }
 
-/// Inline `-Command` body. The only substituted value is the private argv
-/// path. Arguments, including empty ones, are read from that file and the
-/// file is deleted before the child is created. Windows PowerShell 5.1 has
-/// no `ArgumentList`, so it uses CommandLineToArgvW quoting (`""` for an
-/// empty argument) instead of `-File`, which Restricted policy blocks.
-fn powershell_command(argv_file: &Path) -> String {
-    POWERSHELL_COMMAND.replace(
-        "@@ARGV@@",
-        &powershell_literal(&argv_file.display().to_string()),
-    )
+/// Inline `-Command` body. The only substituted values are the private argv
+/// and live-marker paths. Arguments, including empty ones, are read from the
+/// argv file and the file is deleted before the child is created. Native
+/// `.exe` binaries use `ArgumentList` on PowerShell 7+ and `CommandLineToArgvW`
+/// quoting on Windows PowerShell 5.1. `.cmd`/`.bat` shims run through
+/// `cmd.exe /d /s /c` only when every argument can be preserved literally
+/// without batch metacharacter expansion; otherwise the launch fails closed.
+fn powershell_command(argv_file: &Path, live_file: &Path) -> String {
+    POWERSHELL_COMMAND
+        .replace(
+            "@@ARGV@@",
+            &powershell_literal(&argv_file.display().to_string()),
+        )
+        .replace(
+            "@@LIVE@@",
+            &powershell_literal(&live_file.display().to_string()),
+        )
 }
 
 const POWERSHELL_COMMAND: &str = r#"$argvFile = @@ARGV@@
+$liveFile = @@LIVE@@
 function Quote-Win32Arg([string]$Arg) {
   if ($null -eq $Arg) { $Arg = '' }
   if ($Arg.Length -gt 0 -and $Arg -notmatch '[\s"]') { return $Arg }
@@ -1433,36 +1464,65 @@ function Quote-Win32Arg([string]$Arg) {
   [void]$sb.Append('"')
   $sb.ToString()
 }
-$bytes = [System.IO.File]::ReadAllBytes($argvFile)
-Remove-Item -LiteralPath $argvFile -Force -ErrorAction SilentlyContinue
-$text = [System.Text.Encoding]::UTF8.GetString($bytes)
-if ($text.EndsWith([char]0)) { $text = $text.Substring(0, $text.Length - 1) }
-$resumeArgs = @($text.Split([char]0))
-if ($resumeArgs.Length -lt 1 -or [string]::IsNullOrEmpty([string]$resumeArgs[0])) { return }
-$command = [string]$resumeArgs[0]
-$resolved = Get-Command -Name $command -CommandType Application -ErrorAction SilentlyContinue
-if ($null -ne $resolved -and $resolved.Source) { $command = [string]$resolved.Source }
-$argList = @()
-if ($resumeArgs.Length -gt 1) { $argList = @($resumeArgs[1..($resumeArgs.Length - 1)]) }
-$extension = [System.IO.Path]::GetExtension($command)
-if ($extension -eq '.cmd' -or $extension -eq '.bat') {
-  $comspec = $env:ComSpec
-  if ([string]::IsNullOrEmpty($comspec)) { $comspec = 'cmd.exe' }
-  $argList = @('/c', $command) + @($argList)
-  $command = $comspec
+function Test-SafeBatchArg([string]$Arg) {
+  if ($null -eq $Arg) { return $true }
+  return $Arg -notmatch '["%!\r\n]'
 }
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $command
-$psi.UseShellExecute = $false
-try { $psi.WorkingDirectory = (Get-Location).Path } catch { }
-if (@($psi.PSObject.Properties.Name) -contains 'ArgumentList') {
-  foreach ($arg in $argList) { [void]$psi.ArgumentList.Add([string]$arg) }
-} else {
-  $quoted = foreach ($arg in $argList) { Quote-Win32Arg ([string]$arg) }
-  $psi.Arguments = (@($quoted) -join ' ')
+function Quote-BatchArg([string]$Arg) {
+  if ($null -eq $Arg) { $Arg = '' }
+  $slashes = 0
+  $i = $Arg.Length - 1
+  while ($i -ge 0 -and $Arg[$i] -eq [char]92) { $slashes++; $i-- }
+  return '"' + $Arg + (([char]92).ToString() * $slashes) + '"'
 }
-$process = [System.Diagnostics.Process]::Start($psi)
-if ($null -ne $process) { $null = $process.WaitForExit() }
+try {
+  $bytes = [System.IO.File]::ReadAllBytes($argvFile)
+  Remove-Item -LiteralPath $argvFile -Force -ErrorAction SilentlyContinue
+  $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+  if ($text.EndsWith([char]0)) { $text = $text.Substring(0, $text.Length - 1) }
+  $resumeArgs = @($text.Split([char]0))
+  if ($resumeArgs.Length -lt 1 -or [string]::IsNullOrEmpty([string]$resumeArgs[0])) { return }
+  $command = [string]$resumeArgs[0]
+  $resolved = Get-Command -Name $command -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+  if ($null -ne $resolved -and $resolved.Source) { $command = [string]$resolved.Source }
+  $argList = @()
+  if ($resumeArgs.Length -gt 1) { $argList = @($resumeArgs[1..($resumeArgs.Length - 1)]) }
+  $extension = [System.IO.Path]::GetExtension($command)
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.UseShellExecute = $false
+  try { $psi.WorkingDirectory = (Get-Location).Path } catch { }
+  if ($extension -eq '.cmd' -or $extension -eq '.bat') {
+    if (-not (Test-SafeBatchArg $command)) { return }
+    foreach ($arg in $argList) {
+      if (-not (Test-SafeBatchArg ([string]$arg))) { return }
+    }
+    $comspec = $env:ComSpec
+    if ([string]::IsNullOrEmpty($comspec)) { $comspec = 'cmd.exe' }
+    $parts = @((Quote-BatchArg $command))
+    foreach ($arg in $argList) { $parts += (Quote-BatchArg ([string]$arg)) }
+    $psi.FileName = $comspec
+    $psi.Arguments = '/d /s /c "' + ($parts -join ' ') + '"'
+  } else {
+    $psi.FileName = $command
+    if (@($psi.PSObject.Properties.Name) -contains 'ArgumentList') {
+      foreach ($arg in $argList) { [void]$psi.ArgumentList.Add([string]$arg) }
+    } else {
+      $quoted = foreach ($arg in $argList) { Quote-Win32Arg ([string]$arg) }
+      $psi.Arguments = (@($quoted) -join ' ')
+    }
+  }
+  $process = [System.Diagnostics.Process]::Start($psi)
+  if ($null -ne $process) {
+    try {
+      if (Test-Path -LiteralPath $liveFile) {
+        [System.IO.File]::WriteAllText($liveFile, [string]$process.Id)
+      }
+    } catch { }
+    $null = $process.WaitForExit()
+  }
+} finally {
+  Remove-Item -LiteralPath $argvFile, $liveFile -Force -ErrorAction SilentlyContinue
+}
 "#;
 
 /// Delete resume staging files left behind when a shell crashed before it
@@ -1494,7 +1554,7 @@ pub(crate) fn remove_resume_path(path: &Path) {
     }
 }
 
-fn remove_resume_paths(paths: &[PathBuf]) {
+pub(crate) fn remove_resume_paths(paths: &[PathBuf]) {
     for path in paths {
         remove_resume_path(path);
     }
@@ -1507,7 +1567,7 @@ fn is_resume_staging_name(name: &str) -> bool {
     let Some((body, ext)) = rest.rsplit_once('.') else {
         return false;
     };
-    matches!(ext, "argv" | "sh" | "ps1" | "rc" | "env" | "zdot")
+    matches!(ext, "argv" | "sh" | "ps1" | "rc" | "env" | "zdot" | "live")
         && body.len() == 32
         && body
             .bytes()
@@ -2021,11 +2081,14 @@ mod tests {
     fn foreground_launcher_quotes_its_path_and_omits_argv() {
         let argv_file = PathBuf::from("/tmp/resume dir/argv");
         let script_file = PathBuf::from("/tmp/resume dir/job.sh");
-        let script = posix_launcher(&argv_file, &script_file);
+        let live_file = PathBuf::from("/tmp/resume dir/job.live");
+        let script = posix_launcher(&argv_file, &script_file, &live_file);
         assert!(script.contains("'/tmp/resume dir/argv'"));
         assert!(script.contains("'/tmp/resume dir/job.sh'"));
+        assert!(script.contains("'/tmp/resume dir/job.live'"));
+        assert!(script.contains("trap 'rm -f '\\''/tmp/resume dir/job.live'\\''' EXIT"));
         let open = script.find("exec 9<").expect("argv fd");
-        let unlink = script.find("rm -f").expect("unlink");
+        let unlink = script.find("rm -f '/tmp/resume dir/argv'").expect("unlink");
         let launch = script.find("xargs -0").expect("xargs");
         assert!(open < unlink && unlink < launch);
         assert!(script.contains("-n 64 "));
@@ -2033,16 +2096,22 @@ mod tests {
         assert!(script.contains("exec 9<&-"));
         assert!(script.contains("<&9"));
         assert!(!script.contains("secret arg"));
-        let powershell = powershell_command(&argv_file);
+        let powershell = powershell_command(&argv_file, &live_file);
         let read = powershell.find("ReadAllBytes").unwrap();
-        let remove = powershell.find("Remove-Item").unwrap();
+        let remove = powershell
+            .find("Remove-Item -LiteralPath $argvFile")
+            .unwrap();
         let start = powershell.find("Process]::Start").unwrap();
         assert!(read < remove && remove < start);
         assert!(powershell.contains("ArgumentList"));
         assert!(powershell.contains("Quote-Win32Arg"));
+        assert!(powershell.contains("Test-SafeBatchArg"));
+        assert!(powershell.contains("Quote-BatchArg"));
+        assert!(powershell.contains("/d /s /c "));
         assert!(!powershell.contains("-File"));
         assert!(!powershell.contains("secret arg"));
         assert!(powershell.contains("'/tmp/resume dir/argv'"));
+        assert!(powershell.contains("'/tmp/resume dir/job.live'"));
     }
 
     #[test]
@@ -2203,11 +2272,13 @@ mod tests {
             depth: 1,
         };
         let mut state = ProgramResume::restore(Some(record));
+        let marker = observed_dir().join("resume-foreground-marker.live");
+        state.track_foreground_marker(marker.clone());
         state.adopt_spawned_root(50, "shell-start", false);
         assert!(state.live_owners().is_empty());
         assert_eq!(
             state.foreground_watch(),
-            Some((50, "shell-start".to_string()))
+            Some((50, "shell-start".to_string(), marker))
         );
         assert_eq!(state.command().unwrap().program_name(), "nvim");
         let now = std::time::Instant::now();
@@ -2362,6 +2433,7 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         let mut ran = false;
+        let mut reaped = false;
         while std::time::Instant::now() < deadline {
             let job_done =
                 marker.is_file() && std::fs::metadata(marker).is_ok_and(|meta| meta.len() > 0);
@@ -2371,24 +2443,159 @@ mod tests {
                 break;
             }
             if child.try_wait().ok().flatten().is_some() {
+                reaped = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        if let Some(pid) = child.process_id() {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        if !reaped && child.try_wait().ok().flatten().is_none() {
+            if let Some(pid) = child.process_id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
             }
-        }
-        let _ = child.kill();
-        let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < kill_deadline {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            let _ = child.kill();
+            let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < kill_deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                }
             }
         }
         ran
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_wrapper_preserves_explicit_unset_zdotdir() {
+        if !Path::new("/bin/zsh").is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-resume-zsh-unset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let home = dir.join("home");
+        let old_zdot = dir.join("old-zdot");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&old_zdot).unwrap();
+        let home_rc_ran = dir.join("home-rc-ran");
+        let old_rc_ran = dir.join("old-rc-ran");
+        let job_marker = dir.join("job-ran");
+        std::fs::write(old_zdot.join(".zshenv"), "unset ZDOTDIR\n").unwrap();
+        std::fs::write(
+            old_zdot.join(".zshrc"),
+            format!(
+                "printf old > {}\n",
+                shell_quote(&old_rc_ran.display().to_string())
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".zshrc"),
+            format!(
+                "printf home > {}\n",
+                shell_quote(&home_rc_ran.display().to_string())
+            ),
+        )
+        .unwrap();
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf ok > \"$1\"".to_string(),
+            "sh".to_string(),
+            job_marker.display().to_string(),
+        ];
+        let prepared = foreground_resume_in(&dir, "/bin/zsh", &argv).expect("zsh foreground");
+        let mut env = prepared.extra_env.clone();
+        env.push(("HOME".to_string(), home.display().to_string()));
+        if let Some(origin) = env.iter_mut().find(|(key, _)| key == "LUVUS_ORIG_ZDOTDIR") {
+            origin.1 = old_zdot.display().to_string();
+        }
+        assert!(
+            pty_launch(&prepared.argv, &env, b"", &job_marker, &prepared.cleanup),
+            "zsh foreground job should run and clean up"
+        );
+        assert!(
+            home_rc_ran.is_file(),
+            "unset ZDOTDIR in .zshenv must cause $HOME/.zshrc to run"
+        );
+        assert!(
+            !old_rc_ran.exists(),
+            "old ZDOTDIR/.zshrc must not run after .zshenv unsets ZDOTDIR"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_batch_shim_preserves_safe_literal_args_and_rejects_unsafe_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-resume-ps-batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("echo-args.cmd");
+        let out = dir.join("out.txt");
+        let injected = dir.join("injected.txt");
+        // Batch shim forwards %* to PowerShell to record exact argv received.
+        std::fs::write(
+            &shim,
+            format!(
+                "@echo off\r\npowershell -NoProfile -Command \"Set-Content -LiteralPath '{}' -Value ($args -join '|')\" -- %*\r\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        let prepared = foreground_resume_in(
+            &dir,
+            "powershell",
+            &[
+                shim.display().to_string(),
+                "a&b".into(),
+                "two words".into(),
+                String::new(),
+            ],
+        )
+        .expect("stage batch resume");
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &prepared.argv[3]])
+            .status()
+            .expect("run powershell batch launcher");
+        assert!(status.success());
+        assert!(!prepared.live_path.exists());
+        let recorded = std::fs::read_to_string(&out).unwrap_or_default();
+        assert_eq!(recorded.trim(), "a&b|two words|");
+
+        // Unsafe characters (`%` or `"`) must fail closed without running the shim.
+        let _ = std::fs::remove_file(&out);
+        let unsafe_prepared = foreground_resume_in(
+            &dir,
+            "powershell",
+            &[
+                shim.display().to_string(),
+                format!("\" & echo bad > \"{}\"", injected.display()),
+            ],
+        )
+        .expect("stage unsafe batch resume");
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &unsafe_prepared.argv[3]])
+            .status()
+            .expect("run unsafe batch launcher");
+        assert!(status.success());
+        assert!(!out.exists(), "unsafe batch argument must fail closed");
+        assert!(!injected.exists(), "unsafe batch argument must not execute");
+        assert!(!unsafe_prepared.live_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

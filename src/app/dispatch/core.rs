@@ -301,11 +301,13 @@ impl App {
         });
         crate::terminal::program_resume::set_enabled(next.session.program_resume);
         if resume_turning_off {
+            let mut cleanup = Vec::new();
             for pane in self.panes.values() {
                 if let Ok(mut resume) = pane.resume().lock() {
-                    resume.clear_reports();
+                    cleanup.extend(resume.clear_reports());
                 }
             }
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
             if resume_was_enabled || resume_had_hints {
                 self.session_dirty = true;
                 self.persist_session_now = true;

@@ -809,7 +809,7 @@ pub fn run() -> Result<()> {
     }
 
     while let Ok(ev) = rx.try_recv() {
-        if let AppEvent::IoCompleted(_) = &ev {
+        if matches!(ev, AppEvent::IoCompleted(_) | AppEvent::PtyReady { .. }) {
             apply(
                 ev,
                 &mut app,

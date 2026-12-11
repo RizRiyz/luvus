@@ -4290,6 +4290,7 @@ impl App {
                                             80,
                                             24,
                                             launch.cwd.clone(),
+                                            &cwd_candidates,
                                             app_tx.clone(),
                                             ps.screen.as_deref(),
                                             argv,
@@ -4306,8 +4307,8 @@ impl App {
                                                 id,
                                                 80,
                                                 24,
-                                                launch.cwd.clone(),
-                                                &[],
+                                                cwd.clone(),
+                                                fallback_cwds,
                                                 app_tx.clone(),
                                                 ps.screen.as_deref(),
                                                 &shell,
@@ -4324,6 +4325,7 @@ impl App {
                                             &shell, argv,
                                         ) {
                                             Some(prepared) => {
+                                                let live_path = prepared.live_path;
                                                 match Pane::spawn_shell_with_deferred(
                                                     id,
                                                     80,
@@ -4336,18 +4338,26 @@ impl App {
                                                     &prepared.argv,
                                                     &prepared.extra_env,
                                                     prepared.cleanup,
+                                                    Some(&cwd_candidates),
                                                     history_budget_bytes,
                                                     pane_appearance,
                                                 ) {
-                                                    Ok(pane) => Some(pane),
+                                                    Ok(pane) => {
+                                                        if let Ok(mut resume) = pane.resume().lock()
+                                                        {
+                                                            resume
+                                                                .track_foreground_marker(live_path);
+                                                        }
+                                                        Some(pane)
+                                                    }
                                                     Err(_) => {
                                                         keep_program_hint = false;
                                                         Some(Pane::spawn_restored(
                                                             id,
                                                             80,
                                                             24,
-                                                            launch.cwd.clone(),
-                                                            &[],
+                                                            cwd.clone(),
+                                                            fallback_cwds,
                                                             app_tx.clone(),
                                                             ps.screen.as_deref(),
                                                             &shell,
@@ -4363,8 +4373,8 @@ impl App {
                                                     id,
                                                     80,
                                                     24,
-                                                    launch.cwd.clone(),
-                                                    &[],
+                                                    cwd.clone(),
+                                                    fallback_cwds,
                                                     app_tx.clone(),
                                                     ps.screen.as_deref(),
                                                     &shell,
@@ -4389,6 +4399,7 @@ impl App {
                                         argv,
                                         &[],
                                         Vec::new(),
+                                        None,
                                         history_budget_bytes,
                                         pane_appearance,
                                     )
@@ -10651,7 +10662,7 @@ impl App {
             .collect()
     }
 
-    fn resume_foreground(&self) -> Vec<(PaneId, u32, String)> {
+    fn resume_foreground(&self) -> Vec<(PaneId, u32, String, PathBuf)> {
         if !self.config.session.program_resume {
             return Vec::new();
         }
@@ -10659,8 +10670,8 @@ impl App {
             .iter()
             .filter_map(|(id, pane)| {
                 let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
-                let (watch_root, start) = pane.resume().lock().ok()?.foreground_watch()?;
-                (watch_root == root).then_some((*id, watch_root, start))
+                let (watch_root, start, marker) = pane.resume().lock().ok()?.foreground_watch()?;
+                (watch_root == root).then_some((*id, watch_root, start, marker))
             })
             .collect()
     }
@@ -10718,7 +10729,9 @@ impl App {
             return;
         };
         if !self.config.session.program_resume {
-            resume.clear_reports();
+            let cleanup = resume.clear_reports();
+            drop(resume);
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
             self.program_resume_retry.remove(&id);
             return;
         }
