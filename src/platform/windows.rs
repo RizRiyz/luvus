@@ -823,7 +823,7 @@ pub(super) fn process_cwd(_pid: u32) -> Option<std::path::PathBuf> {
     None
 }
 
-pub(super) fn process_tree(root: u32) -> Vec<super::ProcInfo> {
+pub(super) fn inspect_process_tree(root: u32, names_only: bool) -> Vec<super::ProcInfo> {
     ProcessSnapshot::capture()
         .map(|mut snapshot| {
             snapshot
@@ -832,7 +832,11 @@ pub(super) fn process_tree(root: u32) -> Vec<super::ProcInfo> {
                 .map(|(pid, depth)| super::ProcInfo {
                     pid,
                     depth,
-                    command: snapshot.command(pid),
+                    command: if names_only {
+                        snapshot.executable(pid).unwrap_or_default()
+                    } else {
+                        snapshot.command(pid)
+                    },
                 })
                 .collect()
         })

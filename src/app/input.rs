@@ -638,11 +638,17 @@ impl App {
                         .panes
                         .get(&id)
                         .and_then(|pane| pane.resume().lock().ok())
-                        .map(|mut resume| resume.clear_reports())
+                        .map(|mut resume| resume.discard_failed_restore())
                         .unwrap_or_default();
                     crate::terminal::program_resume::remove_resume_paths(&cleanup);
+                    if let Some(text) = self.pending_native_resume.remove(&id) {
+                        if let Some(pane) = self.panes.get(&id) {
+                            pane.send(text.as_bytes());
+                        }
+                    }
                     self.session_dirty = true;
                 } else if let Some(pane) = self.panes.get(&id) {
+                    self.pending_native_resume.remove(&id);
                     let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
                     let root_start = pane
                         .terminal_runtime()
@@ -4500,8 +4506,16 @@ impl App {
         };
         let cwd = pane.cwd.clone();
         let pid = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let names_only = pane
+            .resume()
+            .lock()
+            .map_or(true, |resume| resume.hide_process_arguments());
         let procs = if pid != 0 {
-            ensure_process_tree_root(pid, &pane.command, crate::platform::process_tree(pid))
+            ensure_process_tree_root(
+                pid,
+                &pane.command,
+                crate::platform::inspect_process_tree(pid, names_only),
+            )
         } else {
             Vec::new()
         };

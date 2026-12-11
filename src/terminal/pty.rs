@@ -408,6 +408,7 @@ impl Pane {
         initial: Option<&str>,
         argv: &[String],
         fallback_shell: Option<&str>,
+        fallback_argv: Option<&[String]>,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
     ) -> Result<Pane> {
@@ -418,12 +419,19 @@ impl Pane {
         for arg in args {
             cmd.arg(arg);
         }
-        let fallback_label = fallback_shell
-            .filter(|shell| !shell.is_empty())
-            .map(basename);
-        let fallback = fallback_shell
-            .filter(|shell| !shell.is_empty())
-            .map(CommandBuilder::new);
+        let (fallback, fallback_label) =
+            if let Some((command, label)) = command_from_argv(fallback_argv.unwrap_or(&[])) {
+                (Some(command), Some(label))
+            } else {
+                (
+                    fallback_shell
+                        .filter(|shell| !shell.is_empty())
+                        .map(CommandBuilder::new),
+                    fallback_shell
+                        .filter(|shell| !shell.is_empty())
+                        .map(basename),
+                )
+            };
         Ok(Self::build_deferred(
             id,
             cols,
@@ -461,6 +469,7 @@ impl Pane {
         extra_env: &[(String, String)],
         cleanup: Vec<PathBuf>,
         ordinary_fallback_cwds: Option<&[PathBuf]>,
+        fallback_argv: Option<&[String]>,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
     ) -> Result<Pane> {
@@ -472,14 +481,20 @@ impl Pane {
         for arg in args {
             cmd.arg(arg);
         }
-        let (fallback, fallback_label, fallback_shell_cwds) = match ordinary_fallback_cwds {
-            Some(cwds) if !shell.is_empty() => (
-                Some(CommandBuilder::new(shell)),
-                Some(basename(shell)),
-                cwds,
-            ),
-            _ => (None, None, &[][..]),
-        };
+        let shell_cwds = ordinary_fallback_cwds.unwrap_or(&[]);
+        let (fallback, fallback_label, fallback_shell_cwds) =
+            if let Some((command, label)) = command_from_argv(fallback_argv.unwrap_or(&[])) {
+                (Some(command), Some(label), shell_cwds)
+            } else {
+                match ordinary_fallback_cwds {
+                    Some(cwds) if !shell.is_empty() => (
+                        Some(CommandBuilder::new(shell)),
+                        Some(basename(shell)),
+                        cwds,
+                    ),
+                    _ => (None, None, &[][..]),
+                }
+            };
         Ok(Self::build_deferred(
             id,
             cols,
@@ -1032,6 +1047,13 @@ impl Pane {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
+    /// Detach this pane's output-coalescing flag from the live reader so a
+    /// test can observe `send` clearing it without a shell-output race.
+    #[cfg(test)]
+    pub(crate) fn isolate_output_pending_for_test(&mut self) {
+        self.data_pending = Arc::new(AtomicBool::new(false));
+    }
+
     pub fn send(&self, bytes: &[u8]) {
         self.rearm_pty_notify();
         let _ = self.input_tx.send(InputAction::Bytes(bytes.to_vec()));
@@ -1397,6 +1419,18 @@ fn wrap_paste(text: &str, bracketed: bool) -> Vec<u8> {
     out.extend_from_slice(text.as_bytes());
     out.extend_from_slice(b"\x1b[201~");
     out
+}
+
+fn command_from_argv(argv: &[String]) -> Option<(CommandBuilder, String)> {
+    let (program, args) = argv.split_first()?;
+    if program.is_empty() {
+        return None;
+    }
+    let mut command = CommandBuilder::new(program);
+    for arg in args {
+        command.arg(arg);
+    }
+    Some((command, basename(program)))
 }
 
 /// The file-name component of a program path, for the pane's display command.
@@ -2074,6 +2108,7 @@ mod reap_tests {
             None,
             &["/bin/sh".into(), "-c".into(), "exit 127".into()],
             Some("/bin/sh"),
+            None,
             500,
             PaneAppearance::default(),
         )
@@ -2117,6 +2152,7 @@ mod reap_tests {
             None,
             &["/no/such/luvus-program-resume".into()],
             Some("/bin/sh"),
+            None,
             500,
             PaneAppearance::default(),
         )
@@ -2178,6 +2214,7 @@ mod reap_tests {
             None,
             &["/bin/sh".into()],
             Some("/bin/sh"),
+            None,
             500,
             PaneAppearance::default(),
         )
@@ -2226,6 +2263,7 @@ mod reap_tests {
             &[],
             vec![staged.clone()],
             Some(std::slice::from_ref(&dir)),
+            None,
             500,
             PaneAppearance::default(),
         )
@@ -2274,6 +2312,7 @@ mod reap_tests {
             &["/bin/sh".into(), "-c".into(), "sleep 5".into()],
             &[],
             vec![untouched.clone()],
+            None,
             None,
             500,
             PaneAppearance::default(),

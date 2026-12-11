@@ -808,19 +808,12 @@ pub fn run() -> Result<()> {
         }
     }
 
-    while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, AppEvent::IoCompleted(_) | AppEvent::PtyReady { .. }) {
-            apply(
-                ev,
-                &mut app,
-                &mut clients,
-                &mut foreground,
-                &mut interactive_size,
-                &mut next_activity,
-            );
-        }
-    }
-    app.finish_session_persistence();
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    // Queued spawn failures and resume observations must land before capture.
+    // Client fan-out is already stopping, so apply the snapshot-relevant
+    // events directly instead of rendering them.
+    app.settle_shutdown_for_snapshot(&rx, deadline);
+    app.finish_session_persistence_within(deadline.saturating_duration_since(Instant::now()));
     Ok(())
 }
 

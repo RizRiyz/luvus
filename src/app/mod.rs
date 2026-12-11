@@ -2677,6 +2677,13 @@ pub struct App {
     /// worker was full or the PTY root was not ready yet. Retried from worker
     /// completion and `PtyReady`, never from a timer.
     program_resume_retry: HashSet<PaneId>,
+    /// Observations submitted to the filesystem worker and not yet applied.
+    /// Shutdown waits for these inside the same bounded budget as the final
+    /// snapshot write; it does not scan the process table on the app thread.
+    program_resume_inflight: HashMap<PaneId, u8>,
+    /// POSIX native-agent text to type only if a deferred OSC program fails
+    /// to spawn. A successful program launch drops it without sending.
+    pending_native_resume: HashMap<PaneId, String>,
     /// Last terminal content revision announced to backend observers. PTY
     /// readers coalesce wakeups, so the re-arm boundary may need to publish a
     /// newer trailing revision without duplicating the first wake's event.
@@ -3606,6 +3613,8 @@ impl App {
             backend_non_restorable: HashSet::new(),
             automation_worker_panes: HashSet::new(),
             program_resume_retry: HashSet::new(),
+            program_resume_inflight: HashMap::new(),
+            pending_native_resume: HashMap::new(),
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -4046,6 +4055,7 @@ impl App {
         let mut restored_names: Vec<(String, PaneId)> = Vec::new();
         let mut restored_backend_labels: Vec<(PaneId, String)> = Vec::new();
         let mut automation_worker_panes = HashSet::new();
+        let mut pending_native_resume = HashMap::new();
         let mut workspaces = Vec::new();
         for ws in snap.workspaces {
             let mut tabs = Vec::new();
@@ -4223,21 +4233,22 @@ impl App {
                     let program_launch = program_record.and_then(|record| {
                         crate::terminal::program_resume::launch_plan(record, &ps.cwd)
                     });
-                    let resume = if program_launch.is_some() {
-                        None
-                    } else {
-                        agent_session.and_then(|(agent, sid)| {
-                            crate::agent::resume_for(
-                                agent,
-                                sid,
-                                ps.agent_launch.as_deref(),
-                                config.resume_launch_flags,
-                            )
-                        })
-                    };
+                    // Keep the native session available even when an OSC plan
+                    // exists. It is the fallback if that program fails to spawn,
+                    // and it stays unused when the program starts.
+                    let resume = agent_session.and_then(|(agent, sid)| {
+                        crate::agent::resume_for(
+                            agent,
+                            sid,
+                            ps.agent_launch.as_deref(),
+                            config.resume_launch_flags,
+                        )
+                    });
                     let resume_argv = resume.as_deref().and_then(|r| {
                         crate::platform::shell_run_then_interactive(&shell, r.trim())
                     });
+                    let mut defer_native_send = false;
+                    let mut native_immediate = program_launch.is_none();
                     // A module pane re-runs its entrypoint if the module is still
                     // installed + runnable; otherwise it falls back to a shell.
                     let restored = ps.module.as_ref().and_then(|(mid, ep)| {
@@ -4270,6 +4281,38 @@ impl App {
                                 continue;
                             };
                             let mut keep_program_hint = false;
+                            let spawn_native_or_shell = |screen: Option<&str>| match &resume_argv {
+                                Some(argv) => Pane::spawn_shell_with_deferred(
+                                    id,
+                                    80,
+                                    24,
+                                    cwd.clone(),
+                                    fallback_cwds,
+                                    app_tx.clone(),
+                                    screen,
+                                    &shell,
+                                    argv,
+                                    &[],
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                    history_budget_bytes,
+                                    pane_appearance,
+                                )
+                                .ok(),
+                                None => Some(Pane::spawn_restored(
+                                    id,
+                                    80,
+                                    24,
+                                    cwd.clone(),
+                                    fallback_cwds,
+                                    app_tx.clone(),
+                                    screen,
+                                    &shell,
+                                    history_budget_bytes,
+                                    pane_appearance,
+                                )),
+                            };
                             let pane = if let Some(launch) = &program_launch {
                                 keep_program_hint = true;
                                 if let Some(name) = crate::logging::SafeId::new(&launch.program) {
@@ -4295,26 +4338,18 @@ impl App {
                                             ps.screen.as_deref(),
                                             argv,
                                             Some(&shell),
+                                            resume_argv.as_deref(),
                                             history_budget_bytes,
                                             pane_appearance,
                                         )
                                         .ok();
                                         if let Some(pane) = pane.as_mut() {
                                             pane.command.clone_from(&launch.program);
+                                            defer_native_send = resume_argv.is_none();
                                         } else {
                                             keep_program_hint = false;
-                                            pane = Some(Pane::spawn_restored(
-                                                id,
-                                                80,
-                                                24,
-                                                cwd.clone(),
-                                                fallback_cwds,
-                                                app_tx.clone(),
-                                                ps.screen.as_deref(),
-                                                &shell,
-                                                history_budget_bytes,
-                                                pane_appearance,
-                                            ));
+                                            native_immediate = true;
+                                            pane = spawn_native_or_shell(ps.screen.as_deref());
                                         }
                                         pane
                                     }
@@ -4322,7 +4357,9 @@ impl App {
                                         argv,
                                     ) => {
                                         match crate::terminal::program_resume::foreground_resume(
-                                            &shell, argv,
+                                            &shell,
+                                            argv,
+                                            &launch.cwd,
                                         ) {
                                             Some(prepared) => {
                                                 let live_path = prepared.live_path;
@@ -4339,6 +4376,7 @@ impl App {
                                                     &prepared.extra_env,
                                                     prepared.cleanup,
                                                     Some(&cwd_candidates),
+                                                    resume_argv.as_deref(),
                                                     history_budget_bytes,
                                                     pane_appearance,
                                                 ) {
@@ -4348,75 +4386,26 @@ impl App {
                                                             resume
                                                                 .track_foreground_marker(live_path);
                                                         }
+                                                        defer_native_send = resume_argv.is_none();
                                                         Some(pane)
                                                     }
                                                     Err(_) => {
                                                         keep_program_hint = false;
-                                                        Some(Pane::spawn_restored(
-                                                            id,
-                                                            80,
-                                                            24,
-                                                            cwd.clone(),
-                                                            fallback_cwds,
-                                                            app_tx.clone(),
-                                                            ps.screen.as_deref(),
-                                                            &shell,
-                                                            history_budget_bytes,
-                                                            pane_appearance,
-                                                        ))
+                                                        native_immediate = true;
+                                                        spawn_native_or_shell(ps.screen.as_deref())
                                                     }
                                                 }
                                             }
                                             None => {
                                                 keep_program_hint = false;
-                                                Some(Pane::spawn_restored(
-                                                    id,
-                                                    80,
-                                                    24,
-                                                    cwd.clone(),
-                                                    fallback_cwds,
-                                                    app_tx.clone(),
-                                                    ps.screen.as_deref(),
-                                                    &shell,
-                                                    history_budget_bytes,
-                                                    pane_appearance,
-                                                ))
+                                                native_immediate = true;
+                                                spawn_native_or_shell(ps.screen.as_deref())
                                             }
                                         }
                                     }
                                 }
                             } else {
-                                match &resume_argv {
-                                    Some(argv) => Pane::spawn_shell_with_deferred(
-                                        id,
-                                        80,
-                                        24,
-                                        cwd.clone(),
-                                        fallback_cwds,
-                                        app_tx.clone(),
-                                        ps.screen.as_deref(),
-                                        &shell,
-                                        argv,
-                                        &[],
-                                        Vec::new(),
-                                        None,
-                                        history_budget_bytes,
-                                        pane_appearance,
-                                    )
-                                    .ok(),
-                                    None => Some(Pane::spawn_restored(
-                                        id,
-                                        80,
-                                        24,
-                                        cwd.clone(),
-                                        fallback_cwds,
-                                        app_tx.clone(),
-                                        ps.screen.as_deref(),
-                                        &shell,
-                                        history_budget_bytes,
-                                        pane_appearance,
-                                    )),
-                                }
+                                spawn_native_or_shell(ps.screen.as_deref())
                             };
                             let Some(pane) = pane else {
                                 continue;
@@ -4444,8 +4433,14 @@ impl App {
                             session_id: sid.clone(),
                         });
                         if !direct_resume {
-                            if let Some(r) = &resume {
-                                pane.send(r.as_bytes());
+                            if defer_native_send {
+                                if let Some(text) = resume.clone() {
+                                    pending_native_resume.insert(id, text);
+                                }
+                            } else if native_immediate {
+                                if let Some(r) = &resume {
+                                    pane.send(r.as_bytes());
+                                }
                             }
                         }
                     }
@@ -4544,6 +4539,8 @@ impl App {
             backend_non_restorable: HashSet::new(),
             automation_worker_panes,
             program_resume_retry: HashSet::new(),
+            program_resume_inflight: HashMap::new(),
+            pending_native_resume,
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -10735,6 +10732,11 @@ impl App {
             self.program_resume_retry.remove(&id);
             return;
         }
+        if self.program_resume_inflight.contains_key(&id) && resume.has_pending() {
+            // Keep reports for this pane in arrival order while other panes may observe in parallel.
+            self.program_resume_retry.insert(id);
+            return;
+        }
         let epoch = resume.epoch();
         let pending = resume.take_pending();
         drop(resume);
@@ -10752,7 +10754,8 @@ impl App {
         }
         let queued = pending.clone();
         let tx = self.app_tx.clone();
-        let submitted = self.io_jobs.submit(tx, move || {
+        // A slow process query must never block the serial worker that writes the final snapshot.
+        let submitted = self.io_jobs.submit_parallel(tx, move |_| {
             let observed = crate::terminal::program_resume::observe_batch(
                 root,
                 Some(root_start.as_str()),
@@ -10767,6 +10770,8 @@ impl App {
             self.defer_program_resume(id, pending);
         } else {
             self.program_resume_retry.remove(&id);
+            let inflight = self.program_resume_inflight.entry(id).or_insert(0);
+            *inflight = inflight.saturating_add(1);
         }
     }
 
@@ -10790,45 +10795,102 @@ impl App {
         }
     }
 
-    /// Apply reports still sitting on panes before the final snapshot. A clear
-    /// that arrived after the last collection must not be saved as a command.
-    fn settle_program_resume(&mut self) {
+    /// Queue pane-local reports that have not been submitted yet. The process
+    /// snapshot runs on the filesystem worker; shutdown must not call `ps`
+    /// on the app thread.
+    fn prepare_resume_shutdown(&mut self) {
         if !self.config.session.program_resume {
             return;
         }
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
+            let pending = self
+                .panes
+                .get(&id)
+                .and_then(|pane| pane.resume().lock().ok())
+                .is_some_and(|resume| resume.has_pending());
+            if pending {
+                self.collect_program_resume(id);
+            }
+        }
+    }
+
+    fn resume_shutdown_blocked(&self) -> bool {
+        !self.program_resume_inflight.is_empty() || !self.program_resume_retry.is_empty()
+    }
+
+    /// Drop hints whose latest report could not be observed before the
+    /// snapshot. Panes with no outstanding report keep the command already
+    /// applied.
+    fn fail_closed_unresolved_resume(&mut self) {
+        let mut ids: Vec<PaneId> = self.program_resume_inflight.keys().copied().collect();
+        ids.extend(self.program_resume_retry.iter().copied());
+        ids.sort_by_key(|id| id.0);
+        ids.dedup();
+        for id in ids {
             let Some(pane) = self.panes.get(&id) else {
                 continue;
             };
-            let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
-            let root_start = pane
-                .terminal_runtime()
-                .and_then(|runtime| runtime.start_marker);
-            let Ok(mut resume) = pane.resume().lock() else {
-                continue;
-            };
-            let epoch = resume.epoch();
-            let pending = resume.take_pending();
-            drop(resume);
-            if pending.is_empty() {
-                continue;
+            let cleanup = pane
+                .resume()
+                .lock()
+                .ok()
+                .map(|mut resume| resume.clear_reports())
+                .unwrap_or_default();
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
+        }
+        self.program_resume_inflight.clear();
+        self.program_resume_retry.clear();
+    }
+
+    /// Apply queued PTY lifecycle results and in-flight OSC observations
+    /// before the final snapshot. The wait shares the caller's shutdown
+    /// deadline and leaves time for the snapshot write.
+    pub(crate) fn settle_shutdown_for_snapshot(
+        &mut self,
+        events: &std::sync::mpsc::Receiver<crate::event::AppEvent>,
+        deadline: std::time::Instant,
+    ) {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+        let observe_end = deadline
+            .checked_sub(Duration::from_millis(250))
+            .unwrap_or(deadline);
+        self.prepare_resume_shutdown();
+        loop {
+            while Instant::now() < observe_end {
+                let Ok(event) = events.try_recv() else { break };
+                if crate::event::settles_before_snapshot(&event) {
+                    self.handle_event(event);
+                }
             }
-            let Some(root_start) = root_start else {
-                self.defer_program_resume(id, pending);
-                continue;
-            };
-            if root == 0 {
-                self.defer_program_resume(id, pending);
-                continue;
+            if !self.resume_shutdown_blocked() || std::time::Instant::now() >= observe_end {
+                break;
             }
-            let observed = crate::terminal::program_resume::observe_batch(
-                root,
-                Some(root_start.as_str()),
-                &pending,
-            );
-            let resolved: Vec<_> = pending.into_iter().zip(observed).collect();
-            self.apply_program_resume(id, epoch, root, root_start, resolved);
+            self.prepare_resume_shutdown();
+            let slice = Duration::from_millis(20)
+                .min(observe_end.saturating_duration_since(std::time::Instant::now()));
+            if slice.is_zero() {
+                break;
+            }
+            match events.recv_timeout(slice) {
+                Ok(event) if crate::event::settles_before_snapshot(&event) => {
+                    self.handle_event(event);
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.fail_closed_unresolved_resume();
+    }
+
+    fn complete_resume_observation(&mut self, id: PaneId) {
+        if let Some(count) = self.program_resume_inflight.get_mut(&id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.program_resume_inflight.remove(&id);
+            }
         }
     }
 
@@ -10843,6 +10905,7 @@ impl App {
             Option<(crate::terminal::program_resume::ProcessIdentity, u16)>,
         )>,
     ) -> bool {
+        self.complete_resume_observation(id);
         if !self.config.session.program_resume {
             return false;
         }
@@ -10997,6 +11060,8 @@ impl App {
         self.backend_non_restorable.remove(&id);
         self.automation_worker_panes.remove(&id);
         self.program_resume_retry.remove(&id);
+        self.program_resume_inflight.remove(&id);
+        self.pending_native_resume.remove(&id);
         if let Some(pane) = self.panes.get(&id) {
             if let Ok(mut resume) = pane.resume().lock() {
                 for path in resume.take_cleanup() {
@@ -14545,10 +14610,21 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let frame = format!("\x1b]7577;{body}:mac={mac}\x07");
+        // The live shell reader shares the original flag and can set it again
+        // between `send` and this assertion. Observe a flag the reader does
+        // not own so the clear is deterministic.
+        app.panes
+            .get_mut(&id)
+            .unwrap()
+            .isolate_output_pending_for_test();
         app.panes[&id].mark_data_pending_for_test();
+        assert!(app.panes[&id].has_data_pending());
         assert!(app.panes[&id].ingest_resume_for_test(frame.as_bytes()));
         app.panes[&id].send(b"typed\n");
-        assert!(!app.panes[&id].has_data_pending());
+        assert!(
+            !app.panes[&id].has_data_pending(),
+            "send clears output coalescing without dropping the resume wake"
+        );
         app.rearm_pty_notify();
         assert!(
             app.panes[&id]
@@ -14584,6 +14660,25 @@ mod tests {
             .lock()
             .unwrap()
             .install_private(record);
+        let token = app.panes[&id].resume().lock().unwrap().token().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let body = format!("pid=9:time={now}:argv=bnZpbQ==");
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.update(b":");
+        hasher.update(token.as_bytes());
+        let mac = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let frame = format!("\x1b]7577;{body}:mac={mac}\x07");
+        assert!(app.panes[&id].ingest_resume_for_test(frame.as_bytes()));
+        let epoch = app.panes[&id].resume().lock().unwrap().epoch();
         app.panes.get_mut(&id).unwrap().command = "missing-program".into();
         app.status.get_mut(&id).unwrap().agent = "missing-program".into();
         app.handle_event(crate::event::AppEvent::PtyReady {
@@ -14593,8 +14688,114 @@ mod tests {
             used_fallback: true,
         });
         assert!(app.panes[&id].resume().lock().unwrap().command().is_none());
+        assert_eq!(
+            app.panes[&id].resume().lock().unwrap().epoch(),
+            epoch,
+            "fallback must not invalidate an in-flight report"
+        );
+        let still_queued = app.panes[&id].resume().lock().unwrap().take_pending().len();
+        let submitted = app.program_resume_inflight.get(&id).copied().unwrap_or(0);
+        assert!(
+            still_queued + usize::from(submitted) >= 1,
+            "fallback keeps the new root's report queued or in flight, not discarded"
+        );
         assert_eq!(app.panes[&id].command, "sh");
         assert_eq!(app.status[&id].agent, "sh");
+    }
+
+    #[test]
+    fn unresolved_resume_observation_fails_closed_for_that_pane_only() {
+        let _env = crate::persist::test_env("resume-fail-closed");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let affected = app.layout().focus;
+        let other_id = crate::ids::PaneId::alloc();
+        let other = crate::terminal::pty::Pane::spawn_restored(
+            other_id,
+            80,
+            24,
+            std::env::temp_dir(),
+            &[],
+            app.app_tx.clone(),
+            None,
+            "/bin/sh",
+            500,
+            crate::terminal::appearance::PaneAppearance::default(),
+        );
+        let record = |owner| crate::terminal::program_resume::PrivateResume {
+            argv: vec!["nvim".into(), "secret".into()],
+            reported_cwd: Some(std::env::temp_dir()),
+            owner_cwd: Some(std::env::temp_dir()),
+            owner,
+            start: "start".into(),
+            user: "user".into(),
+            reported_at: 10,
+            direct: true,
+            depth: 0,
+        };
+        app.panes[&affected]
+            .resume()
+            .lock()
+            .unwrap()
+            .install_private(record(4));
+        other.resume().lock().unwrap().install_private(record(5));
+        app.panes.insert(other_id, other);
+        app.fail_closed_unresolved_resume();
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_some(),
+            "a resolved hint is saved"
+        );
+        assert!(app.panes[&other_id]
+            .resume()
+            .lock()
+            .unwrap()
+            .command()
+            .is_some());
+        app.program_resume_inflight.insert(affected, 1);
+        app.fail_closed_unresolved_resume();
+        assert!(
+            app.panes[&affected]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_none(),
+            "an observation that did not finish is not saved"
+        );
+        assert!(
+            app.panes[&other_id]
+                .resume()
+                .lock()
+                .unwrap()
+                .command()
+                .is_some(),
+            "another pane's hint is unaffected"
+        );
+        assert!(app.program_resume_inflight.is_empty());
+    }
+
+    #[test]
+    fn shutdown_snapshot_keeps_spawn_results() {
+        let id = crate::ids::PaneId::alloc();
+        assert!(crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyExit(id)
+        ));
+        assert!(crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyReady {
+                id,
+                cwd: std::env::temp_dir(),
+                launched_command: Some("sh".into()),
+                used_fallback: true,
+            }
+        ));
+        assert!(!crate::event::settles_before_snapshot(
+            &crate::event::AppEvent::PtyData(id)
+        ));
     }
 
     #[test]

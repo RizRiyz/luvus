@@ -48,6 +48,15 @@ impl ProcScan {
     }
 }
 
+/// Lifecycle results that can change the snapshot taken at shutdown.
+/// Other queued events are dropped: the process is already leaving.
+pub(crate) fn settles_before_snapshot(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::IoCompleted(_) | AppEvent::PtyReady { .. } | AppEvent::PtyExit(_)
+    )
+}
+
 pub enum AppEvent {
     IoCompleted(crate::app::io_jobs::Completion),
     Key(KeyEvent),

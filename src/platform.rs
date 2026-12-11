@@ -728,11 +728,7 @@ pub fn process_is_within(root: u32, pid: u32) -> Option<bool> {
     }
     #[cfg(windows)]
     {
-        Some(
-            windows::process_tree(root)
-                .iter()
-                .any(|info| info.pid == pid),
-        )
+        Some(process_tree(root).iter().any(|info| info.pid == pid))
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -1345,7 +1341,7 @@ fn ps_table() -> Option<PsTable> {
     if let Some(t) = proc_fs_table() {
         return Some(t);
     }
-    ps_command_table()
+    ps_command_table("pid=,ppid=,args=")
 }
 
 /// Walk `/proc/<pid>/{stat,cmdline}` into the process table. `None` only if
@@ -1419,10 +1415,10 @@ fn parse_ps_command_line(line: &str) -> Option<(u32, u32, &str)> {
 }
 
 #[cfg(unix)]
-fn ps_command_table() -> Option<PsTable> {
+fn ps_command_table(columns: &str) -> Option<PsTable> {
     use std::collections::HashMap;
     let out = match std::process::Command::new("ps")
-        .args(["-Ao", "pid=,ppid=,args="])
+        .args(["-Ao", columns])
         .output()
     {
         Ok(o) if o.status.success() => o.stdout,
@@ -1548,9 +1544,20 @@ pub fn descendant_commands(roots: &[u32]) -> Option<ProcessCommands> {
 /// one bounded platform process snapshot and walks the result. Empty on
 /// unsupported platforms, and on any failure — the caller degrades to showing
 /// just the pane's own command.
-#[cfg(unix)]
 pub fn process_tree(root: u32) -> Vec<ProcInfo> {
-    let Some((cmd, children)) = ps_table() else {
+    inspect_process_tree(root, false)
+}
+
+/// Private restored panes request only executable names from the OS. This
+/// also covers descendants which quote, split or otherwise transform argv.
+#[cfg(unix)]
+pub fn inspect_process_tree(root: u32, names_only: bool) -> Vec<ProcInfo> {
+    let table = if names_only {
+        ps_command_table("pid=,ppid=,comm=")
+    } else {
+        ps_table()
+    };
+    let Some((cmd, children)) = table else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1579,12 +1586,12 @@ pub fn process_tree(root: u32) -> Vec<ProcInfo> {
 }
 
 #[cfg(windows)]
-pub fn process_tree(root: u32) -> Vec<ProcInfo> {
-    windows::process_tree(root)
+pub fn inspect_process_tree(root: u32, names_only: bool) -> Vec<ProcInfo> {
+    windows::inspect_process_tree(root, names_only)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn process_tree(_root: u32) -> Vec<ProcInfo> {
+pub fn inspect_process_tree(_root: u32, _names_only: bool) -> Vec<ProcInfo> {
     Vec::new()
 }
 

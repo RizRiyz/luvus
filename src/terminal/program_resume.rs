@@ -194,9 +194,12 @@ struct OwnerRecord {
     latest: u64,
     command: Option<ResumeCommand>,
     expires_at: Option<std::time::Instant>,
-    /// Restored foreground job. Liveness follows the shell's descendants,
-    /// not this record's pre-restart pid.
+    /// Restored foreground job. Liveness follows the launcher marker, not
+    /// unrelated shell children or this record's pre-restart pid.
     foreground: bool,
+    /// Confirmed "job gone" observations. One miss must not start the exit
+    /// grace: the next scan can be delayed by the scan interval itself.
+    foreground_misses: u8,
 }
 
 #[derive(Clone)]
@@ -223,6 +226,8 @@ pub(crate) struct ProgramResume {
     /// Restored hints stay until a live report replaces them. Their old pid
     /// is already gone and must not expire the hint.
     frozen: bool,
+    // A restored process can retain its original argv after replacing or clearing its hint.
+    hide_process_arguments: bool,
     /// Private marker file tracking the restored foreground launcher's
     /// startup and exit.
     foreground_marker: Option<PathBuf>,
@@ -254,6 +259,7 @@ impl ProgramResume {
             epoch: 0,
             cleanup: Vec::new(),
             frozen: false,
+            hide_process_arguments: false,
             foreground_marker: None,
             foreground_root: None,
         }
@@ -273,6 +279,10 @@ impl ProgramResume {
             .and_then(|record| record.command.as_ref())
     }
 
+    pub(crate) fn hide_process_arguments(&self) -> bool {
+        self.hide_process_arguments
+    }
+
     pub(crate) fn restore(private: Option<PrivateResume>) -> Self {
         let mut state = Self::new();
         if let Some(command) = private.and_then(ResumeCommand::from_private) {
@@ -284,10 +294,12 @@ impl ProgramResume {
                     command: Some(command),
                     expires_at: None,
                     foreground: false,
+                    foreground_misses: 0,
                 },
             );
             state.selected = Some(owner);
             state.frozen = true;
+            state.hide_process_arguments = true;
         }
         state
     }
@@ -332,7 +344,33 @@ impl ProgramResume {
         self.frozen = false;
         self.foreground_marker = None;
         self.foreground_root = None;
+        // An unterminated OSC body must not complete after resume is enabled
+        // again. Complete reports that arrive later still parse normally.
+        self.stream = Stream::default();
         self.epoch = self.epoch.wrapping_add(1);
+        cleanup
+    }
+
+    /// Drop only the restored hint that failed to spawn, plus its staging
+    /// files. Pending and in-flight reports from the fallback root stay
+    /// valid, and a command already replaced by a newer report stays applied.
+    pub(crate) fn discard_failed_restore(&mut self) -> Vec<PathBuf> {
+        self.hide_process_arguments = false;
+        let mut cleanup = std::mem::take(&mut self.cleanup);
+        if let Some(marker) = self.foreground_marker.take() {
+            cleanup.push(marker);
+        }
+        self.foreground_root = None;
+        if self.frozen {
+            self.owners.clear();
+            self.selected = None;
+            self.frozen = false;
+        } else {
+            for record in self.owners.values_mut() {
+                record.foreground = false;
+                record.foreground_misses = 0;
+            }
+        }
         cleanup
     }
 
@@ -553,6 +591,7 @@ impl ProgramResume {
                 }),
                 expires_at: None,
                 foreground: false,
+                foreground_misses: 0,
             },
         );
         self.reselect();
@@ -568,6 +607,7 @@ impl ProgramResume {
                 command: None,
                 expires_at: Some(std::time::Instant::now() + tombstone_ttl(time)),
                 foreground: false,
+                foreground_misses: 0,
             },
         );
         self.reselect();
@@ -599,7 +639,7 @@ impl ProgramResume {
         used_fallback: bool,
     ) -> Vec<PathBuf> {
         if used_fallback {
-            return self.clear_reports();
+            return self.discard_failed_restore();
         }
         if !self.frozen || root == 0 || root_start.is_empty() {
             return Vec::new();
@@ -647,8 +687,11 @@ impl ProgramResume {
             .then_some((root, start, marker))
     }
 
-    /// `alive` means the shell still has a descendant running the foreground
-    /// job. The exit grace starts only after that job is gone.
+    /// `alive` means the launcher marker still names a live job, or startup
+    /// has not finished. A single confirmed miss does not start the exit
+    /// grace: the confirming scan can arrive after this grace window when
+    /// the process snapshot itself is late. Callers omit uncertain reads
+    /// instead of passing `false`.
     pub(crate) fn note_foreground(&mut self, alive: bool, now: std::time::Instant) -> bool {
         if self.foreground_root.is_none() {
             return false;
@@ -660,17 +703,19 @@ impl ProgramResume {
         else {
             return false;
         };
-        match (record.expires_at, alive) {
-            (Some(_), true) => {
-                record.expires_at = None;
-                true
-            }
-            (None, false) => {
-                record.expires_at = Some(now + EXIT_GRACE);
-                true
-            }
-            _ => false,
+        if alive {
+            record.foreground_misses = 0;
+            return record.expires_at.take().is_some();
         }
+        if record.expires_at.is_some() {
+            return false;
+        }
+        record.foreground_misses = record.foreground_misses.saturating_add(1);
+        if record.foreground_misses < 2 {
+            return false;
+        }
+        record.expires_at = Some(now + EXIT_GRACE);
+        true
     }
 
     pub(crate) fn live_owners(&self) -> Vec<(u32, String)> {
@@ -1156,13 +1201,11 @@ pub(crate) fn launch_plan(record: &PrivateResume, pane_cwd: &Path) -> Option<Res
         return None;
     }
     let cwd = match command.reported_cwd.as_deref() {
-        Some(reported) if !reported.is_dir() => return None,
-        Some(reported) => command
-            .owner_cwd
-            .clone()
-            .filter(|path| path.is_dir())
-            .or_else(|| pane_cwd.is_dir().then(|| pane_cwd.to_path_buf()))
-            .unwrap_or_else(|| reported.to_path_buf()),
+        // An explicit directory wins for both direct and foreground launches.
+        // A missing explicit directory fails closed rather than running the
+        // command in the owner or pane directory.
+        Some(reported) if reported.is_dir() => reported.to_path_buf(),
+        Some(_) => return None,
         None => command
             .owner_cwd
             .clone()
@@ -1181,16 +1224,25 @@ pub(crate) fn launch_plan(record: &PrivateResume, pane_cwd: &Path) -> Option<Res
 /// Prepare a foreground resume for a supported interactive shell. Unsupported
 /// shells and any failure to create an owner-only argv file return `None`,
 /// which launches an ordinary shell and never types the secret arguments.
-pub(crate) fn foreground_resume(shell: &str, argv: &[String]) -> Option<ForegroundResume> {
+pub(crate) fn foreground_resume(
+    shell: &str,
+    argv: &[String],
+    cwd: &Path,
+) -> Option<ForegroundResume> {
     if argv.is_empty() {
         return None;
     }
     let dir = crate::persist::session_dir();
     crate::persist::ensure_private_dir(&dir);
-    foreground_resume_in(&dir, shell, argv)
+    foreground_resume_in(&dir, shell, argv, cwd)
 }
 
-fn foreground_resume_in(dir: &Path, shell: &str, argv: &[String]) -> Option<ForegroundResume> {
+fn foreground_resume_in(
+    dir: &Path,
+    shell: &str,
+    argv: &[String],
+    cwd: &Path,
+) -> Option<ForegroundResume> {
     let kind = shell_kind(shell)?;
     let argv_path = private_nonce_path(dir, "argv")?;
     let live_path = private_nonce_path(dir, "live")?;
@@ -1205,14 +1257,14 @@ fn foreground_resume_in(dir: &Path, shell: &str, argv: &[String]) -> Option<Fore
                 shell.to_string(),
                 "-NoExit".to_string(),
                 "-Command".to_string(),
-                powershell_command(&argv_path, &live_path),
+                powershell_command(&argv_path, &live_path, cwd),
             ],
             extra_env: Vec::new(),
             cleanup: cleanup.clone(),
             live_path,
         }),
         ShellKind::Fish | ShellKind::Bash | ShellKind::Zsh | ShellKind::Env => {
-            posix_script_launch(dir, shell, kind, &argv_path, &live_path, &mut cleanup)
+            posix_script_launch(dir, shell, kind, &argv_path, &live_path, cwd, &mut cleanup)
         }
     };
     if prepared.is_none() {
@@ -1227,11 +1279,12 @@ fn posix_script_launch(
     kind: ShellKind,
     argv_path: &Path,
     live_path: &Path,
+    cwd: &Path,
     cleanup: &mut Vec<PathBuf>,
 ) -> Option<ForegroundResume> {
     let script_path = private_nonce_path(dir, "sh")?;
     cleanup.push(script_path.clone());
-    let script = posix_launcher(argv_path, &script_path, live_path);
+    let script = posix_launcher(argv_path, &script_path, live_path, cwd);
     if !write_secret(&script_path, script.as_bytes()) {
         return None;
     }
@@ -1334,10 +1387,71 @@ fn bash_rcfile(rcfile: &Path, script_quoted: &str) -> String {
 
 fn env_launcher(env_file: &Path, script_quoted: &str) -> String {
     let env_file = shell_quote(&env_file.display().to_string());
+    // Parameter-expand the user's original ENV (`${HOME}/profile`) the way an
+    // interactive POSIX shell does. The expander accepts only `$NAME` and
+    // `${NAME}` and copies every other character, including command
+    // substitution, as literal text. Resume report fields never reach it.
     format!(
-        "rm -f {env_file}\nif [ -n \"${{LUVUS_ORIG_ENV-}}\" ] && [ -f \"$LUVUS_ORIG_ENV\" ]; then\n  . \"$LUVUS_ORIG_ENV\"\nfi\nif [ -n \"${{LUVUS_ORIG_ENV+x}}\" ]; then\n  ENV=\"$LUVUS_ORIG_ENV\"\n  export ENV\nelse\n  unset ENV\nfi\nunset LUVUS_ORIG_ENV\n/bin/sh {script_quoted}\n"
+        "{ENV_EXPANDER}\nrm -f {env_file}\nif [ -n \"${{LUVUS_ORIG_ENV+x}}\" ]; then\n  luvus_env_path=$(luvus_expand_env \"$LUVUS_ORIG_ENV\")\n  if [ -n \"$luvus_env_path\" ] && [ -f \"$luvus_env_path\" ]; then\n    . \"$luvus_env_path\"\n  fi\n  ENV=$LUVUS_ORIG_ENV\n  export ENV\n  unset luvus_env_path\nelse\n  unset ENV\nfi\nunset LUVUS_ORIG_ENV\nunset -f luvus_expand_env\n/bin/sh {script_quoted}\n"
     )
 }
+
+const ENV_EXPANDER: &str = r#"luvus_expand_env() {
+  _in=$1
+  _out=
+  while [ -n "$_in" ]; do
+    case $_in in
+      '${'[A-Za-z_]*'}'*)
+        _name=${_in#\$\{}
+        _name=${_name%%\}*}
+        case $_name in
+          *[!A-Za-z0-9_]*)
+            _out="$_out$_in"
+            _in=
+            ;;
+          *)
+            eval "_val=\${$_name-}"
+            _out="$_out$_val"
+            _in=${_in#\$\{$_name\}}
+            ;;
+        esac
+        ;;
+      '$'[A-Za-z_]*)
+        _rest=${_in#\$}
+        _name=
+        while [ -n "$_rest" ]; do
+          _c=${_rest%"${_rest#?}"}
+          case $_c in
+            [A-Za-z0-9_])
+              _name=$_name$_c
+              _rest=${_rest#?}
+              ;;
+            *)
+              break
+              ;;
+          esac
+        done
+        eval "_val=\${$_name-}"
+        _out="$_out$_val"
+        _in=$_rest
+        ;;
+      '`'*)
+        _out="$_out$_in"
+        _in=
+        ;;
+      '$('*)
+        _out="$_out$_in"
+        _in=
+        ;;
+      *)
+        _c=${_in%"${_in#?}"}
+        _out="$_out$_c"
+        _in=${_in#?}
+        ;;
+    esac
+  done
+  printf '%s' "$_out"
+}"#;
 
 fn write_zsh_startup(zdot: &Path, script_quoted: &str) -> bool {
     let private_dir = shell_quote(&zdot.display().to_string());
@@ -1399,22 +1513,25 @@ fn create_private_dir(path: &Path) -> bool {
     }
 }
 
-fn posix_launcher(argv_file: &Path, script_file: &Path, live_file: &Path) -> String {
+fn posix_launcher(argv_file: &Path, script_file: &Path, live_file: &Path, cwd: &Path) -> String {
     let argv_file = shell_quote(&argv_file.display().to_string());
     let script_file = shell_quote(&script_file.display().to_string());
     let live_file = shell_quote(&live_file.display().to_string());
+    let cwd = shell_quote(&cwd.display().to_string());
     let trap_cmd = shell_quote(&format!("rm -f {live_file}"));
     // Open the argv bytes on fd 9, unlink the argv/script files, record this
     // launcher's pid in the private live marker, then run xargs once from fd 9.
     // The live marker is removed on EXIT so liveness tracks this job rather
-    // than unrelated shell children or slow startup files.
+    // than unrelated shell children or slow startup files. The selected
+    // directory is restored after the user's startup files; a missing
+    // directory deletes the staged argv and returns to the shell.
     let once = if cfg!(target_os = "macos") {
         format!("-n {MAX_ARGS}")
     } else {
         format!("-n {MAX_ARGS} -x")
     };
     format!(
-        "#!/bin/sh\ntrap {trap_cmd} EXIT\n[ -f {live_file} ] && printf '%s\\n' \"$$\" > {live_file}\nexec 9< {argv_file} || exit 1\nrm -f {argv_file} {script_file}\nxargs -0 {once} sh -c 'exec 9<&-; exec < /dev/tty; exec \"$0\" \"$@\"' <&9\n"
+        "#!/bin/sh\ntrap {trap_cmd} EXIT\nif ! cd {cwd}; then\n  rm -f {argv_file} {script_file}\n  exit 1\nfi\n[ -f {live_file} ] && printf '%s\\n' \"$$\" > {live_file}\nexec 9< {argv_file} || exit 1\nrm -f {argv_file} {script_file}\nxargs -0 {once} sh -c 'exec 9<&-; exec < /dev/tty; exec \"$0\" \"$@\"' <&9\n"
     )
 }
 
@@ -1425,7 +1542,7 @@ fn posix_launcher(argv_file: &Path, script_file: &Path, live_file: &Path) -> Str
 /// quoting on Windows PowerShell 5.1. `.cmd`/`.bat` shims run through
 /// `cmd.exe /d /s /c` only when every argument can be preserved literally
 /// without batch metacharacter expansion; otherwise the launch fails closed.
-fn powershell_command(argv_file: &Path, live_file: &Path) -> String {
+fn powershell_command(argv_file: &Path, live_file: &Path, cwd: &Path) -> String {
     POWERSHELL_COMMAND
         .replace(
             "@@ARGV@@",
@@ -1435,10 +1552,12 @@ fn powershell_command(argv_file: &Path, live_file: &Path) -> String {
             "@@LIVE@@",
             &powershell_literal(&live_file.display().to_string()),
         )
+        .replace("@@CWD@@", &powershell_literal(&cwd.display().to_string()))
 }
 
 const POWERSHELL_COMMAND: &str = r#"$argvFile = @@ARGV@@
 $liveFile = @@LIVE@@
+$resumeCwd = @@CWD@@
 function Quote-Win32Arg([string]$Arg) {
   if ($null -eq $Arg) { $Arg = '' }
   if ($Arg.Length -gt 0 -and $Arg -notmatch '[\s"]') { return $Arg }
@@ -1482,6 +1601,9 @@ try {
   if ($text.EndsWith([char]0)) { $text = $text.Substring(0, $text.Length - 1) }
   $resumeArgs = @($text.Split([char]0))
   if ($resumeArgs.Length -lt 1 -or [string]::IsNullOrEmpty([string]$resumeArgs[0])) { return }
+  if (-not [string]::IsNullOrEmpty($resumeCwd)) {
+    try { Set-Location -LiteralPath $resumeCwd -ErrorAction Stop } catch { return }
+  }
   $command = [string]$resumeArgs[0]
   $resolved = Get-Command -Name $command -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
   if ($null -ne $resolved -and $resolved.Source) { $command = [string]$resolved.Source }
@@ -1614,6 +1736,72 @@ fn write_secret(path: &Path, bytes: &[u8]) -> bool {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+const MARKER_READ_LIMIT: u64 = 64;
+
+/// Outcome of one bounded read of a foreground launcher marker.
+pub(crate) enum ForegroundMarker {
+    /// The launcher removed the marker. The job has ended.
+    Missing,
+    /// The file could not be proven to be a small regular marker. Do not
+    /// treat this as the job exiting.
+    Unknown,
+    /// The shell is still in startup and has not recorded a launcher pid.
+    Startup,
+    Pid(u32),
+}
+
+/// Read a launcher marker without following links or accepting an oversized
+/// or foreign file. A failed read is [`ForegroundMarker::Unknown`], not proof
+/// that the job exited.
+pub(crate) fn read_foreground_marker(path: &Path) -> ForegroundMarker {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ForegroundMarker::Missing
+        }
+        Err(_) => return ForegroundMarker::Unknown,
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= MARKER_READ_LIMIT)
+        || !crate::platform::opened_file_is_user_private(&file)
+    {
+        return ForegroundMarker::Unknown;
+    }
+    let mut bytes = Vec::new();
+    match file.take(MARKER_READ_LIMIT + 1).read_to_end(&mut bytes) {
+        Ok(n) if n <= MARKER_READ_LIMIT as usize => marker_text(&bytes),
+        _ => ForegroundMarker::Unknown,
+    }
+}
+
+fn marker_text(bytes: &[u8]) -> ForegroundMarker {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return ForegroundMarker::Unknown;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ForegroundMarker::Startup;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(pid) if pid != 0 => ForegroundMarker::Pid(pid),
+        _ => ForegroundMarker::Unknown,
+    }
 }
 
 fn powershell_literal(value: &str) -> String {
@@ -2052,6 +2240,17 @@ mod tests {
                 ResumeLaunchMode::Direct(argv) => assert_eq!(argv[0], "nvim"),
                 ResumeLaunchMode::Shell(_) => panic!("a root program launches directly"),
             }
+            let other = present.join("other");
+            std::fs::create_dir(&other).unwrap();
+            for direct in [false, true] {
+                let mut explicit = record(other.clone(), &user, direct);
+                explicit.owner_cwd = Some(present.clone());
+                let plan = launch_plan(&explicit, &present).unwrap();
+                assert_eq!(
+                    plan.cwd, other,
+                    "explicit cwd wins for direct={direct} even when owner and pane exist"
+                );
+            }
             let mut omitted = record(present.clone(), &user, false);
             omitted.reported_cwd = None;
             omitted.owner_cwd = Some(present.clone());
@@ -2074,7 +2273,7 @@ mod tests {
                 "root cannot launch a stored hint"
             );
         }
-        let _ = std::fs::remove_dir(&present);
+        let _ = std::fs::remove_dir_all(&present);
     }
 
     #[test]
@@ -2082,27 +2281,35 @@ mod tests {
         let argv_file = PathBuf::from("/tmp/resume dir/argv");
         let script_file = PathBuf::from("/tmp/resume dir/job.sh");
         let live_file = PathBuf::from("/tmp/resume dir/job.live");
-        let script = posix_launcher(&argv_file, &script_file, &live_file);
+        let cwd = PathBuf::from("/tmp/resume dir/work");
+        let script = posix_launcher(&argv_file, &script_file, &live_file, &cwd);
         assert!(script.contains("'/tmp/resume dir/argv'"));
         assert!(script.contains("'/tmp/resume dir/job.sh'"));
         assert!(script.contains("'/tmp/resume dir/job.live'"));
+        assert!(script.contains("'/tmp/resume dir/work'"));
         assert!(script.contains("trap 'rm -f '\\''/tmp/resume dir/job.live'\\''' EXIT"));
         let open = script.find("exec 9<").expect("argv fd");
-        let unlink = script.find("rm -f '/tmp/resume dir/argv'").expect("unlink");
+        let cd = script.find("cd '/tmp/resume dir/work'").expect("cwd");
+        let unlink = script[open..]
+            .find("rm -f '/tmp/resume dir/argv'")
+            .expect("unlink")
+            + open;
         let launch = script.find("xargs -0").expect("xargs");
-        assert!(open < unlink && unlink < launch);
+        assert!(cd < open && open < unlink && unlink < launch);
         assert!(script.contains("-n 64 "));
         assert!(script.contains("exec < /dev/tty"));
         assert!(script.contains("exec 9<&-"));
         assert!(script.contains("<&9"));
         assert!(!script.contains("secret arg"));
-        let powershell = powershell_command(&argv_file, &live_file);
+        let powershell = powershell_command(&argv_file, &live_file, &cwd);
+        let located = powershell.find("Set-Location -LiteralPath").unwrap();
+        assert!(powershell.contains("'/tmp/resume dir/work'"));
         let read = powershell.find("ReadAllBytes").unwrap();
         let remove = powershell
             .find("Remove-Item -LiteralPath $argvFile")
             .unwrap();
         let start = powershell.find("Process]::Start").unwrap();
-        assert!(read < remove && remove < start);
+        assert!(read < remove && remove < located && located < start);
         assert!(powershell.contains("ArgumentList"));
         assert!(powershell.contains("Quote-Win32Arg"));
         assert!(powershell.contains("Test-SafeBatchArg"));
@@ -2129,6 +2336,7 @@ mod tests {
             &dir,
             "powershell",
             &["nvim".into(), "secret arg".into(), String::new()],
+            &dir,
         )
         .expect("powershell can stage an argv file");
         assert_eq!(
@@ -2283,17 +2491,27 @@ mod tests {
         assert_eq!(state.command().unwrap().program_name(), "nvim");
         let now = std::time::Instant::now();
         assert!(!state.note_foreground(true, now));
-        assert!(state.note_foreground(false, now));
-        assert!(!state.tick(now + Duration::from_secs(1)));
-        assert!(state.command().is_some(), "the grace keeps the hint");
-        assert!(state.note_foreground(true, now + Duration::from_secs(1)));
+        assert!(
+            !state.note_foreground(false, now),
+            "one missed observation does not start the exit grace"
+        );
         assert!(!state.tick(now + EXIT_GRACE + Duration::from_secs(1)));
         assert!(
             state.command().is_some(),
-            "a returning descendant cancels the grace"
+            "a single miss cannot drop the hint even after the grace window"
         );
-        assert!(state.note_foreground(false, now + EXIT_GRACE + Duration::from_secs(1)));
-        assert!(state.tick(now + EXIT_GRACE + EXIT_GRACE + Duration::from_secs(2)));
+        assert!(state.note_foreground(false, now + EXIT_GRACE));
+        assert!(!state.tick(now + EXIT_GRACE + Duration::from_secs(1)));
+        assert!(state.command().is_some(), "the grace keeps the hint");
+        assert!(state.note_foreground(true, now + EXIT_GRACE + Duration::from_secs(1)));
+        assert!(!state.tick(now + EXIT_GRACE + EXIT_GRACE + Duration::from_secs(2)));
+        assert!(
+            state.command().is_some(),
+            "a later alive observation cancels the grace and the miss count"
+        );
+        assert!(!state.note_foreground(false, now + EXIT_GRACE + EXIT_GRACE));
+        assert!(state.note_foreground(false, now + EXIT_GRACE + EXIT_GRACE));
+        assert!(state.tick(now + EXIT_GRACE + EXIT_GRACE + EXIT_GRACE + Duration::from_secs(2)));
         assert!(state.command().is_none());
         assert!(state.foreground_watch().is_none());
     }
@@ -2318,6 +2536,141 @@ mod tests {
         assert_eq!(std::fs::read(&keep).unwrap(), b"{}");
         let _ = std::fs::remove_file(&keep);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn fallback_keeps_pending_reports_and_an_applied_successor() {
+        let record = PrivateResume {
+            argv: vec!["nvim".into(), "secret".into()],
+            reported_cwd: Some(observed_dir()),
+            owner_cwd: Some(observed_dir()),
+            owner: 4,
+            start: "old".into(),
+            user: "user".into(),
+            reported_at: TIME,
+            direct: true,
+            depth: 0,
+        };
+        let mut frozen = ProgramResume::restore(Some(record.clone()));
+        frozen.token = ResumeToken::from_known(TOKEN);
+        let body = format!("pid=9:time={TIME}:argv=bnZpbQ==");
+        let body = format!("{body}:mac={}", mac_for_test(&body));
+        frozen.ingest_at(&frame(&body), TIME);
+        let epoch = frozen.epoch();
+        assert!(frozen.discard_failed_restore().is_empty());
+        assert!(
+            frozen.command().is_none(),
+            "the failed restore hint is gone"
+        );
+        assert_eq!(frozen.epoch(), epoch, "in-flight observations stay valid");
+        assert_eq!(frozen.take_pending().len(), 1);
+
+        let mut replaced = ProgramResume::restore(Some(record));
+        replaced.token = ResumeToken::from_known(TOKEN);
+        let report = Report {
+            pid: 12,
+            time: TIME,
+            action: Some(ReportAction::Command {
+                argv: vec!["lazygit".into()],
+                cwd: None,
+            }),
+        };
+        assert!(replaced.apply_observed_at(
+            report,
+            Some(ProcessIdentity {
+                start: "new".into(),
+                user: "user".into(),
+                cwd: Some(observed_dir()),
+                direct: false,
+            }),
+            Some(1),
+            TIME,
+        ));
+        replaced.ingest_at(&frame(&body), TIME);
+        let epoch = replaced.epoch();
+        assert!(replaced.discard_failed_restore().is_empty());
+        assert_eq!(replaced.command().unwrap().program_name(), "lazygit");
+        assert_eq!(replaced.epoch(), epoch);
+        assert_eq!(replaced.take_pending().len(), 1);
+    }
+
+    #[test]
+    fn clear_reports_drops_a_partial_osc_frame() {
+        let mut state = ProgramResume::new();
+        state.token = ResumeToken::from_known(TOKEN);
+        let body = format!("pid=9:time={TIME}:argv=bnZpbQ==");
+        let body = format!("{body}:mac={}", mac_for_test(&body));
+        let bytes = frame(&body);
+        state.ingest_at(&bytes[..bytes.len() - 2], TIME);
+        assert!(state.take_pending().is_empty());
+        let _ = state.clear_reports();
+        state.ingest_at(b"\x1b\\", TIME);
+        assert!(
+            state.take_pending().is_empty(),
+            "a BEL after disable must not finish the old body"
+        );
+        state.ingest_at(&bytes, TIME);
+        assert_eq!(state.take_pending().len(), 1);
+    }
+
+    #[test]
+    fn hiding_restored_arguments_outlives_the_saved_hint() {
+        let private = feed(NVIM, TIME).command().unwrap().to_private();
+        let mut state = ProgramResume::restore(Some(private));
+        assert!(state.hide_process_arguments());
+        state.clear_reports();
+        assert!(state.hide_process_arguments());
+        state.discard_failed_restore();
+        assert!(!state.hide_process_arguments());
+    }
+
+    #[test]
+    fn foreground_marker_reads_are_bounded_and_do_not_follow_links() {
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-resume-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("job.live");
+        crate::platform::create_private_file(&marker).unwrap();
+        assert!(matches!(
+            read_foreground_marker(&marker),
+            ForegroundMarker::Startup
+        ));
+        std::fs::write(&marker, b"42\n").unwrap();
+        assert!(matches!(
+            read_foreground_marker(&marker),
+            ForegroundMarker::Pid(42)
+        ));
+        std::fs::write(&marker, vec![b'1'; 80]).unwrap();
+        assert!(matches!(
+            read_foreground_marker(&marker),
+            ForegroundMarker::Unknown
+        ));
+        assert!(matches!(
+            read_foreground_marker(&dir.join("missing.live")),
+            ForegroundMarker::Missing
+        ));
+        let nested = dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(matches!(
+            read_foreground_marker(&nested),
+            ForegroundMarker::Unknown
+        ));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.live");
+            std::os::unix::fs::symlink(&marker, &link).unwrap();
+            assert!(matches!(
+                read_foreground_marker(&link),
+                ForegroundMarker::Unknown
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -2353,7 +2706,7 @@ mod tests {
                 continue;
             }
             let _ = std::fs::remove_file(&marker);
-            let prepared = foreground_resume_in(&dir, shell, &argv)
+            let prepared = foreground_resume_in(&dir, shell, &argv, &dir)
                 .unwrap_or_else(|| panic!("{shell} can stage a foreground job"));
             let command_line = prepared.argv.join(" ");
             assert!(
@@ -2511,7 +2864,7 @@ mod tests {
             "sh".to_string(),
             job_marker.display().to_string(),
         ];
-        let prepared = foreground_resume_in(&dir, "/bin/zsh", &argv).expect("zsh foreground");
+        let prepared = foreground_resume_in(&dir, "/bin/zsh", &argv, &dir).expect("zsh foreground");
         let mut env = prepared.extra_env.clone();
         env.push(("HOME".to_string(), home.display().to_string()));
         if let Some(origin) = env.iter_mut().find(|(key, _)| key == "LUVUS_ORIG_ZDOTDIR") {
@@ -2529,6 +2882,143 @@ mod tests {
             !old_rc_ran.exists(),
             "old ZDOTDIR/.zshrc must not run after .zshenv unsets ZDOTDIR"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_job_returns_to_the_selected_directory_after_profile_chdir() {
+        let shell = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file());
+        let Some(shell) = shell else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-resume-cwd-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let home = dir.join("home");
+        let work = dir.join("work");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let profile = format!("cd {}\n", shell_quote(&elsewhere.display().to_string()));
+        std::fs::write(home.join(".bashrc"), &profile).unwrap();
+        let env_profile = dir.join("profile");
+        std::fs::write(&env_profile, &profile).unwrap();
+        let marker = dir.join("pwd");
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "pwd > \"$1\"".to_string(),
+            "sh".to_string(),
+            marker.display().to_string(),
+        ];
+        let prepared = foreground_resume_in(&dir, shell, &argv, &work).expect("stage");
+        let mut env = prepared.extra_env.clone();
+        env.push(("HOME".to_string(), home.display().to_string()));
+        if shell.ends_with("/sh") {
+            env.push((
+                "LUVUS_ORIG_ENV".to_string(),
+                env_profile.display().to_string(),
+            ));
+        }
+        assert!(
+            pty_launch(&prepared.argv, &env, b"\n", &marker, &prepared.cleanup),
+            "{shell} should run the job"
+        );
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            recorded.trim(),
+            work.display().to_string(),
+            "{shell} ran the job outside the selected directory"
+        );
+
+        let missing = dir.join("gone");
+        std::fs::create_dir(&missing).unwrap();
+        let skipped = dir.join("skipped");
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "pwd > \"$1\"".to_string(),
+            "sh".to_string(),
+            skipped.display().to_string(),
+        ];
+        let prepared = foreground_resume_in(&dir, shell, &argv, &missing).expect("stage missing");
+        std::fs::remove_dir(&missing).unwrap();
+        assert!(
+            !pty_launch(&prepared.argv, &env, b"\n", &skipped, &prepared.cleanup),
+            "a missing directory must not run the command elsewhere"
+        );
+        assert!(!skipped.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_shell_expands_parameters_without_executing_substitutions() {
+        if !Path::new("/bin/sh").is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-resume-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let sourced = dir.join("sourced");
+        std::fs::write(
+            home.join("profile"),
+            format!(
+                "printf ok > {}\n",
+                shell_quote(&sourced.display().to_string())
+            ),
+        )
+        .unwrap();
+        let marker = dir.join("job");
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf ok > \"$1\"".to_string(),
+            "sh".to_string(),
+            marker.display().to_string(),
+        ];
+        let prepared = foreground_resume_in(&dir, "/bin/sh", &argv, &dir).expect("stage");
+        let mut env = prepared.extra_env;
+        env.push(("HOME".to_string(), home.display().to_string()));
+        env.push(("LUVUS_ORIG_ENV".to_string(), "${HOME}/profile".into()));
+        assert!(
+            pty_launch(&prepared.argv, &env, b"", &marker, &prepared.cleanup),
+            "expandable ENV should still reach the foreground job"
+        );
+        assert!(sourced.is_file(), "${{HOME}}/profile was not sourced");
+
+        let bad = dir.join("bad");
+        let prepared = foreground_resume_in(&dir, "/bin/sh", &argv, &dir).expect("stage unsafe");
+        let mut env = prepared.extra_env;
+        env.push(("HOME".to_string(), home.display().to_string()));
+        env.push((
+            "LUVUS_ORIG_ENV".to_string(),
+            format!("$(touch {})", bad.display()),
+        ));
+        let _ = pty_launch(
+            &prepared.argv,
+            &env,
+            b"",
+            &dir.join("unused"),
+            &prepared.cleanup,
+        );
+        assert!(!bad.exists(), "ENV command substitution must not run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2565,6 +3055,7 @@ mod tests {
                 "two words".into(),
                 String::new(),
             ],
+            &dir,
         )
         .expect("stage batch resume");
         let status = std::process::Command::new("powershell")
@@ -2585,6 +3076,7 @@ mod tests {
                 shim.display().to_string(),
                 format!("\" & echo bad > \"{}\"", injected.display()),
             ],
+            &dir,
         )
         .expect("stage unsafe batch resume");
         let status = std::process::Command::new("powershell")

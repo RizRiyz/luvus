@@ -1559,6 +1559,9 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
 
     // Advertise the socket before spawning panes so they inherit LUVUS_SOCKET_PATH.
     ipc::api::set_socket_path(sock.clone());
+    // This process owns the session directory. Remove staging files from a
+    // previous crash before restore can launch anything they name.
+    crate::terminal::program_resume::remove_staged_resume_files(&state_dir);
     let mut app = match App::restore_or_new(cols, rows, tx.clone()) {
         Ok(app) => app,
         Err(err) => {
@@ -1700,12 +1703,9 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     }
 
     let detached = app.detach_requested;
-    while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, AppEvent::IoCompleted(_) | AppEvent::PtyReady { .. }) {
-            app.handle_event(ev);
-        }
-    }
-    app.finish_session_persistence();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    app.settle_shutdown_for_snapshot(&rx, deadline);
+    app.finish_session_persistence_within(deadline.saturating_duration_since(Instant::now()));
     Ok(detached)
 }
 
