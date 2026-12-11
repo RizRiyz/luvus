@@ -234,6 +234,11 @@ pub(crate) struct ProgramResume {
     /// Shell root and launcher marker of a restored foreground job, with that
     /// shell's start marker. `None` for direct resumes and ordinary reports.
     foreground_root: Option<(u32, String, PathBuf)>,
+    /// Command identities that may already be in `session.json`. The restored
+    /// record keeps its original owner and start time; adopt and later reports
+    /// add the identities an in-flight snapshot could still write. Pane ids are
+    /// not stable across restart, so retirement is keyed by these records.
+    snapshot_identities: Vec<PrivateResume>,
 }
 
 impl fmt::Debug for ProgramResume {
@@ -262,7 +267,31 @@ impl ProgramResume {
             hide_process_arguments: false,
             foreground_marker: None,
             foreground_root: None,
+            snapshot_identities: Vec::new(),
         }
+    }
+
+    /// Records whose on-disk copies must be retired with this pane. The oldest
+    /// restored identity is kept so a snapshot from before adopt still matches.
+    pub(crate) fn snapshot_identities(&self) -> Vec<PrivateResume> {
+        self.snapshot_identities.clone()
+    }
+
+    fn remember_snapshot_identity(&mut self, command: &ResumeCommand) {
+        const LIMIT: usize = 16;
+        let record = command.to_private();
+        if self
+            .snapshot_identities
+            .iter()
+            .any(|saved| saved == &record)
+        {
+            return;
+        }
+        if self.snapshot_identities.len() >= LIMIT {
+            // Drop the second-oldest. Index 0 may be the pre-restart snapshot.
+            self.snapshot_identities.remove(1);
+        }
+        self.snapshot_identities.push(record);
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -300,6 +329,9 @@ impl ProgramResume {
             state.selected = Some(owner);
             state.frozen = true;
             state.hide_process_arguments = true;
+            if let Some(command) = state.command().cloned() {
+                state.remember_snapshot_identity(&command);
+            }
         }
         state
     }
@@ -521,6 +553,31 @@ impl ProgramResume {
         let _ = self.apply_observed_at(report, process, rank, now);
     }
 
+    /// Whether applying `report` would remove a command. Mirrors the gates in
+    /// [`Self::apply_observed_at`] so a clear that will be rejected is not
+    /// retired from disk.
+    pub(crate) fn retires_command(
+        &self,
+        report: &Report,
+        process: Option<&ProcessIdentity>,
+        now: u64,
+    ) -> bool {
+        if now.abs_diff(report.time) > CLOCK_SKEW {
+            return false;
+        }
+        let previous_time = self.owners.get(&report.pid).map(|record| record.latest);
+        if previous_time.is_some_and(|latest| report.time < latest) {
+            return false;
+        }
+        let Some(process) = process else {
+            return false;
+        };
+        if process.start.is_empty() || process.user.is_empty() {
+            return false;
+        }
+        matches!(report.action, None | Some(ReportAction::Clear))
+    }
+
     pub(crate) fn apply_observed(
         &mut self,
         report: Report,
@@ -595,6 +652,9 @@ impl ProgramResume {
             },
         );
         self.reselect();
+        if let Some(command) = self.command().cloned() {
+            self.remember_snapshot_identity(&command);
+        }
         true
     }
 
@@ -667,6 +727,9 @@ impl ProgramResume {
             self.foreground_root = None;
             self.foreground_marker = None;
             self.frozen = false;
+            if let Some(command) = self.command().cloned() {
+                self.remember_snapshot_identity(&command);
+            }
         } else if let Some(record) = self.owners.get_mut(&owner) {
             record.foreground = true;
             record.expires_at = None;
@@ -1531,7 +1594,7 @@ fn posix_launcher(argv_file: &Path, script_file: &Path, live_file: &Path, cwd: &
         format!("-n {MAX_ARGS} -x")
     };
     format!(
-        "#!/bin/sh\ntrap {trap_cmd} EXIT\nif ! cd {cwd}; then\n  rm -f {argv_file} {script_file}\n  exit 1\nfi\n[ -f {live_file} ] && printf '%s\\n' \"$$\" > {live_file}\nexec 9< {argv_file} || exit 1\nrm -f {argv_file} {script_file}\nxargs -0 {once} sh -c 'exec 9<&-; exec < /dev/tty; exec \"$0\" \"$@\"' <&9\n"
+        "#!/bin/sh\ntrap {trap_cmd} EXIT\nif ! cd -P {cwd}; then\n  rm -f {argv_file} {script_file}\n  exit 1\nfi\n[ -f {live_file} ] && printf '%s\\n' \"$$\" > {live_file}\nexec 9< {argv_file} || exit 1\nrm -f {argv_file} {script_file}\nxargs -0 {once} sh -c 'exec 9<&-; exec < /dev/tty; exec \"$0\" \"$@\"' <&9\n"
     )
 }
 
@@ -1709,6 +1772,14 @@ fn private_nonce_path(dir: &Path, extension: &str) -> Option<PathBuf> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).ok()?;
     Some(dir.join(format!("resume-{}.{extension}", hex_bytes(&nonce))))
+}
+
+/// Stable identity for one saved hint. Pane ids are remapped on restart and
+/// are not part of the hash. Serialization follows the on-disk record.
+pub(crate) fn resume_fingerprint(record: &PrivateResume) -> Option<String> {
+    let bytes = serde_json::to_vec(record).ok()?;
+    let digest = sha2::Sha256::digest(&bytes);
+    Some(hex_bytes(&digest))
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -2289,7 +2360,7 @@ mod tests {
         assert!(script.contains("'/tmp/resume dir/work'"));
         assert!(script.contains("trap 'rm -f '\\''/tmp/resume dir/job.live'\\''' EXIT"));
         let open = script.find("exec 9<").expect("argv fd");
-        let cd = script.find("cd '/tmp/resume dir/work'").expect("cwd");
+        let cd = script.find("cd -P '/tmp/resume dir/work'").expect("cwd");
         let unlink = script[open..]
             .find("rm -f '/tmp/resume dir/argv'")
             .expect("unlink")
@@ -2319,6 +2390,59 @@ mod tests {
         assert!(!powershell.contains("secret arg"));
         assert!(powershell.contains("'/tmp/resume dir/argv'"));
         assert!(powershell.contains("'/tmp/resume dir/job.live'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_launcher_cd_p_resolves_symlink_parent() {
+        let base = std::env::temp_dir().join(format!(
+            "luvus-resume-cd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let a = base.join("A");
+        let b = base.join("B");
+        let child = b.join("child");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(&child, a.join("link")).unwrap();
+        let logical = a.join("link").join("..");
+        let quoted = shell_quote(&logical.display().to_string());
+        let script = posix_launcher(
+            &base.join("argv"),
+            &base.join("job.sh"),
+            &base.join("job.live"),
+            &logical,
+        );
+        assert!(
+            script.contains(&format!("cd -P {quoted}")),
+            "launcher must use physical cd: {script}"
+        );
+        let physical = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("cd -P {quoted} && pwd -P"))
+            .output()
+            .expect("cd -P");
+        let logical_pwd = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("cd {quoted} && pwd -L"))
+            .output()
+            .expect("logical cd");
+        assert!(physical.status.success(), "cd -P failed");
+        assert!(logical_pwd.status.success(), "logical cd failed");
+        let physical = String::from_utf8_lossy(&physical.stdout);
+        let logical_pwd = String::from_utf8_lossy(&logical_pwd.stdout);
+        let physical = PathBuf::from(physical.trim());
+        let logical_pwd = PathBuf::from(logical_pwd.trim());
+        assert_eq!(physical, b.canonicalize().unwrap());
+        assert_ne!(
+            physical, logical_pwd,
+            "logical cd must stay on the symlink parent"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2934,9 +3058,10 @@ mod tests {
             "{shell} should run the job"
         );
         let recorded = std::fs::read_to_string(&marker).unwrap();
+        let expected = work.canonicalize().unwrap();
+        let recorded = PathBuf::from(recorded.trim()).canonicalize().unwrap();
         assert_eq!(
-            recorded.trim(),
-            work.display().to_string(),
+            recorded, expected,
             "{shell} ran the job outside the selected directory"
         );
 

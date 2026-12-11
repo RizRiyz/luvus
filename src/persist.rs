@@ -832,7 +832,9 @@ impl SessionCapture {
 
     pub(crate) fn write(self) -> bool {
         let path = self.path.clone();
-        write_snapshot(&self.finish(), &path)
+        let mut snapshot = self.finish();
+        strip_suppressed_program_resumes(&mut snapshot);
+        write_snapshot(&snapshot, &path)
     }
 }
 
@@ -1051,7 +1053,15 @@ fn snapshot_layout(
                             .then(|| {
                                 app.config.session.program_resume.then(|| {
                                     p.resume().lock().ok().and_then(|resume| {
-                                        resume.command().map(|command| command.to_private())
+                                        // Same lock as the pending check so a
+                                        // report that arrived after shutdown
+                                        // settlement cannot be paired with the
+                                        // command it replaced or cleared.
+                                        if resume.has_pending() {
+                                            None
+                                        } else {
+                                            resume.command().map(|command| command.to_private())
+                                        }
                                     })
                                 })
                             })
@@ -1249,8 +1259,146 @@ pub fn load() -> Option<SessionSnapshot> {
     }
     if !private {
         snap.discard_program_resume();
+    } else {
+        strip_suppressed_program_resumes(&mut snap);
     }
     Some(snap)
+}
+
+const RESUME_SUPPRESSIONS: &str = "resume-suppressions";
+const RESUME_SUPPRESSION_LIMIT: usize = 64;
+
+pub(crate) fn resume_suppression_path() -> PathBuf {
+    session_dir().join(RESUME_SUPPRESSIONS)
+}
+
+/// Record hint identities that must not be launched from an older snapshot.
+/// The file is a bounded list of hashes, not the commands themselves. `false`
+/// means the retirement is not durable yet.
+pub(crate) fn suppress_program_resumes(
+    records: &[crate::terminal::program_resume::PrivateResume],
+) -> bool {
+    if records.is_empty() {
+        return true;
+    }
+    let mut fingerprints = Vec::new();
+    for record in records {
+        let Some(fingerprint) = crate::terminal::program_resume::resume_fingerprint(record) else {
+            return false;
+        };
+        if fingerprint.is_empty() || fingerprints.iter().any(|item| item == &fingerprint) {
+            continue;
+        }
+        fingerprints.push(fingerprint);
+    }
+    if fingerprints.is_empty() {
+        return false;
+    }
+    let mut retained = match load_resume_suppressions() {
+        Some(existing) => existing,
+        None => return false,
+    };
+    for fingerprint in fingerprints {
+        if !retained.iter().any(|item| item == &fingerprint) {
+            retained.push(fingerprint);
+        }
+    }
+    if retained.len() > RESUME_SUPPRESSION_LIMIT {
+        let drop_count = retained.len() - RESUME_SUPPRESSION_LIMIT;
+        retained.drain(0..drop_count);
+    }
+    write_resume_suppressions(&retained)
+}
+
+fn strip_suppressed_program_resumes(snap: &mut SessionSnapshot) {
+    let Some(suppressed) = load_resume_suppressions() else {
+        snap.discard_program_resume();
+        return;
+    };
+    if suppressed.is_empty() {
+        return;
+    }
+    let suppressed: HashSet<&str> = suppressed.iter().map(String::as_str).collect();
+    for pane in snap
+        .workspaces
+        .iter_mut()
+        .flat_map(|workspace| &mut workspace.tabs)
+        .flat_map(|tab| &mut tab.panes)
+        .map(|(_, pane)| pane)
+    {
+        let retired = pane.program_resume.as_ref().is_some_and(|record| {
+            crate::terminal::program_resume::resume_fingerprint(record)
+                .is_some_and(|fingerprint| suppressed.contains(fingerprint.as_str()))
+        });
+        if retired {
+            pane.program_resume = None;
+        }
+    }
+}
+
+/// `None` when a suppression file exists but cannot be proven private.
+/// Absence is an empty list, not a failure.
+fn load_resume_suppressions() -> Option<Vec<String>> {
+    let path = resume_suppression_path();
+    if !path.exists() {
+        return Some(Vec::new());
+    }
+    let (text, private) = read_snapshot_file(&path)?;
+    if !private {
+        return None;
+    }
+    let mut fingerprints = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.len() == 64
+            && line.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !fingerprints.iter().any(|item: &String| item == line)
+        {
+            fingerprints.push(line.to_string());
+        }
+        if fingerprints.len() == RESUME_SUPPRESSION_LIMIT {
+            break;
+        }
+    }
+    Some(fingerprints)
+}
+
+fn write_resume_suppressions(fingerprints: &[String]) -> bool {
+    use std::io::Write;
+    let dir = session_dir();
+    ensure_private_dir(&dir);
+    if !dir.is_dir() {
+        return false;
+    }
+    let dest = resume_suppression_path();
+    let temp = dir.join(format!(
+        "resume-suppressions.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_file(&temp);
+    let Some(mut file) = crate::platform::create_private_file(&temp) else {
+        return false;
+    };
+    let mut body = String::new();
+    for fingerprint in fingerprints {
+        body.push_str(fingerprint);
+        body.push('\n');
+    }
+    if file.write_all(body.as_bytes()).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    drop(file);
+    if crate::platform::atomic_replace_file(&temp, &dest).is_err() {
+        let _ = fs::remove_file(&temp);
+        return false;
+    }
+    true
 }
 
 fn read_snapshot_file(path: &std::path::Path) -> Option<(String, bool)> {

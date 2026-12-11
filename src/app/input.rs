@@ -340,7 +340,25 @@ impl App {
         let Some(req) = self.prepare_diff_api(req) else {
             return true;
         };
+        let retires_resume = matches!(
+            req.method.as_str(),
+            "pane.close"
+                | "tab.close"
+                | "workspace.close"
+                | "node.close"
+                | "terminal.backend.close"
+        );
+        if retires_resume {
+            self.arm_resume_close_reply(req.clone());
+        }
         let response = self.handle_api(&req);
+        if retires_resume && self.resume_close_reply_is_parked() {
+            // The filesystem worker replies after the close is actually durable.
+            return true;
+        }
+        if retires_resume {
+            self.clear_resume_close_reply();
+        }
         let pending = serde_json::from_str::<serde_json::Value>(&response)
             .ok()
             .and_then(|value| {

@@ -1338,16 +1338,32 @@ type PsTable = (
 #[cfg(unix)]
 fn ps_table() -> Option<PsTable> {
     #[cfg(target_os = "linux")]
-    if let Some(t) = proc_fs_table() {
+    if let Some(t) = proc_fs_table(false) {
         return Some(t);
     }
     ps_command_table("pid=,ppid=,args=")
 }
 
-/// Walk `/proc/<pid>/{stat,cmdline}` into the process table. `None` only if
-/// `/proc` itself can't be listed (not mounted), so callers fall back to `ps`.
+/// `comm` and `ppid` from `/proc/<pid>/stat`. `comm` may contain spaces and
+/// parentheses, so the fixed fields start after the last `)`.
 #[cfg(target_os = "linux")]
-fn proc_fs_table() -> Option<PsTable> {
+fn proc_stat_identity(stat: &str) -> Option<(String, u32)> {
+    let (head, tail) = stat.rsplit_once(')')?;
+    let comm = head.split_once('(')?.1;
+    if comm.is_empty() {
+        return None;
+    }
+    let mut fields = tail.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    Some((comm.to_string(), ppid))
+}
+
+/// Walk `/proc` into the process table. `None` only if `/proc` itself can't
+/// be listed (not mounted), so callers fall back to `ps`. `names_only` reads
+/// the `stat` comm and never `cmdline`, so private argv stays unread.
+#[cfg(target_os = "linux")]
+fn proc_fs_table(names_only: bool) -> Option<PsTable> {
     use std::collections::HashMap;
     let mut cmd: HashMap<u32, String> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -1356,35 +1372,28 @@ fn proc_fs_table() -> Option<PsTable> {
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        // `/proc/<pid>/stat` is `pid (comm) state ppid …`; comm can contain
-        // spaces and parens, so split after the *last* ')' before reading the
-        // fixed fields. ppid is then the second whitespace token (after state).
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        let Some((_, tail)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let mut fields = tail.split_whitespace();
-        let _state = fields.next();
-        let Some(Ok(ppid)) = fields.next().map(str::parse::<u32>) else {
+        let Some((comm, ppid)) = proc_stat_identity(&stat) else {
             continue;
         };
         // argv from `cmdline` (NUL-separated), space-joined to match `ps args`.
         // An empty cmdline (kernel thread / zombie) falls back to the bracketed
-        // comm — never an agent, but keeps the tree complete.
-        let command = match std::fs::read(format!("/proc/{pid}/cmdline")) {
-            Ok(bytes) if bytes.iter().any(|&b| b != 0) => bytes
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(String::from_utf8_lossy)
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => stat
-                .split_once('(')
-                .and_then(|(_, r)| r.rsplit_once(')'))
-                .map(|(c, _)| format!("[{c}]"))
-                .unwrap_or_default(),
+        // comm — never an agent, but keeps the tree complete. Names-only
+        // inspection stops at `comm` and does not open `cmdline`.
+        let command = if names_only {
+            comm
+        } else {
+            match std::fs::read(format!("/proc/{pid}/cmdline")) {
+                Ok(bytes) if bytes.iter().any(|&b| b != 0) => bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from_utf8_lossy)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => format!("[{comm}]"),
+            }
         };
         if command.is_empty() {
             continue;
@@ -1395,6 +1404,16 @@ fn proc_fs_table() -> Option<PsTable> {
     // `/proc` always lists at least this process on Linux; an empty map means
     // the read_dir yielded nothing usable, so let `ps` have a try.
     (!cmd.is_empty()).then_some((cmd, children))
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn names_only_table() -> Option<PsTable> {
+    proc_fs_table(true).or_else(|| ps_command_table("pid=,ppid=,comm="))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn names_only_table() -> Option<PsTable> {
+    ps_command_table("pid=,ppid=,comm=")
 }
 
 /// The process table from one `ps` invocation — the portable fallback and the
@@ -1553,7 +1572,7 @@ pub fn process_tree(root: u32) -> Vec<ProcInfo> {
 #[cfg(unix)]
 pub fn inspect_process_tree(root: u32, names_only: bool) -> Vec<ProcInfo> {
     let table = if names_only {
-        ps_command_table("pid=,ppid=,comm=")
+        names_only_table()
     } else {
         ps_table()
     };
@@ -2109,6 +2128,51 @@ mod tests {
         assert!(
             commands.unwrap().contains_key(&pid),
             "independent process demand remains represented"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_identity_keeps_spaced_comm_and_ppid() {
+        let stat = "42 (my proc) S 7 1 1 0 -1";
+        assert_eq!(
+            super::proc_stat_identity(stat),
+            Some(("my proc".to_string(), 7))
+        );
+        let nested = "9 (a) b) R 3";
+        assert_eq!(
+            super::proc_stat_identity(nested),
+            Some(("a) b".to_string(), 3))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_only_inspection_lists_children_without_argv() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("31")
+            .spawn()
+            .expect("spawn sleep");
+        let names = super::inspect_process_tree(std::process::id(), true);
+        let full = super::process_tree(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let found = names
+            .iter()
+            .find(|process| process.pid == child.id())
+            .expect("names-only tree includes the child");
+        assert!(found.command.contains("sleep"), "comm is kept: {found:?}");
+        assert!(
+            !found.command.contains("31"),
+            "names-only must not read argv: {found:?}"
+        );
+        let full = full
+            .iter()
+            .find(|process| process.pid == child.id())
+            .expect("full tree includes the child");
+        assert!(
+            full.command.contains("31"),
+            "the argv path still reads arguments: {full:?}"
         );
     }
 

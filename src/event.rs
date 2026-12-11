@@ -50,10 +50,16 @@ impl ProcScan {
 
 /// Lifecycle results that can change the snapshot taken at shutdown.
 /// Other queued events are dropped: the process is already leaving.
+/// Normal exits settle only once both `PtyReaped` and `PtyIoClosed` have been
+/// applied, in either order; a single half of the pair does not close the pane.
 pub(crate) fn settles_before_snapshot(event: &AppEvent) -> bool {
     matches!(
         event,
-        AppEvent::IoCompleted(_) | AppEvent::PtyReady { .. } | AppEvent::PtyExit(_)
+        AppEvent::IoCompleted(_)
+            | AppEvent::PtyReady { .. }
+            | AppEvent::PtyExit(_)
+            | AppEvent::PtyIoClosed(_)
+            | AppEvent::PtyReaped(_, _)
     )
 }
 
