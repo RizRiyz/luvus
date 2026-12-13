@@ -557,7 +557,7 @@ fn owner_only_sddl(sid: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("D:P(A;;FA;;;{sid})"))
+    Some(format!("O:{sid}D:P(A;;FA;;;{sid})"))
 }
 
 /// Owner and DACL of this open handle, compared with the current token.
@@ -717,8 +717,12 @@ pub(super) fn pane_process_snapshot(
     roots: &[u32],
     include_trees: bool,
     include_commands: bool,
+    parents: Option<&mut HashMap<u32, u32>>,
 ) -> Option<PaneProcessSnapshot> {
     let mut snapshot = ProcessSnapshot::capture()?;
+    if let Some(out) = parents {
+        *out = snapshot.parents();
+    }
     let mut trees = HashMap::new();
     let mut commands = include_commands.then(HashMap::new);
     for &root in roots {
@@ -883,7 +887,7 @@ mod tests {
     fn owner_only_dacl_uses_the_user_sid_not_owner_rights() {
         let sid = "S-1-5-21-1-2-3-1001";
         let sddl = owner_only_sddl(sid).unwrap();
-        assert_eq!(sddl, format!("D:P(A;;FA;;;{sid})"));
+        assert_eq!(sddl, format!("O:{sid}D:P(A;;FA;;;{sid})"));
         assert!(!sddl.contains("OW"));
         assert!(owner_only_sddl("OW").is_none());
         assert!(owner_only_sddl("S-1-5;evil").is_none());
@@ -925,7 +929,7 @@ mod tests {
             .args(["/C", "ping.exe -n 3 127.0.0.1 > nul"])
             .spawn()
             .expect("spawn cmd");
-        let commands = pane_process_snapshot(&[child.id()], false, true)
+        let commands = pane_process_snapshot(&[child.id()], false, true, None)
             .expect("capture process tree")
             .1
             .expect("command projection");

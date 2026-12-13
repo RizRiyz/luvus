@@ -9,22 +9,33 @@ impl App {
         if self.session_save_inflight {
             return;
         }
+        let closes = self.resume_saves.len();
+        let clears = self.pending_clears();
         let capture = persist::capture_session(self);
         let accepted = self.io_jobs.submit(self.app_tx.clone(), move || {
             let saved = capture.write();
             Box::new(move |app| {
+                let changed = closes != 0 || !clears.is_empty();
+                let new_clear = app.pending_clears().iter().any(|id| !clears.contains(id));
+                app.finish_resume_saves(closes, clears, saved);
                 app.session_save_inflight = false;
                 if !saved {
                     app.session_dirty = true;
                     app.show_toast("session save failed; changes will be retried");
                 }
-                !saved
+                // Revalidating a worktree removal can queue another close.
+                if new_clear || !app.resume_saves.is_empty() {
+                    app.schedule_session_save();
+                }
+                changed || !saved
             })
         });
         if accepted.is_ok() {
             self.session_save_inflight = true;
             self.session_dirty = false;
             self.persist_session_now = false;
+        } else if closes != 0 {
+            self.finish_resume_saves(closes, Vec::new(), false);
         }
     }
 

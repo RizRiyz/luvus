@@ -832,9 +832,7 @@ impl SessionCapture {
 
     pub(crate) fn write(self) -> bool {
         let path = self.path.clone();
-        let mut snapshot = self.finish();
-        strip_suppressed_program_resumes(&mut snapshot);
-        write_snapshot(&snapshot, &path)
+        write_snapshot(self.finish(), &path)
     }
 }
 
@@ -857,7 +855,13 @@ pub(crate) fn capture_session(app: &App) -> SessionCapture {
                     &status.agent,
                 )
             });
-        if app.manifests.is_agent(&agent) {
+        if app.manifests.is_agent(&agent)
+            && !app.panes.get(id).is_some_and(|pane| {
+                pane.resume()
+                    .lock()
+                    .map_or(true, |resume| resume.hide_process_arguments())
+            })
+        {
             if let Some(args) = app
                 .proc_commands
                 .get(id)
@@ -869,7 +873,7 @@ pub(crate) fn capture_session(app: &App) -> SessionCapture {
         }
     }
     SessionCapture {
-        snapshot: snapshot_layout(app, &evidence.out),
+        snapshot: snapshot_layout(app),
         evidence,
         launch_args,
         path: session_path(),
@@ -881,16 +885,18 @@ pub fn snapshot(app: &App) -> SessionSnapshot {
     capture_session(app).finish()
 }
 
-fn snapshot_layout(
-    app: &App,
-    sessions: &HashMap<PaneId, Option<(String, String)>>,
-) -> SessionSnapshot {
+fn snapshot_layout(app: &App) -> SessionSnapshot {
+    let closing = app.closing_panes();
+    let mut closed_workspace_paths = app.closed_workspace_paths.clone();
     let mut workspaces = Vec::new();
     let active_workspace_id = app.workspaces.get(app.active_ws).map(|ws| ws.id.as_str());
     for ws in &app.workspaces {
         let mut tabs = Vec::new();
         let active_tab_id = ws.tabs.get(ws.active_tab).map(|tab| tab.id.as_str());
         for tab in &ws.tabs {
+            if !closing.is_empty() && tab.layout.leaves().iter().all(|id| closing.contains(id)) {
+                continue;
+            }
             // A git tab (docs/17) has no real panes — record just the flag; it's
             // re-created as the dashboard (and re-fetched) on restore.
             if tab.is_git() {
@@ -939,7 +945,7 @@ fn snapshot_layout(
                 .leaves()
                 .into_iter()
                 .filter_map(|id| {
-                    if app.backend_non_restorable.contains(&id) {
+                    if app.backend_non_restorable.contains(&id) || closing.contains(&id) {
                         return None;
                     }
                     // A file-view leaf (docs/38 FILE-3) is saved by its path and
@@ -1005,32 +1011,6 @@ fn snapshot_layout(
                         ));
                     }
                     app.panes.get(&id).map(|p| {
-                        // Resolved once for the whole snapshot so no two panes
-                        // can claim the same session (see `resolve_pane_sessions`).
-                        let agent_session = sessions.get(&id).cloned().flatten();
-                        // The flags the agent was launched with, pulled from the
-                        // live process argv the detection scan already captured
-                        // (docs/62). Only for a recognized agent; a plain shell's
-                        // argv never matches, so it stays None.
-                        // Keyed off the agent in `agent_session` -- the one that
-                        // will actually be resumed -- not the one detection
-                        // currently sees. The two can disagree (a hook reports the
-                        // session precisely, while detection reads the screen), and
-                        // taking the detected name would hand one agent's options
-                        // to another agent's resume command. `launch_args_for` then
-                        // returns None when that agent has no command line in the
-                        // pane, so a mismatch yields *no* options rather than the
-                        // wrong ones.
-                        let agent_launch = agent_session
-                            .as_ref()
-                            .map(|(k, _)| k.as_str())
-                            .filter(|k| app.manifests.is_agent(k))
-                            .and_then(|k| {
-                                app.proc_commands
-                                    .get(&id)
-                                    .and_then(|cmds| app.manifests.launch_args_for(cmds, k))
-                            })
-                            .filter(|v| !v.is_empty());
                         // Capture the visible screen only when the user permits
                         // terminal content on disk. The disabled path avoids the
                         // engine lock and ANSI allocation entirely.
@@ -1049,24 +1029,22 @@ fn snapshot_layout(
                             .map(|r| (r.module_id.clone(), r.entrypoint.clone()));
                         // Scheduled workers are not interactive programs. Their
                         // OSC 7577 hints must not be saved or restored.
-                        let program_resume = (!app.automation_worker_panes.contains(&id))
-                            .then(|| {
-                                app.config.session.program_resume.then(|| {
-                                    p.resume().lock().ok().and_then(|resume| {
-                                        // Same lock as the pending check so a
-                                        // report that arrived after shutdown
-                                        // settlement cannot be paired with the
-                                        // command it replaced or cleared.
-                                        if resume.has_pending() {
-                                            None
-                                        } else {
-                                            resume.command().map(|command| command.to_private())
-                                        }
-                                    })
-                                })
+                        let program_resume = if app.config.session.program_resume
+                            && !app.automation_worker_panes.contains(&id)
+                            && !app.omit_resume_hint(id)
+                        {
+                            p.resume().lock().ok().and_then(|mut resume| {
+                                // Observe the queue and the selected command under one lock.
+                                if resume.has_pending() {
+                                    return None;
+                                }
+                                let record = resume.command()?.to_private();
+                                resume.may_be_saved = true;
+                                Some(record)
                             })
-                            .flatten()
-                            .flatten();
+                        } else {
+                            None
+                        };
                         (
                             id.0,
                             PaneSnap {
@@ -1074,8 +1052,9 @@ fn snapshot_layout(
                                 command: p.command.clone(),
                                 backend_label: app.backend_labels.get(&id).cloned(),
                                 name: app.agent_name_for(id).map(|s| s.to_string()),
-                                agent_session,
-                                agent_launch,
+                                // Filled together by SessionCapture::finish.
+                                agent_session: None,
+                                agent_launch: None,
                                 screen,
                                 module,
                                 file: None,
@@ -1103,6 +1082,15 @@ fn snapshot_layout(
             });
         }
         if tabs.is_empty() {
+            if !closing.is_empty()
+                && ws
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.layout.leaves())
+                    .all(|id| closing.contains(&id))
+            {
+                crate::app::remember_closed_path(&mut closed_workspace_paths, ws.cwd.clone());
+            }
             continue;
         }
         let active_tab = active_tab_id
@@ -1140,7 +1128,7 @@ fn snapshot_layout(
         version: SNAPSHOT_VERSION,
         active_ws,
         workspaces,
-        closed_workspace_paths: app.closed_workspace_paths.clone(),
+        closed_workspace_paths,
     }
 }
 
@@ -1152,7 +1140,7 @@ pub fn save(app: &App) -> bool {
     capture_session(app).write()
 }
 
-fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
+fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
     if snap.workspaces.is_empty() && snap.closed_workspace_paths.is_empty() {
         if let Err(error) = fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -1174,38 +1162,27 @@ fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
         log_persist_failure("persist_dir");
         return false;
     }
-    let wants_secret = snapshot_has_program_resume(snap);
-    let Some(mut json) = snapshot_json(snap, true) else {
-        log_persist_failure("persist_serialize");
-        return false;
-    };
+    // Decide privacy on the opened file before serializing any private data.
     // The temporary file is created exclusive and empty before any secret
     // bytes are written. A predictable `session.json.tmp` could already exist
     // and be readable by someone else.
     let mut temp = match create_snapshot_temp(dir, true) {
         Some(temp) => temp,
         None => {
-            if wants_secret {
-                json = match snapshot_json(snap, false) {
-                    Some(json) => json,
-                    None => {
-                        log_persist_failure("persist_serialize");
-                        return false;
-                    }
-                };
-            }
+            snap.discard_program_resume();
             match create_snapshot_temp(dir, false) {
                 Some(temp) => temp,
                 None => {
-                    log_persist_failure(if wants_secret {
-                        "persist_private"
-                    } else {
-                        "persist_create"
-                    });
+                    log_persist_failure("persist_create");
                     return false;
                 }
             }
         }
+    };
+    let Ok(json) = serde_json::to_string_pretty(&snap) else {
+        abandon_snapshot_temp(temp);
+        log_persist_failure("persist_serialize");
+        return false;
     };
     if temp.file.write_all(json.as_bytes()).is_err() {
         log_persist_failure("persist_write");
@@ -1259,146 +1236,8 @@ pub fn load() -> Option<SessionSnapshot> {
     }
     if !private {
         snap.discard_program_resume();
-    } else {
-        strip_suppressed_program_resumes(&mut snap);
     }
     Some(snap)
-}
-
-const RESUME_SUPPRESSIONS: &str = "resume-suppressions";
-const RESUME_SUPPRESSION_LIMIT: usize = 64;
-
-pub(crate) fn resume_suppression_path() -> PathBuf {
-    session_dir().join(RESUME_SUPPRESSIONS)
-}
-
-/// Record hint identities that must not be launched from an older snapshot.
-/// The file is a bounded list of hashes, not the commands themselves. `false`
-/// means the retirement is not durable yet.
-pub(crate) fn suppress_program_resumes(
-    records: &[crate::terminal::program_resume::PrivateResume],
-) -> bool {
-    if records.is_empty() {
-        return true;
-    }
-    let mut fingerprints = Vec::new();
-    for record in records {
-        let Some(fingerprint) = crate::terminal::program_resume::resume_fingerprint(record) else {
-            return false;
-        };
-        if fingerprint.is_empty() || fingerprints.iter().any(|item| item == &fingerprint) {
-            continue;
-        }
-        fingerprints.push(fingerprint);
-    }
-    if fingerprints.is_empty() {
-        return false;
-    }
-    let mut retained = match load_resume_suppressions() {
-        Some(existing) => existing,
-        None => return false,
-    };
-    for fingerprint in fingerprints {
-        if !retained.iter().any(|item| item == &fingerprint) {
-            retained.push(fingerprint);
-        }
-    }
-    if retained.len() > RESUME_SUPPRESSION_LIMIT {
-        let drop_count = retained.len() - RESUME_SUPPRESSION_LIMIT;
-        retained.drain(0..drop_count);
-    }
-    write_resume_suppressions(&retained)
-}
-
-fn strip_suppressed_program_resumes(snap: &mut SessionSnapshot) {
-    let Some(suppressed) = load_resume_suppressions() else {
-        snap.discard_program_resume();
-        return;
-    };
-    if suppressed.is_empty() {
-        return;
-    }
-    let suppressed: HashSet<&str> = suppressed.iter().map(String::as_str).collect();
-    for pane in snap
-        .workspaces
-        .iter_mut()
-        .flat_map(|workspace| &mut workspace.tabs)
-        .flat_map(|tab| &mut tab.panes)
-        .map(|(_, pane)| pane)
-    {
-        let retired = pane.program_resume.as_ref().is_some_and(|record| {
-            crate::terminal::program_resume::resume_fingerprint(record)
-                .is_some_and(|fingerprint| suppressed.contains(fingerprint.as_str()))
-        });
-        if retired {
-            pane.program_resume = None;
-        }
-    }
-}
-
-/// `None` when a suppression file exists but cannot be proven private.
-/// Absence is an empty list, not a failure.
-fn load_resume_suppressions() -> Option<Vec<String>> {
-    let path = resume_suppression_path();
-    if !path.exists() {
-        return Some(Vec::new());
-    }
-    let (text, private) = read_snapshot_file(&path)?;
-    if !private {
-        return None;
-    }
-    let mut fingerprints = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.len() == 64
-            && line.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && !fingerprints.iter().any(|item: &String| item == line)
-        {
-            fingerprints.push(line.to_string());
-        }
-        if fingerprints.len() == RESUME_SUPPRESSION_LIMIT {
-            break;
-        }
-    }
-    Some(fingerprints)
-}
-
-fn write_resume_suppressions(fingerprints: &[String]) -> bool {
-    use std::io::Write;
-    let dir = session_dir();
-    ensure_private_dir(&dir);
-    if !dir.is_dir() {
-        return false;
-    }
-    let dest = resume_suppression_path();
-    let temp = dir.join(format!(
-        "resume-suppressions.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let _ = fs::remove_file(&temp);
-    let Some(mut file) = crate::platform::create_private_file(&temp) else {
-        return false;
-    };
-    let mut body = String::new();
-    for fingerprint in fingerprints {
-        body.push_str(fingerprint);
-        body.push('\n');
-    }
-    if file.write_all(body.as_bytes()).is_err() || file.sync_all().is_err() {
-        drop(file);
-        let _ = fs::remove_file(&temp);
-        return false;
-    }
-    drop(file);
-    if crate::platform::atomic_replace_file(&temp, &dest).is_err() {
-        let _ = fs::remove_file(&temp);
-        return false;
-    }
-    true
 }
 
 fn read_snapshot_file(path: &std::path::Path) -> Option<(String, bool)> {
@@ -1446,44 +1285,6 @@ fn abandon_snapshot_temp(temp: SnapshotTemp) {
     let SnapshotTemp { path, file, .. } = temp;
     drop(file);
     let _ = fs::remove_file(path);
-}
-
-fn snapshot_has_program_resume(snap: &SessionSnapshot) -> bool {
-    snap.workspaces.iter().any(|workspace| {
-        workspace.tabs.iter().any(|tab| {
-            tab.panes
-                .iter()
-                .any(|(_, pane)| pane.program_resume.is_some())
-        })
-    })
-}
-
-fn snapshot_json(snap: &SessionSnapshot, include_resume: bool) -> Option<String> {
-    if include_resume {
-        return serde_json::to_string_pretty(snap).ok();
-    }
-    let mut value = serde_json::to_value(snap).ok()?;
-    let workspaces = value.get_mut("workspaces")?.as_array_mut()?;
-    for workspace in workspaces {
-        let Some(tabs) = workspace
-            .get_mut("tabs")
-            .and_then(|tabs| tabs.as_array_mut())
-        else {
-            continue;
-        };
-        for tab in tabs {
-            let Some(panes) = tab.get_mut("panes").and_then(|panes| panes.as_array_mut()) else {
-                continue;
-            };
-            for pane in panes {
-                let Some(record) = pane.get_mut(1).and_then(|record| record.as_object_mut()) else {
-                    continue;
-                };
-                record.remove("program_resume");
-            }
-        }
-    }
-    serde_json::to_string_pretty(&value).ok()
 }
 
 struct SnapshotTemp {

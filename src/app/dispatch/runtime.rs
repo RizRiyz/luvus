@@ -8,28 +8,24 @@ type OwnerLiveness = Vec<(PaneId, u32, bool)>;
 type ForegroundLiveness = Vec<(PaneId, bool)>;
 
 fn resume_liveness(
+    parents: Option<&crate::platform::ProcessParents>,
     owners: &[(PaneId, u32, u32, String, String)],
     foreground: &[(PaneId, u32, String, std::path::PathBuf)],
 ) -> (OwnerLiveness, ForegroundLiveness) {
-    if owners.is_empty() && foreground.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let Some(parents) = crate::platform::process_parents() else {
-        // Unknown ancestry must not expire a live owner.
+    let Some(parents) = parents else {
         return (Vec::new(), Vec::new());
     };
     let owners = owners
         .iter()
         .map(|(pane, root, pid, start, root_start)| {
-            let alive = owner_still_inside(&parents, *root, *pid, start, root_start);
+            let alive = owner_still_inside(parents, *root, *pid, start, root_start);
             (*pane, *pid, alive)
         })
         .collect();
     let foreground = foreground
         .iter()
         .filter_map(|(pane, root, root_start, marker)| {
-            foreground_still_running(&parents, *root, root_start, marker)
-                .map(|alive| (*pane, alive))
+            foreground_still_running(parents, *root, root_start, marker).map(|alive| (*pane, alive))
         })
         .collect();
     (owners, foreground)
@@ -302,7 +298,11 @@ impl App {
         {
             consider(exp, true);
         }
-        for pane in self.panes.values() {
+        for pane in self
+            .resume_watches
+            .iter()
+            .filter_map(|id| self.panes.get(id))
+        {
             if let Some(exp) = pane
                 .resume()
                 .lock()
@@ -423,6 +423,36 @@ impl App {
         if self.proc_scan_inflight {
             return;
         }
+        let owners = self.resume_owners();
+        let foreground = self.resume_foreground();
+        if !self.proc_scan_requested
+            && self.agent_starts.is_empty()
+            && (!self.runtime_clients_attached || !self.runtime_proc_dirty)
+        {
+            // An idle resume watch needs ancestry only, never every pane's argv.
+            self.last_proc_at = now;
+            if self
+                .io_jobs
+                .submit_parallel(self.app_tx.clone(), move |_| {
+                    let parents = crate::platform::process_parents();
+                    let (owners, foreground) =
+                        resume_liveness(parents.as_ref(), &owners, &foreground);
+                    Box::new(move |app| {
+                        app.proc_scan_inflight = false;
+                        app.proc_scan_requested |=
+                            std::mem::take(&mut app.proc_scan_demand_inflight);
+                        app.proc_scan_requested_panes
+                            .extend(std::mem::take(&mut app.proc_scan_demand_panes_inflight));
+                        app.apply_resume_liveness(owners, foreground);
+                        false
+                    })
+                })
+                .is_ok()
+            {
+                self.proc_scan_inflight = true;
+            }
+            return;
+        }
         self.runtime_proc_dirty = false;
         self.proc_scan_demand_inflight = self.proc_scan_requested;
         self.proc_scan_requested = false;
@@ -438,16 +468,13 @@ impl App {
                 (pid != 0).then_some(pid)
             })
             .collect();
-        let owners = self.resume_owners();
-        let foreground = self.resume_foreground();
         let tx = self.app_tx.clone();
         std::thread::spawn(move || {
-            let found = crate::platform::descendant_commands(&pids);
-            let (resume, foreground) = if found.is_some() {
-                resume_liveness(&owners, &foreground)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let mut parents = (!owners.is_empty() || !foreground.is_empty())
+                .then(crate::platform::ProcessParents::new);
+            let found = crate::platform::descendant_commands(&pids, parents.as_mut());
+            let (resume, foreground) =
+                resume_liveness(found.as_ref().and(parents.as_ref()), &owners, &foreground);
             let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
                 commands: found,
                 resume,
@@ -535,9 +562,13 @@ impl App {
             let tx = self.app_tx.clone();
             std::thread::spawn(move || {
                 let pids: Vec<u32> = panes.iter().map(|(_, pid)| *pid).collect();
+                let mut parents = (include_processes
+                    && (!owners.is_empty() || !foreground.is_empty()))
+                .then(crate::platform::ProcessParents::new);
                 let (evidence, processes) = crate::platform::scan_pane_runtime_scoped(
                     &pids,
                     include_processes.then_some(process_roots.as_slice()),
+                    parents.as_mut(),
                 );
                 let pane_results: Vec<(PaneId, crate::platform::PaneCwdEvidence)> = panes
                     .into_iter()
@@ -553,11 +584,11 @@ impl App {
                     branches,
                 });
                 if include_processes {
-                    let (resume, foreground) = if processes.is_some() {
-                        resume_liveness(&owners, &foreground)
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
+                    let (resume, foreground) = resume_liveness(
+                        processes.as_ref().and(parents.as_ref()),
+                        &owners,
+                        &foreground,
+                    );
                     let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
                         commands: processes,
                         resume,
@@ -1420,7 +1451,7 @@ mod foreground_liveness_tests {
 
     #[test]
     fn no_resume_watches_do_not_need_a_parent_snapshot() {
-        let (owners, foreground) = resume_liveness(&[], &[]);
+        let (owners, foreground) = resume_liveness(None, &[], &[]);
         assert!(owners.is_empty());
         assert!(foreground.is_empty());
     }

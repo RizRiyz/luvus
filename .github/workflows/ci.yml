@@ -215,6 +215,8 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked platform::windows::tests
+          cargo test --locked -- powershell_ windows_resume_snapshot
+          if ($LASTEXITCODE -ne 0) { throw "OSC 7577 Windows restore failed" }
           cargo test --locked clipboard_image
           cargo test --locked image_paste
           cargo test --locked app::cwd::tests

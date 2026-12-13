@@ -302,6 +302,7 @@ impl App {
         crate::terminal::program_resume::set_enabled(next.session.program_resume);
         if resume_turning_off {
             let mut cleanup = Vec::new();
+            self.resume_watches.clear();
             for pane in self.panes.values() {
                 if let Ok(mut resume) = pane.resume().lock() {
                     cleanup.extend(resume.clear_reports());

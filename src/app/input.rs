@@ -306,7 +306,7 @@ fn copy_link_at_grid(
 }
 
 impl App {
-    fn handle_api_request(&mut self, req: crate::ipc::api::ApiRequest) -> bool {
+    pub(super) fn handle_api_request(&mut self, req: crate::ipc::api::ApiRequest) -> bool {
         if req.method == "terminal.backend.create" {
             self.start_backend_create(req);
             return true;
@@ -340,24 +340,11 @@ impl App {
         let Some(req) = self.prepare_diff_api(req) else {
             return true;
         };
-        let retires_resume = matches!(
-            req.method.as_str(),
-            "pane.close"
-                | "tab.close"
-                | "workspace.close"
-                | "node.close"
-                | "terminal.backend.close"
-        );
-        if retires_resume {
-            self.arm_resume_close_reply(req.clone());
-        }
+        let before = self.resume_saves.len();
         let response = self.handle_api(&req);
-        if retires_resume && self.resume_close_reply_is_parked() {
-            // The filesystem worker replies after the close is actually durable.
+        if self.resume_saves.len() > before {
+            self.resume_saves[before].reply = Some(req);
             return true;
-        }
-        if retires_resume {
-            self.clear_resume_close_reply();
         }
         let pending = serde_json::from_str::<serde_json::Value>(&response)
             .ok()
@@ -1230,13 +1217,7 @@ impl App {
             // distinguishes those cases so the common scan stays render-free.
             AppEvent::ProcScanned(found) => {
                 let scan_succeeded = found.commands.is_some();
-                let now = std::time::Instant::now();
-                for (pane, pid, alive) in found.resume {
-                    self.note_program_resume_owner(pane, pid, alive, now);
-                }
-                for (pane, alive) in found.foreground {
-                    self.note_program_resume_foreground(pane, alive, now);
-                }
+                self.apply_resume_liveness(found.resume, found.foreground);
                 let changed = self.apply_proc_scan(found.commands);
                 if scan_succeeded {
                     changed | self.reconcile_durable_active_targets(None)

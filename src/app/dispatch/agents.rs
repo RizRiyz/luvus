@@ -671,16 +671,21 @@ impl App {
             Some(Err(_)) => (true, None),
             None => (false, None),
         };
-        // Private restored argv stays in the scan cache for local detection.
-        // This projection must not parse it: interpreter source and paths
-        // that contain spaces are not safe to split, and the app loop must
-        // not ask the OS again.
+        // The cache contains joined argv. Even its last path component
+        // can be a secret, so only use structured names for private panes.
         let executables = if private {
-            private_process_executables(
-                observed.map(Vec::as_slice).unwrap_or(&[]),
-                pane.map(|pane| pane.command.as_str()).unwrap_or(""),
-                program.as_deref(),
-            )
+            let mut names = Vec::new();
+            for token in pane
+                .map(|p| p.command.as_str())
+                .into_iter()
+                .chain(program.as_deref())
+            {
+                let name = crate::detect::binary_name(token);
+                if !name.is_empty() && !names.iter().any(|item| item == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            names
         } else {
             observed
                 .map(|commands| process_executables(commands))

@@ -697,14 +697,8 @@ pub fn current_resume_user() -> Option<String> {
 pub fn process_parents() -> Option<std::collections::HashMap<u32, u32>> {
     #[cfg(unix)]
     {
-        let (_, children) = ps_table()?;
-        let mut parents = std::collections::HashMap::new();
-        for (parent, kids) in children {
-            for child in kids {
-                parents.insert(child, parent);
-            }
-        }
-        Some(parents)
+        let (_, children) = names_only_table()?;
+        Some(parent_map(&children))
     }
     #[cfg(windows)]
     {
@@ -1456,6 +1450,15 @@ fn ps_command_table(columns: &str) -> Option<PsTable> {
     Some((cmd, children))
 }
 
+#[cfg(unix)]
+fn parent_map(children: &std::collections::HashMap<u32, Vec<u32>>) -> ProcessParents {
+    children
+        .iter()
+        .flat_map(|(&parent, kids)| kids.iter().map(move |&pid| (pid, parent)))
+        .collect()
+}
+
+pub(crate) type ProcessParents = std::collections::HashMap<u32, u32>;
 type ProcessTrees = std::collections::HashMap<u32, Vec<(u32, u16)>>;
 type ProcessCommands = std::collections::HashMap<u32, Vec<String>>;
 
@@ -1468,11 +1471,15 @@ fn pane_process_snapshot(
     roots: &[u32],
     include_trees: bool,
     include_commands: bool,
+    parents: Option<&mut ProcessParents>,
 ) -> (ProcessTrees, Option<ProcessCommands>) {
     use std::collections::{HashMap, HashSet};
     let Some((commands_by_pid, children)) = ps_table() else {
         return (HashMap::new(), None);
     };
+    if let Some(out) = parents {
+        *out = parent_map(&children);
+    }
     let trees: ProcessTrees = if include_trees {
         roots
             .iter()
@@ -1531,8 +1538,9 @@ fn pane_process_snapshot(
     roots: &[u32],
     include_trees: bool,
     include_commands: bool,
+    parents: Option<&mut ProcessParents>,
 ) -> (ProcessTrees, Option<ProcessCommands>) {
-    windows::pane_process_snapshot(roots, include_trees, include_commands)
+    windows::pane_process_snapshot(roots, include_trees, include_commands, parents)
         .unwrap_or_else(|| (ProcessTrees::new(), None))
 }
 
@@ -1541,6 +1549,7 @@ fn pane_process_snapshot(
     _roots: &[u32],
     _include_trees: bool,
     _include_commands: bool,
+    _parents: Option<&mut ProcessParents>,
 ) -> (ProcessTrees, Option<ProcessCommands>) {
     (ProcessTrees::new(), None)
 }
@@ -1549,8 +1558,11 @@ fn pane_process_snapshot(
 /// from one platform snapshot. This batched form lets agent detection cover
 /// every pane without one process-table operation per pane. `None` means the
 /// platform cannot tell.
-pub fn descendant_commands(roots: &[u32]) -> Option<ProcessCommands> {
-    pane_process_snapshot(roots, false, true).1
+pub fn descendant_commands(
+    roots: &[u32],
+    parents: Option<&mut ProcessParents>,
+) -> Option<ProcessCommands> {
+    pane_process_snapshot(roots, false, true, parents).1
 }
 
 /// Every process running under `root` (inclusive), depth-first, newest branch
@@ -1636,13 +1648,14 @@ pub fn scan_pane_runtime(
     roots: &[u32],
     include_commands: bool,
 ) -> (Vec<PaneCwdEvidence>, Option<ProcessCommands>) {
-    scan_pane_runtime_scoped(roots, include_commands.then_some(roots))
+    scan_pane_runtime_scoped(roots, include_commands.then_some(roots), None)
 }
 
 /// One OS snapshot, with independent CWD and command-projection demands.
 pub fn scan_pane_runtime_scoped(
     cwd_roots: &[u32],
     command_roots: Option<&[u32]>,
+    parents: Option<&mut ProcessParents>,
 ) -> (Vec<PaneCwdEvidence>, Option<ProcessCommands>) {
     let mut roots = cwd_roots.to_vec();
     if let Some(commands) = command_roots {
@@ -1651,7 +1664,7 @@ pub fn scan_pane_runtime_scoped(
         roots.dedup();
     }
     let mut cache = std::collections::HashMap::new();
-    let (trees, commands) = pane_process_snapshot(&roots, true, command_roots.is_some());
+    let (trees, commands) = pane_process_snapshot(&roots, true, command_roots.is_some(), parents);
     let evidence = cwd_roots
         .iter()
         .map(|&root| {
@@ -2120,7 +2133,7 @@ mod tests {
         let (cwd_only, commands) = super::scan_pane_runtime(&[pid], false);
         assert_eq!(cwd_only.len(), 1);
         assert!(commands.is_none(), "command projection is demand-driven");
-        let (no_cwds, commands) = super::scan_pane_runtime_scoped(&[], Some(&[pid]));
+        let (no_cwds, commands) = super::scan_pane_runtime_scoped(&[], Some(&[pid]), None);
         assert!(
             no_cwds.is_empty(),
             "unrequested CWDs do not receive Git probes"

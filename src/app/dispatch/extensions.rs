@@ -932,12 +932,7 @@ impl App {
     }
 
     pub(super) fn api_module_pane_close(&mut self, method: &str, p: &Value) -> DispatchResult {
-        let _ = (method, p);
-        {
-            let id = self.resolve_pane(p)?.ok_or_else(not_found)?;
-            self.close_pane(id);
-            Ok(json!({"type":"ok"}))
-        }
+        self.api_pane_close(method, p)
     }
 
     pub(super) fn api_mission_snapshot(&mut self, method: &str, p: &Value) -> DispatchResult {

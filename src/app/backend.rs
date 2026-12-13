@@ -474,14 +474,7 @@ impl App {
             ],
         )?;
         let pane_id = self.resolve_backend_runtime(params, true)?;
-        let previous_focus = self
-            .workspaces
-            .get(self.active_ws)
-            .and_then(|workspace| workspace.tabs.get(workspace.active_tab))
-            .map(|tab| tab.layout.focus);
-        self.focus_pane_global(pane_id);
-        let restore = previous_focus.filter(|previous| *previous != pane_id);
-        self.close_pane_restoring(pane_id, restore);
+        self.close_pane(pane_id);
         if self.panes.contains_key(&pane_id) {
             let code = if self.resume_retirement_waiting(pane_id) {
                 "resume_close_pending"
@@ -2492,7 +2485,7 @@ mod tests {
         app.panes[&pane].resume().lock().unwrap().install_private(
             crate::terminal::program_resume::PrivateResume {
                 argv: vec![
-                    "/Users/My Name/bin/python".into(),
+                    cwd.join("My Name/bin/python").display().to_string(),
                     "-c".into(),
                     "secret_marker=1;__import__('time').sleep(999)".into(),
                 ],
@@ -2512,6 +2505,8 @@ mod tests {
                 "python3 -c secret_marker=1;__import__('time').sleep(999)".into(),
                 "/Users/My Name/bin/python -c other_secret".into(),
                 "git".into(),
+                "/usr/bin/tool --token=/private/SECRET".into(),
+                r"tool.exe --config=C:\Users\me\VALUE".into(),
             ],
         );
         let api = app.pane_processes(pane);
@@ -2522,7 +2517,7 @@ mod tests {
                 "pane_id":pane.0.to_string(),
             }))
             .unwrap();
-        assert_eq!(api["executables"], json!(["zsh", "python", "git"]));
+        assert_eq!(api["executables"], json!(["zsh", "python"]));
         assert_eq!(backend["executables"], api["executables"]);
         assert_eq!(api["arguments_exposed"], false);
         assert_eq!(backend["arguments_exposed"], false);
