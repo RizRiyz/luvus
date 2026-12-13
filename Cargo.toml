@@ -79,7 +79,9 @@ toml = "0.8"
 # Format-preserving TOML edits (Kimi's `~/.kimi-code/config.toml` holds the
 # user's API keys + comments, so we edit it in place without a lossy round-trip).
 toml_edit = "0.22"
-bincode = { version = "2", features = ["serde"] }
+# Client/server wire encoding. Pinned exactly: upstream is unmaintained
+# (RUSTSEC-2025-0141) and its 3.x release is not a usable upgrade.
+bincode = { version = "=2.0.1", features = ["serde"] }
 # Cross-platform local IPC: Unix-domain sockets on Unix, named pipes on Windows.
 interprocess = "2"
 # Cross-process startup lock so concurrent clients cannot orphan a live server.
