@@ -17,9 +17,9 @@ fn resume_liveness(
     };
     let owners = owners
         .iter()
-        .map(|(pane, root, pid, start, root_start)| {
-            let alive = owner_still_inside(parents, *root, *pid, start, root_start);
-            (*pane, *pid, alive)
+        .filter_map(|(pane, root, pid, start, root_start)| {
+            let alive = owner_still_inside(parents, *root, *pid, start, root_start)?;
+            Some((*pane, *pid, alive))
         })
         .collect();
     let foreground = foreground
@@ -37,40 +37,34 @@ fn owner_still_inside(
     pid: u32,
     start: &str,
     root_start: &str,
-) -> bool {
-    if root == 0 || pid == 0 {
-        return false;
-    }
-    if crate::platform::process_start_marker(pid).as_deref() != Some(start) {
-        return false;
-    }
-    if crate::platform::process_start_marker(root).as_deref() != Some(root_start) {
-        return false;
+) -> Option<bool> {
+    // A live process can be absent from a partial table, and a listed
+    // process can temporarily lack a readable start marker. Neither alone
+    // proves exit. A changed marker, on the other hand, proves PID reuse.
+    let Some(current) = crate::platform::process_start_marker(pid) else {
+        return (!parents.contains_key(&pid)).then_some(false);
+    };
+    if current != start || crate::platform::process_start_marker(root)? != root_start {
+        return Some(false);
     }
     ancestry_reaches(parents, root, pid)
 }
 
-fn ancestry_reaches(parents: &std::collections::HashMap<u32, u32>, root: u32, pid: u32) -> bool {
-    if pid == root {
-        return true;
-    }
-    let mut current = pid;
-    let mut seen = std::collections::HashSet::new();
-    let mut hops = 0_u16;
-    while hops < 64 && seen.insert(current) {
-        let Some(&parent) = parents.get(&current) else {
-            return false;
-        };
-        if parent == 0 || parent == current {
-            return false;
+fn ancestry_reaches(
+    parents: &crate::platform::ProcessParents,
+    root: u32,
+    mut pid: u32,
+) -> Option<bool> {
+    for _ in 0..=64 {
+        if pid == root {
+            return Some(true);
         }
-        hops = hops.saturating_add(1);
-        if parent == root {
-            return true;
+        if pid == 0 || pid == 1 {
+            return Some(false);
         }
-        current = parent;
+        pid = *parents.get(&pid)?;
     }
-    false
+    None
 }
 
 /// Foreground job liveness follows the private launcher marker file rather
@@ -107,8 +101,11 @@ fn foreground_still_running(
         crate::terminal::program_resume::ForegroundMarker::Unknown => None,
         crate::terminal::program_resume::ForegroundMarker::Startup => Some(true),
         crate::terminal::program_resume::ForegroundMarker::Pid(pid) => {
-            if !ancestry_reaches(parents, root, pid) {
-                return Some(false);
+            match ancestry_reaches(parents, root, pid) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None if crate::platform::process_start_marker(pid).is_some() => return None,
+                None => return Some(false),
             }
             // Re-check that the marker still names this pid so a fast exit
             // cannot be mistaken for a still-running launcher. A failed
@@ -1447,6 +1444,18 @@ mod foreground_liveness_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_owner_ancestry_is_not_limited_by_sibling_count() {
+        let mut parents: HashMap<_, _> = (100..=164).map(|pid| (pid, 42)).collect();
+        assert_eq!(ancestry_reaches(&parents, 42, 164), Some(true));
+        parents.insert(164, 43);
+        assert_eq!(ancestry_reaches(&parents, 42, 164), None);
+        parents.insert(43, 1);
+        assert_eq!(ancestry_reaches(&parents, 42, 164), Some(false));
+        parents.insert(43, 164);
+        assert_eq!(ancestry_reaches(&parents, 42, 164), None);
     }
 
     #[test]

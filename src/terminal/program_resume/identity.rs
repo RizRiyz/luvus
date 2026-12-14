@@ -70,35 +70,48 @@ fn observe_with_parents(
     }
     let root_start = root_start?;
     let chain = ancestor_chain(parents, root, pid)?;
-    if crate::platform::process_start_marker(pid).as_deref() != Some(start_before) {
-        return None;
-    }
-    if crate::platform::process_start_marker(root).as_deref() != Some(root_start) {
-        return None;
-    }
+    // The endpoint markers predate the parent snapshot. Recheck them last,
+    // after collecting user and directory evidence, not just before it.
     let mut markers = Vec::with_capacity(chain.len());
-    for hop in &chain {
-        markers.push((*hop, crate::platform::process_start_marker(*hop)?));
+    for &hop in &chain {
+        markers.push((hop, crate::platform::process_start_marker(hop)?));
     }
-    for (hop, marker) in &markers {
-        if crate::platform::process_start_marker(*hop).as_deref() != Some(marker.as_str()) {
-            return None;
-        }
+    if markers.first()?.1 != start_before || markers.last()?.1 != root_start {
+        return None;
     }
     let user = crate::platform::process_user_marker(pid)?;
     if current_user_marker().as_deref() != Some(user.as_str()) {
         return None;
+    }
+    let cwd = crate::platform::process_cwd(pid).filter(|path| path.is_absolute());
+    for (hop, marker) in markers.into_iter().rev() {
+        if crate::platform::process_start_marker(hop)? != marker {
+            return None;
+        }
     }
     let depth = u16::try_from(chain.len().saturating_sub(1)).ok()?;
     Some((
         ProcessIdentity {
             start: start_before.to_string(),
             user,
-            cwd: crate::platform::process_cwd(pid).filter(|path| path.is_absolute()),
+            cwd,
             direct: pid == root,
         },
         depth,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn observation_rejects_reused_reporter_and_root_pids() {
+    let pid = std::process::id();
+    let start = crate::platform::process_start_marker(pid).unwrap();
+    let parents = HashMap::new();
+    assert!(observe_with_parents(&parents, pid, Some(&start), pid, "old").is_none());
+    assert!(observe_with_parents(&parents, pid, Some("old"), pid, &start).is_none());
+    if current_user_marker().is_some() && crate::platform::process_user_marker(pid).is_some() {
+        assert!(observe_with_parents(&parents, pid, Some(&start), pid, &start).is_some());
+    }
 }
 
 /// `pid` through `root`, inclusive. `None` when the chain is broken, cyclic,

@@ -3,9 +3,19 @@ use super::*;
 use crate::app::tests::repo_with_sibling_worktree;
 use std::sync::mpsc;
 
+// Opt in before App::new so PTY ingestion and snapshot capture see the
+// same setting, including on Windows where the feature defaults off.
+fn resume_env(tag: &str) -> persist::TestEnv {
+    let env = persist::test_env(tag);
+    let mut config = crate::config::Config::default();
+    config.session.program_resume = true;
+    crate::config::save(&config);
+    env
+}
+
 #[test]
 fn program_resume_results_are_fenced_across_disable_and_pty_identity() {
-    let _env = crate::persist::test_env("resume-fence");
+    let _env = resume_env("resume-fence");
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -107,7 +117,7 @@ fn program_resume_results_are_fenced_across_disable_and_pty_identity() {
 
 #[test]
 fn resume_report_is_collected_after_send_clears_output_pending() {
-    let _env = crate::persist::test_env("resume-send-pending");
+    let _env = resume_env("resume-send-pending");
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -160,7 +170,7 @@ fn resume_report_is_collected_after_send_clears_output_pending() {
 
 #[test]
 fn fallback_shell_clears_the_restored_program_label() {
-    let _env = crate::persist::test_env("resume-fallback-label");
+    let _env = resume_env("resume-fallback-label");
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -226,7 +236,7 @@ fn fallback_shell_clears_the_restored_program_label() {
 
 #[test]
 fn unresolved_resume_observation_fails_closed_for_that_pane_only() {
-    let _env = crate::persist::test_env("resume-fail-closed");
+    let _env = resume_env("resume-fail-closed");
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let affected = app.layout().focus;
@@ -239,7 +249,7 @@ fn unresolved_resume_observation_fails_closed_for_that_pane_only() {
         &[],
         app.app_tx.clone(),
         None,
-        "/bin/sh",
+        &crate::platform::resolve_shell(&app.config.shell),
         500,
         crate::terminal::appearance::PaneAppearance::default(),
     );
@@ -327,11 +337,10 @@ fn shutdown_snapshot_keeps_spawn_results() {
 
 #[test]
 fn resume_opt_out_at_startup_scrubs_the_previous_hint() {
-    let _env = persist::test_env("resume-startup-disabled");
+    let _env = resume_env("resume-startup-disabled");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx.clone()).unwrap();
     let id = app.layout().focus;
-    app.config.session.program_resume = true;
     install_resume_hint(&mut app, id, "vim", 42);
     assert!(persist::capture_session(&app).write());
     assert_eq!(saved_resume_programs(&persist::load().unwrap()), ["vim"]);
@@ -348,7 +357,7 @@ fn resume_opt_out_at_startup_scrubs_the_previous_hint() {
 
 #[test]
 fn resume_private_argv_never_becomes_native_agent_flags() {
-    let _env = persist::test_env("resume-private-args");
+    let _env = resume_env("resume-private-args");
     let (tx, _rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -449,7 +458,7 @@ fn queue_resume_report(app: &App, id: PaneId) {
 
 #[test]
 fn capture_omits_a_pending_resume_hint_and_keeps_the_other_pane() {
-    let _env = crate::persist::test_env("resume-capture-pending");
+    let _env = resume_env("resume-capture-pending");
     let (tx, _rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let affected = app.layout().focus;
@@ -479,7 +488,7 @@ fn capture_omits_a_pending_resume_hint_and_keeps_the_other_pane() {
 
 #[test]
 fn shutdown_clears_a_trailing_pending_report_without_the_other_pane() {
-    let _env = crate::persist::test_env("resume-shutdown-pending");
+    let _env = resume_env("resume-shutdown-pending");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let affected = app.layout().focus;
@@ -516,7 +525,7 @@ fn shutdown_clears_a_trailing_pending_report_without_the_other_pane() {
 #[test]
 fn shutdown_settles_paired_pty_exit_in_either_order() {
     for io_first in [true, false] {
-        let _env = crate::persist::test_env(&format!("resume-exit-order-{io_first}"));
+        let _env = resume_env(&format!("resume-exit-order-{io_first}"));
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(80, 24, tx.clone()).unwrap();
         let hinted = app.layout().focus;
@@ -557,7 +566,7 @@ fn shutdown_settles_paired_pty_exit_in_either_order() {
 
 #[test]
 fn shutdown_keeps_a_pane_after_only_one_exit_event() {
-    let _env = crate::persist::test_env("resume-exit-half");
+    let _env = resume_env("resume-exit-half");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx.clone()).unwrap();
     let hinted = app.layout().focus;
@@ -590,7 +599,7 @@ fn shutdown_keeps_a_pane_after_only_one_exit_event() {
 
 #[test]
 fn resume_background_close_preserves_focus_and_waits_for_module_reply() {
-    let _env = persist::test_env("resume-background-close");
+    let _env = resume_env("resume-background-close");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     for method in ["terminal.backend.close", "module.pane.close"] {
@@ -626,7 +635,7 @@ fn resume_background_close_preserves_focus_and_waits_for_module_reply() {
 
 #[test]
 fn resume_last_tab_close_persists_the_closed_workspace_before_reply() {
-    let _env = persist::test_env("resume-last-tab");
+    let _env = resume_env("resume-last-tab");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -650,7 +659,7 @@ fn resume_last_tab_close_persists_the_closed_workspace_before_reply() {
 
 #[test]
 fn resume_close_targets_original_panes_across_splits_and_moves() {
-    let _env = persist::test_env("resume-close-layout");
+    let _env = resume_env("resume-close-layout");
     for action in ["tab.close", "workspace.close", "move"] {
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(100, 30, tx).unwrap();
@@ -680,7 +689,7 @@ fn resume_close_targets_original_panes_across_splits_and_moves() {
 
 #[test]
 fn resume_close_waits_for_save_and_never_releases_a_failed_delete() {
-    let _env = persist::test_env("resume-delete");
+    let _env = resume_env("resume-delete");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -701,7 +710,7 @@ fn resume_close_waits_for_save_and_never_releases_a_failed_delete() {
 #[cfg(unix)]
 #[test]
 fn resume_worktree_remove_waits_for_snapshot_before_git() {
-    let _env = persist::test_env("resume-remove");
+    let _env = resume_env("resume-remove");
     let (base, _, path) = repo_with_sibling_worktree("resume-remove");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
@@ -739,7 +748,7 @@ fn resume_worktree_remove_waits_for_snapshot_before_git() {
 
 #[test]
 fn closed_and_cleared_resume_hints_do_not_return_from_a_stale_snapshot() {
-    let _env = crate::persist::test_env("resume-close-suppress");
+    let _env = resume_env("resume-close-suppress");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let affected = app.layout().focus;
@@ -845,7 +854,7 @@ fn closed_and_cleared_resume_hints_do_not_return_from_a_stale_snapshot() {
 
 #[test]
 fn close_stays_open_when_resume_retirement_cannot_be_saved() {
-    let _env = crate::persist::test_env("resume-close-persist-failed");
+    let _env = resume_env("resume-close-persist-failed");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;
@@ -895,7 +904,7 @@ fn close_stays_open_when_resume_retirement_cannot_be_saved() {
 
 #[test]
 fn failed_clear_retirement_keeps_report_order_and_observation() {
-    let _env = crate::persist::test_env("resume-replay-order");
+    let _env = resume_env("resume-replay-order");
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     let id = app.layout().focus;

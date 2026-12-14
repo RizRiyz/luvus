@@ -1142,8 +1142,14 @@ pub fn save(app: &App) -> bool {
 
 fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
     if snap.workspaces.is_empty() && snap.closed_workspace_paths.is_empty() {
-        if let Err(error) = fs::remove_file(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if !path.parent().is_some_and(sync_session_directory) {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
                 log_persist_failure("persist_clear");
                 return false;
             }
@@ -1189,8 +1195,10 @@ fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
         abandon_snapshot_temp(temp);
         return false;
     }
-    if temp.file.flush().is_err() {
-        log_persist_failure("persist_flush");
+    // flush() alone leaves the new contents in the OS page cache. The
+    // serial writer must not acknowledge a close before they are durable.
+    if temp.file.sync_all().is_err() {
+        log_persist_failure("persist_sync");
         abandon_snapshot_temp(temp);
         return false;
     }
@@ -1210,10 +1218,29 @@ fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
         let _ = fs::remove_file(&tmp);
         return false;
     }
+    if !sync_session_directory(dir) {
+        return false;
+    }
     crate::logging::event(
         crate::logging::EventKind::PersistSave,
         &[crate::logging::Field::Outcome(crate::logging::Outcome::Ok)],
     );
+    true
+}
+
+// Persist the rename (or unlink), not just the file contents. On Windows
+// atomic_replace_file already uses MOVEFILE_WRITE_THROUGH.
+fn sync_session_directory(dir: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    if fs::File::open(dir)
+        .and_then(|file| file.sync_all())
+        .is_err()
+    {
+        log_persist_failure("persist_dir_sync");
+        return false;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     true
 }
 
@@ -1545,6 +1572,14 @@ mod tests {
         let saved = load().expect("the replacement terminal is persisted");
         assert_eq!(saved.workspaces.len(), 1);
         assert!(crate::platform::same_path(&saved.workspaces[0].cwd, &home));
+    }
+
+    #[test]
+    fn session_directory_sync_requires_an_openable_directory() {
+        let _env = test_env("session-directory-sync");
+        let dir = ensure_session_dir();
+        assert!(sync_session_directory(&dir));
+        assert!(!sync_session_directory(&dir.join("missing")));
     }
 
     #[test]

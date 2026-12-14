@@ -62,7 +62,7 @@ function Quote-BatchArg([string]$Arg) {
 }
 try {
   $bytes = [System.IO.File]::ReadAllBytes($argvFile)
-  Remove-Item -LiteralPath $argvFile -Force -ErrorAction SilentlyContinue
+  [System.IO.File]::Delete($argvFile)
   $text = [System.Text.Encoding]::UTF8.GetString($bytes)
   if ($text.EndsWith([char]0)) { $text = $text.Substring(0, $text.Length - 1) }
   $resumeArgs = @($text.Split([char]0))
@@ -71,7 +71,9 @@ try {
     try { Set-Location -LiteralPath $resumeCwd -ErrorAction Stop } catch { return }
   }
   $command = [string]$resumeArgs[0]
-  $resolved = Get-Command -Name ([System.Management.Automation.WildcardPattern]::Escape($command)) -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+  try {
+    $resolved = Get-Command -Name ([System.Management.Automation.WildcardPattern]::Escape($command)) -CommandType Application -TotalCount 1 -ErrorAction Stop
+  } catch { return }
   if ($null -eq $resolved -or -not $resolved.Path -or -not [System.IO.Path]::IsPathRooted($resolved.Path)) { return }
   $command = [string]$resolved.Path
   $argList = @()
@@ -110,7 +112,10 @@ try {
     $null = $process.WaitForExit()
   }
 } finally {
-  Remove-Item -LiteralPath $argvFile, $liveFile -Force -ErrorAction SilentlyContinue
+  # File.Delete is literal and succeeds if the file was already removed.
+  # Remove-Item on the absent argv file sets a failing -Command exit code.
+  [System.IO.File]::Delete($argvFile)
+  [System.IO.File]::Delete($liveFile)
 }
 "#;
 

@@ -6828,6 +6828,9 @@ mod tests {
     #[test]
     fn a_worker_does_not_save_or_restore_a_program_resume_hint() {
         let _env = crate::persist::test_env("worker-program-resume");
+        let mut config = crate::config::Config::default();
+        config.session.program_resume = true;
+        crate::config::save(&config);
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         let interactive = app.layout().focus;

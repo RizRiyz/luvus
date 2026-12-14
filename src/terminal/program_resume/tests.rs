@@ -380,7 +380,7 @@ fn foreground_launcher_quotes_its_path_and_omits_argv() {
     assert!(powershell.contains("'/tmp/resume dir/work'"));
     let read = powershell.find("ReadAllBytes").unwrap();
     let remove = powershell
-        .find("Remove-Item -LiteralPath $argvFile")
+        .find("[System.IO.File]::Delete($argvFile)")
         .unwrap();
     let start = powershell.find("Process]::Start").unwrap();
     assert!(read < remove && remove < located && located < start);
@@ -482,7 +482,7 @@ fn powershell_launch_argv_is_noexit_command_without_the_secret() {
     assert!(command.contains("ArgumentList.Add"));
     assert!(command.contains("WildcardPattern]::Escape($command)"));
     assert!(command.contains("IsPathRooted($resolved.Path)"));
-    let remove = command.find("Remove-Item").unwrap();
+    let remove = command.find("[System.IO.File]::Delete($argvFile)").unwrap();
     let start = command.find("Process]::Start").unwrap();
     assert!(
         remove < start,
@@ -1254,21 +1254,33 @@ fn windows_resume_snapshot_relaunches_private_argv_and_rejects_inherited_acl() {
         assert!(crate::platform::opened_file_is_user_private(&file));
     }
     assert!(!prepared.argv.join(" ").contains("private marker"));
-    let system = portable_pty::native_pty_system();
-    let pair = system.openpty(portable_pty::PtySize::default()).unwrap();
-    let mut cmd = portable_pty::CommandBuilder::new(&prepared.argv[0]);
-    cmd.arg("-NoProfile");
-    for arg in &prepared.argv[1..] {
-        cmd.arg(arg);
-    }
-    let mut shell = pair.slave.spawn_command(cmd).unwrap();
-    drop(pair.slave);
+    // Use the same ConPTY reader and terminal responses as a real pane.
+    // An undrained pseudoconsole can block shell startup before -Command.
+    let (tx, _events) = std::sync::mpsc::channel();
+    let mut argv = prepared.argv;
+    argv.insert(1, "-NoProfile".into());
+    let shell = crate::terminal::pty::Pane::spawn_shell_with(
+        crate::ids::PaneId::alloc(),
+        80,
+        24,
+        dir.clone(),
+        tx,
+        None,
+        &argv[0],
+        &argv,
+        1024 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+    )
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while prepared.live_path.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = shell.kill();
-    let _ = shell.wait();
+    assert!(
+        !prepared.live_path.exists(),
+        "PowerShell did not finish the launch before the deadline"
+    );
+    drop(shell);
     assert_eq!(
         std::fs::read_to_string(dir.join("received")).unwrap(),
         "private marker"
@@ -1293,12 +1305,17 @@ fn powershell_batch_shim_preserves_safe_literal_args_and_rejects_unsafe_ones() {
     let out = dir.join("out.txt");
     let run = |argv: &[String]| {
         let prepared = foreground_resume_in(&dir, "powershell", argv, &dir).unwrap();
-        let status = std::process::Command::new("powershell")
+        let output = std::process::Command::new("powershell")
             .current_dir(&dir)
             .args(["-NoProfile", "-Command", &prepared.argv[3]])
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "PowerShell status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(prepared.cleanup.iter().all(|path| !path.exists()));
     };
     // A bare name absent from PATH must not resolve via CreateProcess's cwd.
