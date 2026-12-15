@@ -119,6 +119,49 @@ try {
 }
 "#;
 
+/// PowerShell ends a single-quoted string at `'` and at the typographic
+/// quotes U+2018 through U+201B. Doubling each one keeps it literal, so a
+/// path such as `x’;cmd;’` stays text.
 fn powershell_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals_double_every_single_quote_form() {
+        assert_eq!(powershell_literal(r"C:\a'b"), r"'C:\a''b'");
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let path = format!(r"C:\x{quote};Start-Process calc;{quote}");
+            assert_eq!(
+                powershell_literal(&path),
+                format!(r"'C:\x{quote}{quote};Start-Process calc;{quote}{quote}'")
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_in_the_directory_cannot_end_the_cwd_literal() {
+        let cwd = Path::new("C:\\src\\proj\u{2019};Start-Process calc;\u{2019}");
+        let script = powershell_command(Path::new("a.argv"), Path::new("a.live"), cwd);
+        let line = script
+            .lines()
+            .find(|line| line.starts_with("$resumeCwd = "))
+            .expect("cwd assignment");
+        assert_eq!(
+            line,
+            "$resumeCwd = 'C:\\src\\proj\u{2019}\u{2019};Start-Process calc;\u{2019}\u{2019}'"
+        );
+    }
 }
