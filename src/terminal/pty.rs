@@ -415,6 +415,17 @@ impl Pane {
         let Some((program, args)) = argv.split_first() else {
             return Err(anyhow::anyhow!("empty resume command"));
         };
+        #[cfg(windows)]
+        let resolved = {
+            // Read the same PATH, registry entries included, that the child gets.
+            let base = CommandBuilder::new(program);
+            let var = |name| base.get_env(name).unwrap_or_default().to_owned();
+            direct_executable(program, &var("PATH"), &var("PATHEXT"))
+                .and_then(|file| file.into_os_string().into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("resume program is not a native executable"))?
+        };
+        #[cfg(windows)]
+        let program = &resolved;
         let mut cmd = CommandBuilder::new(program);
         for arg in args {
             cmd.arg(arg);
@@ -1421,6 +1432,45 @@ fn wrap_paste(text: &str, bracketed: bool) -> Vec<u8> {
     out
 }
 
+/// The executable a direct resume may start on Windows, as an absolute path.
+///
+/// `CreateProcessW` runs a `.bat` or `.cmd` file through cmd.exe, which reads
+/// `&` and `|` in its arguments as syntax, and looks for an unresolved name in
+/// the server's own directory. Accept only an `.exe` or `.com` file from an
+/// absolute location; `None` leaves the pane to the normal shell restore.
+#[cfg(any(windows, test))]
+fn direct_executable(
+    program: &str,
+    path: &std::ffi::OsStr,
+    pathext: &std::ffi::OsStr,
+) -> Option<PathBuf> {
+    let native = |file: &std::path::Path| {
+        file.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com"))
+    };
+    let find = |file: PathBuf| {
+        if native(&file) && file.is_file() {
+            return Some(file);
+        }
+        std::env::split_paths(pathext).find_map(|ext| {
+            let mut name = file.clone().into_os_string();
+            name.push(ext);
+            Some(PathBuf::from(name)).filter(|candidate| candidate.is_file())
+        })
+    };
+    let program = std::path::Path::new(program);
+    let found = if program.is_absolute() {
+        find(program.to_path_buf())
+    } else {
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .find_map(|dir| find(dir.join(program)))
+    };
+    // The first match is the one a shell would run, so a batch shim that
+    // shadows an executable is refused rather than skipped.
+    found.filter(|file| native(file))
+}
+
 fn command_from_argv(argv: &[String]) -> Option<(CommandBuilder, String)> {
     let (program, args) = argv.split_first()?;
     if program.is_empty() {
@@ -2336,6 +2386,64 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn direct_resume_accepts_only_native_executables_from_path() {
+        let root = std::env::temp_dir().join(format!("luvus-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (shims, bin) = (root.join("shims"), root.join("bin"));
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        for file in [
+            bin.join("edit.exe"),
+            bin.join("tool.exe"),
+            shims.join("tool.cmd"),
+            bin.join("old.bat"),
+        ] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let path = std::env::join_paths([shims.as_path(), bin.as_path()]).unwrap();
+        let ext = std::env::join_paths([".com", ".exe", ".bat", ".cmd"]).unwrap();
+        let find = |program: &str| super::direct_executable(program, &path, &ext);
+
+        assert_eq!(find("edit"), Some(bin.join("edit.exe")));
+        assert_eq!(find("edit.exe"), Some(bin.join("edit.exe")));
+        let absolute = bin.join("edit.exe");
+        assert_eq!(find(absolute.to_str().unwrap()), Some(absolute));
+        // Batch files, including one that shadows an executable.
+        assert_eq!(find("tool"), None);
+        assert_eq!(find("old"), None);
+        assert_eq!(find("old.bat"), None);
+        assert_eq!(find(bin.join("old.bat").to_str().unwrap()), None);
+        // Nothing off PATH, and no relative PATH entry.
+        assert_eq!(find("missing.exe"), None);
+        let relative = std::ffi::OsStr::new("bin");
+        assert_eq!(super::direct_executable("edit.exe", relative, &ext), None);
+
+        #[cfg(windows)]
+        {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let batch = bin.join("old.bat").display().to_string();
+            for program in [batch.as_str(), "luvus-missing.exe"] {
+                assert!(super::Pane::spawn_program_deferred(
+                    crate::ids::PaneId::alloc(),
+                    80,
+                    24,
+                    root.clone(),
+                    &[],
+                    tx.clone(),
+                    None,
+                    &[program.to_string(), "a&echo INJECTED".to_string()],
+                    None,
+                    None,
+                    0,
+                    super::PaneAppearance::default(),
+                )
+                .is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn submit_action_writes_one_paste_then_exactly_one_enter() {

@@ -215,7 +215,7 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked platform::windows::tests
-          cargo test --locked -- powershell_ windows_resume_snapshot capture_omits_a_pending_resume_hint_and_keeps_the_other_pane --test-threads=1
+          cargo test --locked -- powershell_ direct_resume_ windows_resume_snapshot capture_omits_a_pending_resume_hint_and_keeps_the_other_pane --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw "OSC 7577 Windows restore failed" }
           cargo test --locked clipboard_image
           cargo test --locked image_paste
