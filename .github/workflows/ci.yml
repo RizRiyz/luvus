@@ -214,6 +214,8 @@ jobs:
       - name: Test Windows protocol boundaries
         shell: pwsh
         run: |
+          # Without this, pwsh reports only the last command's exit code.
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked platform::windows::tests
           cargo test --locked -- powershell_ direct_resume_ windows_resume_snapshot capture_omits_a_pending_resume_hint_and_keeps_the_other_pane --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw "OSC 7577 Windows restore failed" }
