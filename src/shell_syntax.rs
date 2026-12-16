@@ -202,6 +202,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_powershell_passes_accepted_arguments_to_native_programs_and_shims() {
+        // CI has Node, so a missing one there is a failure, not a skip.
+        let node = std::process::Command::new("node").arg("--version").output();
+        if node.is_err() && std::env::var_os("CI").is_none() {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("luvus shell args {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("args.js");
