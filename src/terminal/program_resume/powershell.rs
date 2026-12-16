@@ -23,13 +23,16 @@ pub(super) fn powershell_command(
         powershell_literal(&live_file.display().to_string()),
         powershell_literal(&cwd.display().to_string()),
     );
+    // Always set: a profile may turn on strict mode, where reading an unset
+    // variable is an error.
+    let state = "$luvusResume = @{ Started = $false }";
     let Some((native, native_cwd)) = native else {
-        return launch;
+        return format!("{state}\n{launch}");
     };
     // The launch returns early when it cannot start the program, so it runs in
     // its own block. The agent looks up its conversation by directory.
     format!(
-        "$luvusResume = @{{ Started = $false }}\n& {{\n{launch}}}\n\
+        "{state}\n& {{\n{launch}}}\n\
          if (-not $luvusResume.Started) {{\n\
          try {{ Set-Location -LiteralPath {} -ErrorAction Stop }} catch {{ return }}\n\
          Invoke-Expression {}\n}}\n",
@@ -118,7 +121,7 @@ try {
   }
   try { $process = [System.Diagnostics.Process]::Start($psi) } catch { return }
   if ($null -ne $process) {
-    if ($null -ne $luvusResume) { $luvusResume.Started = $true }
+    $luvusResume.Started = $true
     try {
       if (Test-Path -LiteralPath $liveFile) {
         [System.IO.File]::WriteAllText($liveFile, [string]$process.Id)
@@ -205,7 +208,7 @@ mod tests {
             Path::new(r"C:\x;calc;"),
             None,
         );
-        let lines: Vec<_> = script.lines().take(3).collect();
+        let lines: Vec<_> = script.lines().skip(1).take(3).collect();
         assert_eq!(
             lines,
             [

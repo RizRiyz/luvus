@@ -1601,29 +1601,36 @@ fn powershell_runs_the_native_command_only_when_the_program_cannot_start() {
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(&pane).unwrap();
     let native = "[IO.File]::WriteAllText((Join-Path $PWD 'native'), 'it''s')";
-    let run = |argv: &[String]| {
-        let prepared = super::launch::prepare_foreground(
-            &dir,
-            "powershell",
-            argv,
-            &work,
-            Some((native, &pane)),
-        )
-        .unwrap();
+    let run = |argv: &[String], native: Option<(&str, &Path)>| {
+        let prepared =
+            super::launch::prepare_foreground(&dir, "powershell", argv, &work, native).unwrap();
+        // A profile can turn strict mode on before the launch runs.
+        let command = format!("Set-StrictMode -Version Latest\n{}", prepared.argv[3]);
         let output = std::process::Command::new("powershell")
             .current_dir(&dir)
-            .args(["-NoProfile", "-Command", &prepared.argv[3]])
+            .args(["-NoProfile", "-Command", &command])
             .output()
             .unwrap();
-        assert!(
-            prepared.cleanup.iter().all(|path| !path.exists()),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.trim().is_empty(), "{stderr}");
+        assert!(prepared.cleanup.iter().all(|path| !path.exists()));
     };
-    run(&["cmd.exe".into(), "/d".into(), "/c".into(), "exit 3".into()]);
-    assert!(!pane.join("native").exists(), "the program did start");
-    run(&["luvus-no-such-program".into()]);
+    // The launch waits for the program, so its last write is always there.
+    let slow = [
+        "powershell.exe".to_string(),
+        "-NoProfile".into(),
+        "-Command".into(),
+        "Start-Sleep 1; [IO.File]::WriteAllText((Join-Path $PWD 'done'), 'x')".into(),
+    ];
+    for native in [None, Some((native, pane.as_path()))] {
+        run(&slow, native);
+        std::fs::remove_file(work.join("done")).expect("the launch waited");
+        assert!(!pane.join("native").exists(), "the program did start");
+    }
+    run(
+        &["luvus-no-such-program".into()],
+        Some((native, pane.as_path())),
+    );
     assert_eq!(
         std::fs::read_to_string(pane.join("native")).unwrap(),
         "it's"
