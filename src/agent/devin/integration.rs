@@ -144,6 +144,50 @@ fn group_uses_command(group: &Value, command: &str) -> bool {
         .is_some_and(|hooks| hooks.iter().any(|hook| hook_uses_command(hook, command)))
 }
 
+/// The Windows command Luvus wrote before it doubled typographic quotes. It
+/// never ran for a path that contains one. `None` when it equals the current
+/// command.
+#[cfg(any(windows, test))]
+fn superseded_command(path: &str) -> Option<String> {
+    let literal = format!("& '{}'", path.replace('\'', "''"));
+    let utf16: Vec<u8> = literal.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let current = powershell_hook_command(path);
+    let (prefix, _) = current.rsplit_once(' ')?;
+    let old = format!("{prefix} {}", crate::base64_encode(&utf16));
+    (old != current).then_some(old)
+}
+
+/// Point hooks that still use `old` at `command`, so install and uninstall
+/// treat them as the managed hook.
+#[cfg(any(windows, test))]
+fn adopt_superseded_hooks(value: &mut Value, old: &str, command: &str) {
+    let groups = value
+        .get_mut("hooks")
+        .and_then(|hooks| hooks.get_mut("SessionStart"))
+        .and_then(Value::as_array_mut);
+    for hook in groups
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        if hook_uses_command(hook, old) {
+            hook["command"] = json!(command);
+        }
+    }
+}
+
+/// The config, with hooks from earlier releases brought up to date.
+fn read_managed_config(config: &Path, _script: &Path, _command: &str) -> Result<Value> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut value = read_config(config)?;
+    #[cfg(windows)]
+    if let Some(old) = _script.to_str().and_then(superseded_command) {
+        adopt_superseded_hooks(&mut value, &old, _command);
+    }
+    Ok(value)
+}
+
 /// Devin tolerates JSONC in its config. Luvus cannot rewrite comments without
 /// dropping them, so anything that is not plain JSON is refused unchanged.
 fn read_config(path: &Path) -> Result<Value> {
@@ -222,7 +266,7 @@ fn install() -> Result<()> {
     refuse_symlinked_config(&config)?;
     let script = script_path();
     let command = hook_command(&script)?;
-    let mut value = read_config(&config)?;
+    let mut value = read_managed_config(&config, &script, &command)?;
     register_managed_group(&mut value, &command)?;
 
     let previous_script = match fs::read(&script) {
@@ -255,7 +299,7 @@ fn uninstall() -> Result<()> {
     }
     let script = script_path();
     let command = hook_command(&script)?;
-    let mut value = read_config(&config)?;
+    let mut value = read_managed_config(&config, &script, &command)?;
     let Some(groups) = value
         .get_mut("hooks")
         .and_then(|hooks| hooks.get_mut("SessionStart"))
@@ -680,6 +724,24 @@ mod tests {
         assert_eq!(
             String::from_utf16(&utf16).unwrap(),
             r"& 'C:\Users\a $HOME b `x c''d e %PATH% f\AppData\Roaming\devin\luvus-agent-hook.ps1'"
+        );
+    }
+
+    #[test]
+    fn a_hook_from_before_typographic_quotes_were_doubled_is_replaced() {
+        assert_eq!(superseded_command(&format!(r"C:\it's\{SCRIPT_NAME}")), None);
+        let path = format!("C:\\x\u{2019}y\\{SCRIPT_NAME}");
+        let command = powershell_hook_command(&path);
+        let old = superseded_command(&path).unwrap();
+        let foreign = json!({"hooks": [{"type": "command", "command": "other"}]});
+        let mut value = json!({"hooks": {"SessionStart": [foreign, managed_group(&old)]}});
+        assert!(register_managed_group(&mut value.clone(), &command).is_err());
+
+        adopt_superseded_hooks(&mut value, &old, &command);
+        register_managed_group(&mut value, &command).unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"],
+            json!([foreign, managed_group(&command)])
         );
     }
 
