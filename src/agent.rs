@@ -249,6 +249,7 @@ pub fn resume_command_with_flags(
     // submits it. cmd.exe has no quoting that keeps every character literal.
     let ambiguous = |flag: &String| {
         flag.chars().any(char::is_control)
+            || !syntax.passes_literally(flag)
             || (syntax == ShellSyntax::Cmd && syntax.arg(flag) != *flag)
     };
     if extra.is_empty() || extra.iter().any(ambiguous) {
@@ -969,6 +970,10 @@ mod tests {
         let plain = resume_command("claude", "abc").unwrap();
         // POSIX quoting would let the first apostrophe end a PowerShell string.
         assert!(resume("';calc;'", "pwsh.exe").ends_with(" '--model' ''';calc;'''\r"));
+        // PowerShell would split or run part of these, so the flags are left out.
+        for flag in [r#"a" --other "b"#, "a&calc"] {
+            assert!(!resume(flag, "pwsh.exe").contains("--model"), "{flag:?}");
+        }
         assert!(resume("\u{2019};calc", "powershell").ends_with(" '\u{2019}\u{2019};calc'\r"));
         assert!(resume(r"\'", "fish").ends_with(" ''\\\\''\\'''\r"));
         assert!(resume("opus", "cmd.exe").ends_with(" --model opus\r"));

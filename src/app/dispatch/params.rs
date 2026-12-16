@@ -657,19 +657,12 @@ pub(in crate::app::dispatch) fn agent_start_args(p: &Value) -> Result<Vec<String
 /// Quote `value` as one literal argument for the pane's shell.
 pub(in crate::app::dispatch) fn shell_word(value: &str, shell: &str) -> Result<String, String> {
     let syntax = ShellSyntax::classify(shell);
-    // cmd.exe expands percent/bang variables and treats these glyphs as
-    // syntax even inside some quoting contexts. Refuse ambiguous input
-    // instead of turning an argument into an injected shell command.
-    if syntax == ShellSyntax::Cmd
-        && value.chars().any(|ch| {
-            ch.is_control()
-                || matches!(
-                    ch,
-                    '"' | '%' | '!' | '^' | '&' | '|' | '<' | '>' | '(' | ')'
-                )
-        })
-    {
-        return Err("agent arguments for cmd.exe cannot contain shell metacharacters".to_string());
+    if !syntax.passes_literally(value) {
+        let shell = match syntax {
+            ShellSyntax::Cmd => "cmd.exe",
+            _ => "PowerShell",
+        };
+        return Err(format!("{shell} cannot pass this agent argument unchanged"));
     }
     Ok(syntax.quote(value))
 }
@@ -886,6 +879,8 @@ mod shell_word_tests {
         );
         assert_eq!(shell_word(r"\'", "fish").unwrap(), r"''\\''\'''");
         assert!(shell_word("a&calc", "cmd.exe").is_err());
+        assert!(shell_word("a&calc", "powershell.exe").is_err());
+        assert!(shell_word(r#"{"a":1}"#, "powershell.exe").is_err());
     }
 
     #[test]

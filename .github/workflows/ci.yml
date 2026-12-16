@@ -217,6 +217,7 @@ jobs:
           # Without this, pwsh reports only the last command's exit code.
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked platform::windows::tests
+          cargo test --locked shell_syntax::tests
           cargo test --locked clipboard_image
           cargo test --locked image_paste
           cargo test --locked app::cwd::tests

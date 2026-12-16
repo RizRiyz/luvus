@@ -92,6 +92,32 @@ impl ShellSyntax {
         }
     }
 
+    /// Whether a program started from this shell receives quoted `s` unchanged.
+    ///
+    /// Windows PowerShell rebuilds a native command line itself: it drops
+    /// empty arguments, leaves `"` unescaped, and adds quotes only around
+    /// whitespace. A `.cmd` agent shim then has cmd.exe read that line.
+    pub(crate) fn passes_literally(self, s: &str) -> bool {
+        let spaced = s.contains(char::is_whitespace);
+        match self {
+            Self::Posix | Self::Nushell => true,
+            Self::PowerShell => {
+                !s.is_empty()
+                    && !s.contains(['"', '%'])
+                    && !(spaced && s.ends_with('\\'))
+                    && (spaced || !s.contains(['&', '|', '<', '>', '^']))
+            }
+            // cmd.exe expands percent/bang variables and treats these glyphs
+            // as syntax even inside some quoting contexts. A final backslash
+            // would escape the closing quote.
+            Self::Cmd => {
+                !s.contains(['"', '%', '!', '^', '&', '|', '<', '>', '(', ')'])
+                    && !s.contains(char::is_control)
+                    && !s.ends_with('\\')
+            }
+        }
+    }
+
     /// Leave plain identifier tokens bare and quote anything else.
     pub(crate) fn arg(self, s: &str) -> String {
         let plain = !s.is_empty()
@@ -137,6 +163,96 @@ mod tests {
     fn posix_keeps_backslashes_outside_the_quotes() {
         assert_eq!(ShellSyntax::Posix.quote(r"a\b"), r"'a'\\'b'");
         assert_eq!(ShellSyntax::Posix.quote(r"\'"), r"''\\''\'''");
+    }
+
+    #[test]
+    fn arguments_a_windows_shell_would_change_are_not_literal() {
+        let shell = ShellSyntax::PowerShell;
+        for arg in [
+            "",
+            r#"{"a":1}"#,
+            r#"a" --flag "b"#,
+            "a&calc",
+            "a|b",
+            "a^b",
+            "%PATH%",
+            r"C:\a b\",
+        ] {
+            assert!(!shell.passes_literally(arg), "{arg:?}");
+        }
+        for arg in [
+            "plain",
+            "a & b",
+            "it's",
+            "Bash(git:*)",
+            r"C:\a\",
+            r"C:\a b",
+            "done!",
+        ] {
+            assert!(shell.passes_literally(arg), "{arg:?}");
+        }
+        assert!(!ShellSyntax::Cmd.passes_literally("a&calc"));
+        assert!(!ShellSyntax::Cmd.passes_literally(r"C:\a\"));
+        assert!(ShellSyntax::Cmd.passes_literally(r"C:\a b"));
+        assert!(ShellSyntax::Posix.passes_literally(r#"{"a":1}"#));
+    }
+
+    /// Start a native program and a batch shim from Windows PowerShell and
+    /// compare the arguments each one receives.
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_passes_accepted_arguments_to_native_programs_and_shims() {
+        let dir = std::env::temp_dir().join(format!("luvus shell args {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("args.js");
+        std::fs::write(
+            &script,
+            "require('fs').writeFileSync(process.env.LUVUS_TEST_ARGS, JSON.stringify(process.argv.slice(2)))",
+        )
+        .unwrap();
+        let shim = dir.join("agent.cmd");
+        std::fs::write(&shim, "@node \"%~dp0args.js\" %*\r\n").unwrap();
+        let out = dir.join("args.json");
+        let syntax = ShellSyntax::PowerShell;
+        let args = [
+            "--model",
+            "two words",
+            "a & b | c > d",
+            "it's",
+            "x\u{2019};calc;\u{2019}",
+            "Bash(git:*)",
+            "a,b;c=d",
+            r"C:\a\",
+            r"C:\a b",
+            "done!",
+            "$HOME `id` $(id)",
+        ];
+        assert!(args.iter().all(|arg| syntax.passes_literally(arg)));
+        let quoted: String = args
+            .iter()
+            .map(|arg| format!(" {}", syntax.quote(arg)))
+            .collect();
+        let shim = syntax.invoke(&syntax.quote(&shim.to_string_lossy()));
+        let node = format!(
+            "{} {}",
+            syntax.invoke(&syntax.quote("node")),
+            syntax.quote(&script.to_string_lossy())
+        );
+        for program in [node, shim] {
+            let _ = std::fs::remove_file(&out);
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("{program}{quoted}"))
+                .env("LUVUS_TEST_ARGS", &out)
+                .output()
+                .unwrap();
+            let received = std::fs::read_to_string(&out).unwrap_or_else(|_| {
+                panic!("{program}: {}", String::from_utf8_lossy(&output.stderr))
+            });
+            let received: Vec<String> = serde_json::from_str(&received).unwrap();
+            assert_eq!(received, args, "{program}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Print each argument through a real shell and compare the bytes. Shells
