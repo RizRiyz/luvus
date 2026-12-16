@@ -15,6 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::shell_syntax::ShellSyntax;
+
 pub(crate) mod aider;
 pub(crate) mod amp;
 pub(crate) mod antigravity;
@@ -230,22 +232,34 @@ fn filter_launch_flags(agent: &str, launch: &[String]) -> Vec<String> {
 
 /// Like [`resume_command`], but re-applies the flags the pane was launched with
 /// (docs/62). Session-selection flags are filtered first so they cannot conflict
-/// with the fresh session id, then each kept flag is shell-quoted and appended
-/// after the resume reference, where every supported agent accepts trailing
-/// flags. Falls back to the plain resume command when nothing survives the filter.
+/// with the fresh session id, then each kept flag is quoted for `shell` and
+/// appended after the resume reference, where every supported agent accepts
+/// trailing flags. Falls back to the plain resume command when nothing survives
+/// the filter, or when `shell` cannot take every flag literally.
 pub fn resume_command_with_flags(
     agent: &str,
     session_id: &str,
     launch: &[String],
+    shell: &str,
 ) -> Option<String> {
     let base = resume_command(agent, session_id)?;
     let extra = filter_launch_flags(agent, launch);
-    if extra.is_empty() {
+    let syntax = ShellSyntax::classify(shell);
+    // The line is typed into most shells, where a control character edits or
+    // submits it. cmd.exe has no quoting that keeps every character literal.
+    let ambiguous = |flag: &String| {
+        flag.chars().any(char::is_control)
+            || (syntax == ShellSyntax::Cmd && syntax.arg(flag) != *flag)
+    };
+    if extra.is_empty() || extra.iter().any(ambiguous) {
         return Some(base);
     }
     let quoted = extra
         .iter()
-        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .map(|flag| match syntax {
+            ShellSyntax::Cmd => flag.clone(),
+            _ => syntax.quote(flag),
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let body = base.trim_end_matches(['\r', '\n']);
@@ -264,9 +278,10 @@ pub fn resume_for(
     session_id: &str,
     launch: Option<&[String]>,
     keep_flags: bool,
+    shell: &str,
 ) -> Option<String> {
     match launch.filter(|_| keep_flags) {
-        Some(flags) => resume_command_with_flags(agent, session_id, flags),
+        Some(flags) => resume_command_with_flags(agent, session_id, flags, shell),
         None => resume_command(agent, session_id),
     }
 }
@@ -845,7 +860,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>();
-        let cmd = resume_command_with_flags("claude", "abc", &launch).unwrap();
+        let cmd = resume_command_with_flags("claude", "abc", &launch, "sh").unwrap();
         // The id still comes from resume_command; kept flags follow, \r preserved.
         assert!(cmd.starts_with("claude --resume 'abc'"));
         assert!(cmd.contains("'--model' 'opus'"));
@@ -858,7 +873,7 @@ mod tests {
             .map(|value| value.to_string())
             .collect::<Vec<_>>();
         assert_eq!(
-            resume_command_with_flags("opencode2", "ses_2", &opencode2_launch).as_deref(),
+            resume_command_with_flags("opencode2", "ses_2", &opencode2_launch, "sh").as_deref(),
             Some("opencode --session 'ses_2' '--standalone'\r")
         );
 
@@ -876,7 +891,7 @@ mod tests {
         .map(|value| value.to_string())
         .collect::<Vec<_>>();
         assert_eq!(
-            resume_command_with_flags("devin", "quiet-meadow", &devin_launch).as_deref(),
+            resume_command_with_flags("devin", "quiet-meadow", &devin_launch, "sh").as_deref(),
             Some("devin --resume 'quiet-meadow' '--permission-mode' 'auto'\r")
         );
 
@@ -887,16 +902,16 @@ mod tests {
             .map(|s| s.to_string())
             .collect::<Vec<_>>();
         assert_eq!(
-            resume_command_with_flags("claude", "abc", &only_sel).unwrap(),
+            resume_command_with_flags("claude", "abc", &only_sel, "sh").unwrap(),
             base
         );
         assert_eq!(
-            resume_command_with_flags("claude", "abc", &[]).unwrap(),
+            resume_command_with_flags("claude", "abc", &[], "sh").unwrap(),
             base
         );
 
         // Unknown agent is None, exactly like resume_command.
-        assert!(resume_command_with_flags("nope", "x", &["--model".into()]).is_none());
+        assert!(resume_command_with_flags("nope", "x", &["--model".into()], "sh").is_none());
     }
 
     /// All four combinations of "the snapshot has flags" x "the user wants them"
@@ -907,22 +922,28 @@ mod tests {
         let plain = resume_command("claude", "abc").unwrap();
 
         // Flags present and wanted: replayed.
-        let with = resume_for("claude", "abc", Some(&flags), true).unwrap();
+        let with = resume_for("claude", "abc", Some(&flags), true, "sh").unwrap();
         assert!(with.contains("'--model' 'opus'"), "{with}");
 
         // Flags present but turned off in Settings: the plain command, exactly as
         // before the feature existed.
         assert_eq!(
-            resume_for("claude", "abc", Some(&flags), false).unwrap(),
+            resume_for("claude", "abc", Some(&flags), false, "sh").unwrap(),
             plain
         );
 
         // An older snapshot has no flags at all, either way.
-        assert_eq!(resume_for("claude", "abc", None, true).unwrap(), plain);
-        assert_eq!(resume_for("claude", "abc", None, false).unwrap(), plain);
+        assert_eq!(
+            resume_for("claude", "abc", None, true, "sh").unwrap(),
+            plain
+        );
+        assert_eq!(
+            resume_for("claude", "abc", None, false, "sh").unwrap(),
+            plain
+        );
 
         // Unknown agent stays None however it is called.
-        assert!(resume_for("nope", "abc", Some(&flags), true).is_none());
+        assert!(resume_for("nope", "abc", Some(&flags), true, "sh").is_none());
     }
 
     #[test]
@@ -937,6 +958,22 @@ mod tests {
             None,
             "Codex must not guess another active rollout from the shared cwd"
         );
+    }
+
+    #[test]
+    fn resume_flags_are_quoted_for_the_shell_that_reads_them() {
+        let resume = |arg: &str, shell: &str| {
+            let flags = ["--model".to_string(), arg.to_string()];
+            resume_command_with_flags("claude", "abc", &flags, shell).unwrap()
+        };
+        let plain = resume_command("claude", "abc").unwrap();
+        // POSIX quoting would let the first apostrophe end a PowerShell string.
+        assert!(resume("';calc;'", "pwsh.exe").ends_with(" '--model' ''';calc;'''\r"));
+        assert!(resume("\u{2019};calc", "powershell").ends_with(" '\u{2019}\u{2019};calc'\r"));
+        assert!(resume(r"\'", "fish").ends_with(" ''\\\\''\\'''\r"));
+        assert!(resume("opus", "cmd.exe").ends_with(" --model opus\r"));
+        assert_eq!(resume("a&calc", "cmd.exe"), plain);
+        assert_eq!(resume("\u{3}calc", "zsh"), plain);
     }
 
     #[test]

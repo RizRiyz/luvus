@@ -421,7 +421,7 @@ impl App {
             return;
         };
         let shell = target.command.clone();
-        let mut command = match shell_word(kind, &shell) {
+        let mut command = match shell_program(kind, &shell) {
             Ok(word) => word,
             Err(message) => {
                 if created {

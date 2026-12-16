@@ -622,6 +622,10 @@ the pane, queues the launch as one submitted shell action, reserves the unique
 name, and waits for manifest-driven detection without composing separate UHP
 requests.
 
+Each argument reaches the agent as one literal value in the pane's shell. An
+argument that contains a control character, such as a line break or tab, returns
+`invalid_request`, as does one that `cmd.exe` cannot take literally.
+
 `agent.prompt` takes `target`, `text`, optional `strict` (default `false`),
 optional `terminal_id` (the current PTY lifetime),
 optional `wait` (default `false`),
