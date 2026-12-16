@@ -9,22 +9,15 @@ use std::path::Path;
 /// `cmd.exe /d /s /c` only when every argument can be preserved literally
 /// without batch metacharacter expansion; otherwise the launch fails closed.
 pub(super) fn powershell_command(argv_file: &Path, live_file: &Path, cwd: &Path) -> String {
-    POWERSHELL_COMMAND
-        .replace(
-            "@@ARGV@@",
-            &powershell_literal(&argv_file.display().to_string()),
-        )
-        .replace(
-            "@@LIVE@@",
-            &powershell_literal(&live_file.display().to_string()),
-        )
-        .replace("@@CWD@@", &powershell_literal(&cwd.display().to_string()))
+    format!(
+        "$argvFile = {}\n$liveFile = {}\n$resumeCwd = {}\n{POWERSHELL_COMMAND}",
+        powershell_literal(&argv_file.display().to_string()),
+        powershell_literal(&live_file.display().to_string()),
+        powershell_literal(&cwd.display().to_string()),
+    )
 }
 
-const POWERSHELL_COMMAND: &str = r#"$argvFile = @@ARGV@@
-$liveFile = @@LIVE@@
-$resumeCwd = @@CWD@@
-function Quote-Win32Arg([string]$Arg) {
+const POWERSHELL_COMMAND: &str = r#"function Quote-Win32Arg([string]$Arg) {
   if ($null -eq $Arg) { $Arg = '' }
   if ($Arg.Length -gt 0 -and $Arg -notmatch '[\s"]') { return $Arg }
   $sb = New-Object System.Text.StringBuilder
@@ -162,6 +155,23 @@ mod tests {
         assert_eq!(
             line,
             "$resumeCwd = 'C:\\src\\proj\u{2019}\u{2019};Start-Process calc;\u{2019}\u{2019}'"
+        );
+    }
+    #[test]
+    fn a_path_is_inserted_once_and_never_expanded_again() {
+        let script = powershell_command(
+            Path::new(r"C:\@@CWD@@\a.argv"),
+            Path::new(r"C:\@@ARGV@@\{}\a.live"),
+            Path::new(r"C:\x;calc;"),
+        );
+        let lines: Vec<_> = script.lines().take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                r"$argvFile = 'C:\@@CWD@@\a.argv'",
+                r"$liveFile = 'C:\@@ARGV@@\{}\a.live'",
+                r"$resumeCwd = 'C:\x;calc;'",
+            ]
         );
     }
 }
