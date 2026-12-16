@@ -105,7 +105,7 @@ pub(super) fn prepare_foreground(
                 shell.to_string(),
                 "-NoExit".to_string(),
                 "-Command".to_string(),
-                powershell_command(&argv_path, &live_path, cwd),
+                powershell_command(&argv_path, &live_path, cwd, native),
             ],
             extra_env: Vec::new(),
             cleanup: cleanup.clone(),

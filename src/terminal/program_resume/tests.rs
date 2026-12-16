@@ -375,7 +375,7 @@ fn foreground_launcher_quotes_its_path_and_omits_argv() {
     assert!(close < count && count < launch);
     assert!(script.contains("trap : INT QUIT"));
     assert!(!script.contains("secret arg"));
-    let powershell = powershell_command(&argv_file, &live_file, &cwd);
+    let powershell = powershell_command(&argv_file, &live_file, &cwd, None);
     let located = powershell.find("Set-Location -LiteralPath").unwrap();
     assert!(powershell.contains("'/tmp/resume dir/work'"));
     let read = powershell.find("ReadAllBytes").unwrap();
@@ -1590,6 +1590,44 @@ fn windows_resume_snapshot_relaunches_private_argv_and_rejects_inherited_acl() {
         .1
         .program_resume
         .is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn powershell_runs_the_native_command_only_when_the_program_cannot_start() {
+    let _env = crate::persist::test_env("resume-native");
+    let dir = crate::persist::ensure_session_dir();
+    let (work, pane) = (dir.join("work"), dir.join("pane's own"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&pane).unwrap();
+    let native = "[IO.File]::WriteAllText((Join-Path $PWD 'native'), 'it''s')";
+    let run = |argv: &[String]| {
+        let prepared = super::launch::prepare_foreground(
+            &dir,
+            "powershell",
+            argv,
+            &work,
+            Some((native, &pane)),
+        )
+        .unwrap();
+        let output = std::process::Command::new("powershell")
+            .current_dir(&dir)
+            .args(["-NoProfile", "-Command", &prepared.argv[3]])
+            .output()
+            .unwrap();
+        assert!(
+            prepared.cleanup.iter().all(|path| !path.exists()),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["cmd.exe".into(), "/d".into(), "/c".into(), "exit 3".into()]);
+    assert!(!pane.join("native").exists(), "the program did start");
+    run(&["luvus-no-such-program".into()]);
+    assert_eq!(
+        std::fs::read_to_string(pane.join("native")).unwrap(),
+        "it's"
+    );
 }
 
 #[cfg(windows)]

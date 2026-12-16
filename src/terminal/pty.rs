@@ -786,8 +786,10 @@ impl Pane {
                 } else if let Some(fallback_cmd) = fallback.as_ref() {
                     used_fallback = true;
                     crate::terminal::program_resume::remove_resume_paths(&cleanup_on_failure);
-                    let mut fallback_dirs = directories.clone();
-                    for candidate in worker_fallback_shell_cwds {
+                    // The pane's own directories come first. The failed
+                    // program may have reported an unrelated one.
+                    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+                    for candidate in worker_fallback_shell_cwds.into_iter().chain(directories) {
                         if candidate.is_dir() && !fallback_dirs.contains(&candidate) {
                             fallback_dirs.push(candidate);
                         }
@@ -2142,6 +2144,38 @@ mod reap_tests {
             "the surviving pane's child is untouched by its neighbour closing"
         );
         drop(keep);
+    }
+
+    #[test]
+    fn a_failed_direct_resume_falls_back_in_the_panes_own_directory() {
+        let root = std::env::temp_dir().join(format!("luvus-fallback-dir-{}", std::process::id()));
+        let (program_dir, pane_dir) = (root.join("program"), root.join("pane"));
+        std::fs::create_dir_all(&program_dir).unwrap();
+        std::fs::create_dir_all(&pane_dir).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let pane = Pane::spawn_program_deferred(
+            PaneId::alloc(),
+            80,
+            24,
+            program_dir,
+            std::slice::from_ref(&pane_dir),
+            tx,
+            None,
+            &["/no/such/luvus-program-resume".into()],
+            Some("/bin/sh"),
+            Some(&["/bin/sh".into(), "-c".into(), "echo x > started".into()]),
+            500,
+            PaneAppearance::default(),
+        )
+        .expect("argv is non-empty");
+        let started = pane_dir.join("started");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started.exists(), "the fallback ran in another directory");
+        drop(pane);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
