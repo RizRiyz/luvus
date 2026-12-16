@@ -1,13 +1,13 @@
 //! App-side OSC 7577 observation and ordered session saves.
 use super::*;
-use crate::terminal::program_resume::{ProcessIdentity, Report};
+use crate::terminal::program_resume::{ProcessIdentity, Report, ReportAction};
 
 #[cfg(test)]
 mod tests;
 
 pub(super) const RESUME_CLOSE_PENDING: &str = "resume_close_pending";
 
-fn send_resume_close_reply(request: crate::ipc::api::ApiRequest, closed: bool) {
+fn send_resume_close_reply(request: crate::ipc::api::ApiRequest, closed: bool, revision: u64) {
     let body = if request.method.starts_with("terminal.backend.") {
         if closed {
             json!({"id":request.id,"result":{
@@ -23,7 +23,7 @@ fn send_resume_close_reply(request: crate::ipc::api::ApiRequest, closed: bool) {
             .envelope(&request.id)
         }
     } else if closed {
-        json!({"id":request.id,"result":{"type":"ok"}}).to_string()
+        json!({"id":request.id,"result":{"type":"ok","revision":revision}}).to_string()
     } else {
         json!({"id":request.id,"error":{
             "code":"persist_failed",
@@ -46,6 +46,9 @@ pub(super) enum ResumeJob {
         root: u32,
         start: String,
         reports: Vec<Observed>,
+        /// When the clear was accepted. The save can outlast the acceptance
+        /// window, and the old command must not return because of that.
+        accepted_at: u64,
     },
 }
 
@@ -115,14 +118,16 @@ impl App {
                 } else {
                     self.commit_close(save.action, &save.panes);
                     if let Some(reply) = save.reply {
-                        send_resume_close_reply(reply, true);
+                        let revision = crate::ipc::api::current_sequence(&self.events);
+                        send_resume_close_reply(reply, true, revision);
                     }
                     continue;
                 }
             }
             self.show_toast("could not save the close operation");
             if let Some(reply) = save.reply {
-                send_resume_close_reply(reply, false);
+                let revision = crate::ipc::api::current_sequence(&self.events);
+                send_resume_close_reply(reply, false, revision);
             }
         }
         if saved {
@@ -135,9 +140,10 @@ impl App {
                     root,
                     start,
                     reports,
+                    accepted_at,
                 }) = self.resume_jobs.remove(&id)
                 {
-                    self.apply_program_resume(id, epoch, root, start, reports);
+                    self.apply_resume_reports(id, epoch, root, start, reports, accepted_at);
                     self.collect_program_resume(id);
                 }
             }
@@ -534,6 +540,21 @@ impl App {
         root_start: String,
         reports: Vec<Observed>,
     ) -> bool {
+        let now = crate::automation::unix_now();
+        self.apply_resume_reports(id, epoch, root, root_start, reports, now)
+    }
+
+    /// `accepted_at` judges the age of clears only. A command is always judged
+    /// at the current time, so a delay can forget one but never bring it back.
+    fn apply_resume_reports(
+        &mut self,
+        id: PaneId,
+        epoch: u64,
+        root: u32,
+        root_start: String,
+        reports: Vec<Observed>,
+        accepted_at: u64,
+    ) -> bool {
         if !self.config.session.program_resume {
             return false;
         }
@@ -557,16 +578,17 @@ impl App {
         }
         let mut changed = false;
         let mut program = None;
-        let applied_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = crate::automation::unix_now();
         let mut reports = reports.into_iter();
         while let Some((report, observed)) = reports.next() {
+            let judged_at = match report.action {
+                Some(ReportAction::Command { .. }) => now,
+                _ => accepted_at,
+            };
             if resume.retires_command(
                 &report,
                 observed.as_ref().map(|(process, _)| process),
-                applied_at,
+                judged_at,
             ) {
                 let reports = std::iter::once((report, observed)).chain(reports).collect();
                 self.resume_jobs.insert(
@@ -576,6 +598,7 @@ impl App {
                         root,
                         start: root_start,
                         reports,
+                        accepted_at,
                     },
                 );
                 break;
@@ -584,7 +607,7 @@ impl App {
                 Some((process, depth)) => (Some(process), Some(depth)),
                 None => (None, None),
             };
-            if resume.apply_observed(report, process, depth) {
+            if resume.apply_observed_at(report, process, depth, judged_at) {
                 changed = true;
                 program = resume
                     .command()

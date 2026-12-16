@@ -563,22 +563,10 @@ impl ProgramResume {
             && self.accepts(report, process, now)
     }
 
-    pub(crate) fn apply_observed(
-        &mut self,
-        report: Report,
-        process: Option<ProcessIdentity>,
-        rank: Option<u16>,
-    ) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.apply_observed_at(report, process, rank, now)
-    }
-
-    /// `now` is the unix time at which the report is applied. A delayed
+    /// `now` is the unix time at which the report is judged. A delayed
     /// observation must not reinstate a command after its acceptance window,
-    /// including after a tombstone from that window has expired.
+    /// including after a tombstone from that window has expired. A clear that
+    /// was already accepted keeps the time of that decision.
     pub(crate) fn apply_observed_at(
         &mut self,
         report: Report,

@@ -1002,3 +1002,92 @@ fn failed_clear_retirement_keeps_report_order_and_observation() {
     );
     app.drain_io_jobs();
 }
+
+#[test]
+fn an_accepted_clear_survives_a_save_longer_than_the_acceptance_window() {
+    let _env = resume_env("resume-late-clear");
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    let id = app.layout().focus;
+    install_resume_hint(&mut app, id, "nvim", 4);
+    let root = app.panes[&id]
+        .child_pid
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let start = app.panes[&id]
+        .terminal_runtime()
+        .and_then(|runtime| runtime.start_marker)
+        .unwrap();
+    let epoch = app.panes[&id].resume().lock().unwrap().epoch();
+    let accepted_at = crate::automation::unix_now() - 300;
+    let observed = |pid, action| {
+        (
+            Report {
+                pid,
+                time: accepted_at,
+                action: Some(action),
+            },
+            Some((
+                ProcessIdentity {
+                    start: "live".into(),
+                    user: "user".into(),
+                    cwd: None,
+                    direct: false,
+                },
+                1,
+            )),
+        )
+    };
+    let reports = vec![
+        observed(root, ReportAction::Clear),
+        observed(
+            root + 1,
+            ReportAction::Command {
+                argv: vec!["vim".into()],
+                cwd: None,
+            },
+        ),
+    ];
+    app.apply_resume_reports(id, epoch, root, start, reports, accepted_at);
+    assert!(matches!(
+        app.resume_jobs.get(&id),
+        Some(ResumeJob::Clear { .. })
+    ));
+    pump_resume_io(&mut app, &rx);
+    assert!(!app.resume_jobs.contains_key(&id));
+    assert!(
+        app.panes[&id].resume().lock().unwrap().command().is_none(),
+        "the old command is gone, and a late new one is refused"
+    );
+    assert!(persist::capture_session(&app).write());
+    assert!(saved_resume_programs(&persist::load().unwrap()).is_empty());
+    app.drain_io_jobs();
+}
+
+#[test]
+fn a_close_that_waits_for_a_save_replies_with_the_revision() {
+    let _env = resume_env("resume-close-revision");
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    let first = app.layout().focus;
+    let id = app.split_pane(first, Axis::Col, false).expect("sibling");
+    install_resume_hint(&mut app, id, "nvim", 4);
+    let (reply_tx, reply_rx) = mpsc::channel();
+    app.handle_event(AppEvent::Api(crate::ipc::api::ApiRequest {
+        id: "close".into(),
+        method: "pane.close".into(),
+        params: json!({"pane": id.0.to_string()}),
+        reply: reply_tx,
+    }));
+    assert!(reply_rx.try_recv().is_err(), "the close waits for the save");
+    while app.session_save_inflight {
+        let event = rx.recv_timeout(Duration::from_secs(5)).expect("save");
+        app.handle_event(event);
+    }
+    let response: Value =
+        serde_json::from_str(&reply_rx.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
+    assert!(!app.panes.contains_key(&id));
+    assert_eq!(response["result"]["type"], "ok", "{response}");
+    let revision = response["result"]["revision"].as_u64().expect("revision");
+    assert!(revision > 0 && revision <= crate::ipc::api::current_sequence(&app.events));
+    app.drain_io_jobs();
+}
