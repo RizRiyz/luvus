@@ -727,11 +727,17 @@ fn resume_worktree_remove_waits_for_snapshot_before_git() {
         app.handle_event(AppEvent::Api(ApiRequest {
             id: "remove".into(),
             method: "worktree.remove".into(),
-            params: json!({"path":path,"force":true}),
+            params: json!({
+                "path":path,
+                "force":true,
+                "if_revision":crate::ipc::api::current_sequence(&app.events)
+            }),
             reply,
         }));
         assert!(path.exists());
         assert!(result.try_recv().is_err());
+        // Unrelated activity while the session is being saved.
+        app.emit_event("test.activity", json!({}));
         pump_resume_io(&mut app, &rx);
         let response = result.try_recv().unwrap();
         assert!(

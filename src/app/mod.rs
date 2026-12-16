@@ -4349,7 +4349,7 @@ impl App {
                                             &shell,
                                             argv,
                                             &launch.cwd,
-                                            resume.as_deref(),
+                                            resume.as_deref().map(|text| (text, cwd.as_path())),
                                         )?;
                                         let pane = Pane::spawn_shell_with_deferred(
                                             id,

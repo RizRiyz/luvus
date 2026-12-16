@@ -134,7 +134,10 @@ impl ResumeCommand {
 
     fn from_private(value: PrivateResume) -> Option<Self> {
         if value.argv.len() > MAX_ARGS
-            || value.argv.iter().any(|arg| arg.contains('\0'))
+            || value
+                .argv
+                .iter()
+                .any(|arg| arg.chars().any(char::is_control))
             || !command_name(value.argv.first()?)
             || value
                 .reported_cwd

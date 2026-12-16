@@ -1,5 +1,5 @@
 //! Restore plans, owner-private staging and foreground job markers.
-use super::posix::{posix_launcher, posix_script_launch};
+use super::posix::{argv_lines, posix_launcher, posix_script_launch};
 use super::powershell::powershell_command;
 use super::*;
 
@@ -60,7 +60,7 @@ pub(crate) fn foreground_resume(
     shell: &str,
     argv: &[String],
     cwd: &Path,
-    native: Option<&str>,
+    native: Option<(&str, &Path)>,
 ) -> Option<ForegroundResume> {
     if argv.is_empty() {
         return None;
@@ -85,13 +85,17 @@ pub(super) fn prepare_foreground(
     shell: &str,
     argv: &[String],
     cwd: &Path,
-    native: Option<&str>,
+    native: Option<(&str, &Path)>,
 ) -> Option<ForegroundResume> {
     let kind = shell_kind(shell)?;
+    let staged = match kind {
+        ShellKind::PowerShell => argv_bytes(argv),
+        _ => argv_lines(argv)?,
+    };
     let argv_path = private_nonce_path(dir, "argv")?;
     let live_path = private_nonce_path(dir, "live")?;
     let mut cleanup = vec![argv_path.clone(), live_path.clone()];
-    if !write_secret(&argv_path, &argv_bytes(argv)) || !write_secret(&live_path, b"") {
+    if !write_secret(&argv_path, &staged) || !write_secret(&live_path, b"") {
         remove_resume_paths(&cleanup);
         return None;
     }
@@ -113,7 +117,14 @@ pub(super) fn prepare_foreground(
                 return None;
             };
             cleanup.push(script_path.clone());
-            let script = posix_launcher(&argv_path, &script_path, &live_path, cwd, native);
+            let script = posix_launcher(
+                &argv_path,
+                &script_path,
+                &live_path,
+                cwd,
+                argv.len(),
+                native,
+            );
             write_secret(&script_path, script.as_bytes())
                 .then(|| {
                     posix_script_launch(dir, shell, kind, &script_path, &live_path, &mut cleanup)
@@ -150,7 +161,8 @@ fn shell_kind(shell: &str) -> Option<ShellKind> {
 }
 
 /// Delete resume staging files left behind when a shell crashed before it
-/// opened them. Names are the nonce files this module creates, nothing else.
+/// opened them, and a snapshot that a crash left half written. Names are the
+/// nonce files Luvus creates, nothing else.
 pub(crate) fn remove_staged_resume_files(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -160,7 +172,7 @@ pub(crate) fn remove_staged_resume_files(dir: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !is_resume_staging_name(name) {
+        if !is_resume_staging_name(name) && !crate::persist::is_snapshot_temp_name(name) {
             continue;
         }
         remove_resume_path(&entry.path());
@@ -224,12 +236,13 @@ pub(super) fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// Create an empty owner-only file, prove that privacy, and only then write.
+/// The file lives only until its shell starts, so it is never synced to disk.
 pub(super) fn write_secret(path: &Path, bytes: &[u8]) -> bool {
     use std::io::Write;
     let Some(mut file) = crate::platform::create_private_file(path) else {
         return false;
     };
-    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+    if file.write_all(bytes).is_err() {
         let _ = std::fs::remove_file(path);
         return false;
     }

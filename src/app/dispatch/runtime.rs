@@ -431,7 +431,16 @@ impl App {
             if self
                 .io_jobs
                 .submit_parallel(self.app_tx.clone(), move |_| {
-                    let parents = crate::platform::process_parents();
+                    let mut pids: Vec<u32> = owners.iter().map(|owner| owner.2).collect();
+                    pids.extend(foreground.iter().filter_map(|job| {
+                        match crate::terminal::program_resume::read_foreground_marker(&job.3) {
+                            crate::terminal::program_resume::ForegroundMarker::Pid(pid) => {
+                                Some(pid)
+                            }
+                            _ => None,
+                        }
+                    }));
+                    let parents = crate::platform::process_ancestry(&pids);
                     let (owners, foreground) =
                         resume_liveness(parents.as_ref(), &owners, &foreground);
                     Box::new(move |app| {

@@ -1022,6 +1022,46 @@ pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
+/// Flush a file or directory to disk. Some network and shared filesystems do
+/// not support this at all. The data is written there as well as it can be,
+/// so only a real failure is an error.
+pub(crate) fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    let result = file.sync_all();
+    // macOS uses F_FULLFSYNC, which fewer filesystems support than fsync, and
+    // they refuse it with different errors. fsync reports a real failure too.
+    #[cfg(target_vendor = "apple")]
+    let result = result.or_else(|_| {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    });
+    match result {
+        Err(error) if sync_is_unsupported(&error) => Ok(()),
+        result => result,
+    }
+}
+
+fn sync_is_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error().is_some_and(|code| {
+            code == libc::EINVAL
+                || code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOSYS
+                || code == libc::ENOTTY
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// PID-reuse-safe process lifetime marker captured for the public terminal
 /// backend. The value is opaque on the wire and compared only on its native OS.
 #[cfg(target_os = "linux")]
@@ -1034,8 +1074,15 @@ pub fn process_start_marker(pid: u32) -> Option<String> {
     tail.split_whitespace().nth(19).map(str::to_string)
 }
 
+#[cfg(target_os = "linux")]
+fn process_parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let tail = stat.rsplit_once(") ")?.1;
+    tail.split_whitespace().nth(1)?.parse().ok()
+}
+
 #[cfg(target_os = "macos")]
-pub fn process_start_marker(pid: u32) -> Option<String> {
+fn macos_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     use std::mem::{size_of, zeroed};
     unsafe {
         let mut info: libc::proc_bsdinfo = zeroed();
@@ -1047,13 +1094,50 @@ pub fn process_start_marker(pid: u32) -> Option<String> {
             &mut info as *mut _ as *mut libc::c_void,
             size,
         );
-        if read < size {
-            return None;
+        (read >= size).then_some(info)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_start_marker(pid: u32) -> Option<String> {
+    let info = macos_bsdinfo(pid)?;
+    Some(format!(
+        "{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn process_parent(pid: u32) -> Option<u32> {
+    macos_bsdinfo(pid).map(|info| info.pbi_ppid)
+}
+
+/// Parents of `pids` and of every process above them, without listing the
+/// whole system or starting `ps`. A process that cannot be read is left out,
+/// as it is from [`process_parents`].
+pub(crate) fn process_ancestry(pids: &[u32]) -> Option<ProcessParents> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut parents = ProcessParents::new();
+        for &start in pids {
+            let mut pid = start;
+            for _ in 0..=64 {
+                if pid <= 1 || parents.contains_key(&pid) {
+                    break;
+                }
+                let Some(parent) = process_parent(pid) else {
+                    break;
+                };
+                parents.insert(pid, parent);
+                pid = parent;
+            }
         }
-        Some(format!(
-            "{}.{:06}",
-            info.pbi_start_tvsec, info.pbi_start_tvusec
-        ))
+        Some(parents)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pids;
+        process_parents()
     }
 }
 
@@ -1897,6 +1981,38 @@ mod tests {
             Ok(()) => assert!(after.rlim_cur >= super::OPEN_FILES_TARGET.min(after.rlim_max)),
             Err(_) => assert_eq!(after.rlim_cur, before.rlim_cur),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_accepts_a_target_that_cannot_sync_but_not_a_real_failure() {
+        // The null device rejects sync, as some shared filesystems do.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert!(null.sync_all().is_err());
+        assert!(super::sync_file(&null).is_ok());
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EBADF] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!super::sync_is_unsupported(&error), "{error}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn process_ancestry_matches_the_full_table() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let parents = super::process_ancestry(&[child.id(), u32::MAX]).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let own = std::process::id();
+        assert_eq!(parents.get(&child.id()), Some(&own));
+        assert_eq!(
+            parents.get(&own),
+            super::process_parents().unwrap().get(&own)
+        );
+        assert!(!parents.contains_key(&u32::MAX));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

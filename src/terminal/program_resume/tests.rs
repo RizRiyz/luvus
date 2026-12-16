@@ -356,7 +356,7 @@ fn foreground_launcher_quotes_its_path_and_omits_argv() {
     let script_file = PathBuf::from("/tmp/resume dir/job.sh");
     let live_file = PathBuf::from("/tmp/resume dir/job.live");
     let cwd = PathBuf::from("/tmp/resume dir/work");
-    let script = posix_launcher(&argv_file, &script_file, &live_file, &cwd, None);
+    let script = posix_launcher(&argv_file, &script_file, &live_file, &cwd, 3, None);
     assert!(script.contains("'/tmp/resume dir/argv'"));
     assert!(script.contains("'/tmp/resume dir/job.sh'"));
     assert!(script.contains("'/tmp/resume dir/job.live'"));
@@ -368,12 +368,12 @@ fn foreground_launcher_quotes_its_path_and_omits_argv() {
         .find("rm -f '/tmp/resume dir/argv'")
         .expect("unlink")
         + open;
-    let launch = script.find("xargs -0").expect("xargs");
-    assert!(cd < open && open < unlink && unlink < launch);
-    assert!(script.contains("-n 64 "));
-    assert!(script.contains("exec < /dev/tty"));
-    assert!(script.contains("exec 9<&-"));
-    assert!(script.contains("<&9"));
+    let close = script.find("exec 9<&-").expect("argv fd is closed");
+    let count = script.find("[ \"$#\" -eq 3 ]").expect("argument count");
+    let launch = script.find("/bin/sh -c ").expect("helper");
+    assert!(cd < open && open < unlink && unlink < close);
+    assert!(close < count && count < launch);
+    assert!(script.contains("trap : INT QUIT"));
     assert!(!script.contains("secret arg"));
     let powershell = powershell_command(&argv_file, &live_file, &cwd);
     let located = powershell.find("Set-Location -LiteralPath").unwrap();
@@ -419,6 +419,7 @@ fn foreground_launcher_cd_p_resolves_symlink_parent() {
         &base.join("job.sh"),
         &base.join("job.live"),
         &logical,
+        1,
         None,
     );
     assert!(
@@ -657,13 +658,18 @@ fn startup_removes_orphaned_resume_staging_files() {
     std::fs::create_dir(&dir).unwrap();
     let orphan = private_nonce_path(&dir, "argv").unwrap();
     let keep = dir.join("resume-abcd.argv");
+    let half_written = dir.join(format!("session-{}.tmp", "0a".repeat(16)));
+    let unrelated = dir.join("session-notes.tmp");
+    std::fs::write(&half_written, b"secret").unwrap();
+    std::fs::write(&unrelated, b"keep").unwrap();
     std::fs::write(&orphan, b"secret").unwrap();
     std::fs::write(&keep, b"{}").unwrap();
     remove_staged_resume_files(&dir);
     assert!(!orphan.exists());
+    assert!(!half_written.exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
     assert_eq!(std::fs::read(&keep).unwrap(), b"{}");
-    let _ = std::fs::remove_file(&keep);
-    let _ = std::fs::remove_dir(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -806,20 +812,28 @@ fn foreground_marker_reads_are_bounded_and_do_not_follow_links() {
 fn foreground_exec_failure_alone_runs_the_native_fallback() {
     let _env = crate::persist::test_env("resume-exec-fallback");
     let dir = crate::persist::ensure_session_dir();
-    let marker = dir.join("result");
     let fallback = "printf fallback > result";
-    for (argv, expected) in [
-        (vec!["luvus-no-such-foreground-job".into()], "fallback"),
+    let pane_dir = dir.join("pane dir");
+    std::fs::create_dir(&pane_dir).unwrap();
+    for (argv, marker, expected) in [
+        (
+            vec!["luvus-no-such-foreground-job".into()],
+            // The agent starts in the pane's directory, not the report's.
+            pane_dir.join("result"),
+            "fallback",
+        ),
         (
             vec![
                 "/bin/sh".into(),
                 "-c".into(),
                 "printf started > result; exit 127".into(),
             ],
+            dir.join("result"),
             "started",
         ),
     ] {
-        let prepared = prepare_foreground(&dir, "/bin/sh", &argv, &dir, Some(fallback)).unwrap();
+        let prepared =
+            prepare_foreground(&dir, "/bin/sh", &argv, &dir, Some((fallback, &pane_dir))).unwrap();
         assert!(!prepared.argv.join(" ").contains(fallback));
         assert!(pty_launch(
             &prepared.argv,
@@ -1010,6 +1024,287 @@ fn pty_launch(
         }
     }
     ran
+}
+
+/// An interactive shell on a PTY that keeps running between inputs. `pty_launch`
+/// above ends the shell as soon as the job has run.
+#[cfg(unix)]
+struct ShellSession {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer: Box<dyn std::io::Write + Send>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+#[cfg(unix)]
+impl ShellSession {
+    fn start(prepared: &super::launch::ForegroundResume, home: &Path) -> Self {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("pty");
+        let mut command = portable_pty::CommandBuilder::new(&prepared.argv[0]);
+        command.args(&prepared.argv[1..]);
+        for (key, value) in &prepared.extra_env {
+            command.env(key, value);
+        }
+        command.env("HOME", home);
+        command.env("LUVUS_ORIG_ZDOTDIR", "");
+        let child = pair.slave.spawn_command(command).expect("spawn shell");
+        let mut reader = pair.master.try_clone_reader().expect("reader");
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        Self {
+            child,
+            writer: pair.master.take_writer().expect("writer"),
+            _master: pair.master,
+        }
+    }
+
+    fn send(&mut self, input: &str) {
+        self.writer.write_all(input.as_bytes()).expect("input");
+        self.writer.flush().expect("flush");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShellSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn wait_for(path: &Path) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[cfg(unix)]
+fn interactive_shells() -> impl Iterator<Item = &'static str> {
+    ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/ksh"]
+        .into_iter()
+        .filter(|shell| Path::new(shell).is_file())
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_keeps_the_shell_waiting_for_a_program_that_handles_it() {
+    let _env = crate::persist::test_env("resume-ctrl-c");
+    let root = crate::persist::ensure_session_dir();
+    for shell in interactive_shells() {
+        let dir = root.join(Path::new(shell).file_name().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "trap 'echo x > int' INT; echo x > ready; \
+             until read -r line && [ -n \"$line\" ]; do :; done; \
+             printf '%s' \"$line\" > line"
+                .to_string(),
+        ];
+        let prepared = foreground_resume_in(&dir, shell, &argv, &dir).expect("stage");
+        let mut session = ShellSession::start(&prepared, &dir);
+        assert!(
+            wait_for(&dir.join("ready")),
+            "{shell} did not start the job"
+        );
+        session.send("\x03");
+        assert!(wait_for(&dir.join("int")), "{shell} job missed Ctrl-C");
+        // Long enough for a launcher that stopped early to return the prompt.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            prepared.live_path.exists(),
+            "{shell} reported a running job as finished"
+        );
+        session.send("echo x > shell-ran\n");
+        assert!(wait_for(&dir.join("line")), "{shell} job lost the terminal");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("line")).unwrap(),
+            "echo x > shell-ran"
+        );
+        session.send("echo x > after\n");
+        assert!(wait_for(&dir.join("after")), "{shell} did not come back");
+        assert!(
+            !dir.join("shell-ran").exists(),
+            "{shell} ran text typed into the program"
+        );
+        assert!(prepared.cleanup.iter().all(|path| !path.exists()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_and_quit_end_a_program_and_never_start_the_native_fallback() {
+    let _env = crate::persist::test_env("resume-ctrl-c-default");
+    let root = crate::persist::ensure_session_dir();
+    for shell in interactive_shells() {
+        for (key, name) in [("\x03", "interrupt"), ("\x1c", "quit")] {
+            let base = Path::new(shell).file_name().unwrap().to_str().unwrap();
+            let dir = root.join(format!("{base}-{name}"));
+            std::fs::create_dir(&dir).unwrap();
+            let argv = [
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo x > ready; exec sleep 60".to_string(),
+            ];
+            let native = "echo x > native";
+            let prepared =
+                prepare_foreground(&dir, shell, &argv, &dir, Some((native, &dir))).expect("stage");
+            let mut session = ShellSession::start(&prepared, &dir);
+            assert!(wait_for(&dir.join("ready")), "{shell} did not start");
+            session.send(key);
+            std::thread::sleep(Duration::from_millis(300));
+            session.send("echo x > after\n");
+            assert!(wait_for(&dir.join("after")), "{shell} {name}: no prompt");
+            assert!(!dir.join("native").exists(), "{shell} {name}: fallback ran");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_z_suspends_the_program_and_fg_brings_it_back() {
+    let _env = crate::persist::test_env("resume-ctrl-z");
+    let root = crate::persist::ensure_session_dir();
+    // ksh cannot run a suspendable job from its startup file.
+    for shell in interactive_shells().filter(|shell| !shell.ends_with("/ksh")) {
+        let dir = root.join(Path::new(shell).file_name().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let argv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo x > ready; until read -r line && [ -n \"$line\" ]; do :; done; \
+             printf '%s' \"$line\" > line"
+                .to_string(),
+        ];
+        let prepared = foreground_resume_in(&dir, shell, &argv, &dir).expect("stage");
+        let mut session = ShellSession::start(&prepared, &dir);
+        assert!(wait_for(&dir.join("ready")), "{shell} did not start");
+        session.send("\x1a");
+        std::thread::sleep(Duration::from_millis(300));
+        session.send("echo x > prompt\n");
+        assert!(wait_for(&dir.join("prompt")), "{shell} gave no prompt");
+        assert!(prepared.live_path.exists(), "{shell} dropped a paused job");
+        session.send("fg\n");
+        std::thread::sleep(Duration::from_millis(300));
+        session.send("typed\n");
+        assert!(wait_for(&dir.join("line")), "{shell} did not continue it");
+        assert_eq!(std::fs::read_to_string(dir.join("line")).unwrap(), "typed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resumed_shell_keeps_its_own_history_file_and_startup_file() {
+    let _env = crate::persist::test_env("resume-shell-setup");
+    let root = crate::persist::ensure_session_dir();
+    let argv = ["/bin/sh".to_string(), "-c".to_string(), ":".to_string()];
+    for (shell, startup) in [("/bin/zsh", ".zshrc"), ("/bin/ksh", ".kshrc")] {
+        if !Path::new(shell).is_file() {
+            continue;
+        }
+        let dir = root.join(Path::new(shell).file_name().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join(startup),
+            "alias own_alias='echo x > alias'\nprintf '%s\\n' \"${HISTFILE-}\" > history\n",
+        )
+        .unwrap();
+        let prepared = foreground_resume_in(&dir, shell, &argv, &dir).expect("stage");
+        let mut session = ShellSession::start(&prepared, &dir);
+        session.send("own_alias\n");
+        assert!(wait_for(&dir.join("alias")), "{shell} skipped {startup}");
+        let history = std::fs::read_to_string(dir.join("history")).unwrap();
+        assert!(!history.contains(".zdot"), "{shell}: {history}");
+        if shell == "/bin/zsh" && cfg!(target_os = "macos") {
+            let expected = dir.join(".zsh_history");
+            assert_eq!(Path::new(history.trim()), expected);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_arguments_reach_the_program_unchanged_on_its_own_terminal() {
+    let _env = crate::persist::test_env("resume-literal-argv");
+    let root = crate::persist::ensure_session_dir();
+    let hostile = [
+        "",
+        " lead and trail ",
+        "\\",
+        "ends with \\",
+        "a\\nb",
+        "$(echo x > injected)",
+        "`echo x > injected`",
+        "'; echo x > injected; '",
+        "\"; echo x > injected; \"",
+        "&& echo x > injected",
+        "$HOME ${HOME} ~ * ? [a-z] {a,b} !!",
+        "-n",
+        "--",
+        "=",
+        "%s %d %n",
+        "\u{3042}\u{8868}\u{80fd} \u{2019} \u{1f600}",
+    ];
+    for shell in interactive_shells() {
+        for locale in ["C", "en_US.UTF-8", "zh_CN.GB18030"] {
+            let dir = root.join(format!(
+                "{}-{locale}",
+                Path::new(shell).file_name().unwrap().to_str().unwrap()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let mut argv = vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "tty > tty; printf '%s\\0' \"$@\" > part; mv part out".to_string(),
+                "sh".to_string(),
+            ];
+            argv.extend(hostile.iter().map(|arg| arg.to_string()));
+            let mut prepared = foreground_resume_in(&dir, shell, &argv, &dir).expect("stage");
+            prepared
+                .extra_env
+                .push(("LC_ALL".to_string(), locale.to_string()));
+            let _session = ShellSession::start(&prepared, &dir);
+            assert!(wait_for(&dir.join("out")), "{shell} {locale} ran nothing");
+            let mut expected = hostile.join("\0").into_bytes();
+            expected.push(0);
+            assert_eq!(
+                std::fs::read(dir.join("out")).unwrap(),
+                expected,
+                "{shell} {locale} changed an argument"
+            );
+            let tty = std::fs::read_to_string(dir.join("tty")).unwrap();
+            assert!(
+                tty.starts_with("/dev/") && tty.trim() != "/dev/tty",
+                "{shell} {locale} gave the program {tty}"
+            );
+            assert!(!dir.join("injected").exists());
+        }
+    }
+}
+
+#[test]
+fn an_argument_with_a_line_break_is_never_staged_for_a_posix_shell() {
+    let dir = std::env::temp_dir();
+    for bad in ["a\nb", "a\rb", "a\0b"] {
+        let argv = ["nvim".to_string(), bad.to_string()];
+        assert!(foreground_resume_in(&dir, "/bin/sh", &argv, &dir).is_none());
+        let mut saved = feed(NVIM, TIME).command().unwrap().to_private();
+        saved.argv = argv.to_vec();
+        assert!(ProgramResume::restore(Some(saved)).command().is_none());
+    }
 }
 
 #[cfg(unix)]

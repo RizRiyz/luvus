@@ -476,13 +476,8 @@ impl App {
         let pane_id = self.resolve_backend_runtime(params, true)?;
         self.close_pane(pane_id);
         if self.panes.contains_key(&pane_id) {
-            let code = if self.resume_retirement_waiting(pane_id) {
-                "resume_close_pending"
-            } else {
-                "persist_failed"
-            };
             return Err(mutation_error(
-                code,
+                "close_failed",
                 "could not durably forget the resumed program",
             ));
         }

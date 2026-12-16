@@ -80,7 +80,9 @@ tabs, and layouts. It also **resumes each agent's own conversation** via its
 native session store. A Claude Code pane comes back *as the same Claude Code
 conversation*, no `--resume` flags to remember.
 
-A program can also name its own restart command with OSC 7577. After a crash
+A program can also name its own
+[restart command](/docs/guides/scripting/#restart-a-program-after-a-crash) with
+OSC 7577. After a crash
 or reboot, Luvus runs that command in the directory the program reported, even
 if the shell's startup files change directories. If the report omits the
 directory, Luvus tries the program's observed directory and then the saved

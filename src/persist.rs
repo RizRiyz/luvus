@@ -1197,7 +1197,7 @@ fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
     }
     // flush() alone leaves the new contents in the OS page cache. The
     // serial writer must not acknowledge a close before they are durable.
-    if temp.file.sync_all().is_err() {
+    if crate::platform::sync_file(&temp.file).is_err() {
         log_persist_failure("persist_sync");
         abandon_snapshot_temp(temp);
         return false;
@@ -1233,7 +1233,7 @@ fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
 fn sync_session_directory(dir: &std::path::Path) -> bool {
     #[cfg(unix)]
     if fs::File::open(dir)
-        .and_then(|file| file.sync_all())
+        .and_then(|file| crate::platform::sync_file(&file))
         .is_err()
     {
         log_persist_failure("persist_dir_sync");
@@ -1360,6 +1360,18 @@ fn fresh_snapshot_temp(dir: &std::path::Path) -> Option<PathBuf> {
     }
     name.push_str(".tmp");
     Some(dir.join(name))
+}
+
+/// Matches only the names [`fresh_snapshot_temp`] creates.
+pub(crate) fn is_snapshot_temp_name(name: &str) -> bool {
+    name.strip_prefix("session-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 #[cfg(test)]

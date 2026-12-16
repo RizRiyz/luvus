@@ -16,7 +16,7 @@ fn send_resume_close_reply(request: crate::ipc::api::ApiRequest, closed: bool, r
             .to_string()
         } else {
             crate::terminal::backend::BackendError::mutation(
-                "persist_failed",
+                "close_failed",
                 "could not durably forget the resumed program",
                 crate::terminal::backend::DispatchEvidence::Rejected,
             )
@@ -110,7 +110,13 @@ impl App {
             if ok {
                 if let CloseAction::RemoveWorktree(path, identity) = &save.action {
                     if crate::platform::directory_identity(path) == Some(*identity) {
-                        if let Some(request) = save.reply {
+                        if let Some(mut request) = save.reply {
+                            // The revision was checked when the removal was
+                            // accepted. Events during the save must not reject
+                            // it after its restart commands are gone.
+                            if let Some(params) = request.params.as_object_mut() {
+                                params.remove("if_revision");
+                            }
                             self.handle_api_request(request);
                             continue;
                         }
@@ -498,7 +504,7 @@ impl App {
         use std::sync::mpsc::RecvTimeoutError;
         use std::time::Duration;
         let observe_end = deadline
-            .checked_sub(Duration::from_millis(250))
+            .checked_sub(Duration::from_millis(750))
             .unwrap_or(deadline);
         self.prepare_resume_shutdown();
         loop {
