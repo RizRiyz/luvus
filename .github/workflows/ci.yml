@@ -214,6 +214,8 @@ jobs:
       - name: Test Windows protocol boundaries
         shell: pwsh
         run: |
+          # Without this, pwsh reports only the last command's exit code.
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked platform::windows::tests
           cargo test --locked clipboard_image
           cargo test --locked image_paste

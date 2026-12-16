@@ -708,7 +708,8 @@ mod tests {
         )
         .spawn()
         .expect("spawn powershell parent");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        // A cold PowerShell start on a busy runner can take more than 8 seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut seen = None;
         let mut last_status = None;
         while std::time::Instant::now() < deadline {
