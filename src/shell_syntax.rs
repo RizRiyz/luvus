@@ -93,19 +93,25 @@ impl ShellSyntax {
     }
 
     /// Whether a program started from this shell receives quoted `s` unchanged.
-    ///
-    /// Windows PowerShell rebuilds a native command line itself: it drops
-    /// empty arguments, leaves `"` unescaped, and adds quotes only around
-    /// whitespace. A `.cmd` agent shim then has cmd.exe read that line.
     pub(crate) fn passes_literally(self, s: &str) -> bool {
+        self.passes_literally_on(s, cfg!(windows))
+    }
+
+    /// PowerShell before 7.3 rebuilds a native command line itself: it drops
+    /// empty arguments, leaves `"` unescaped, and adds quotes only around
+    /// whitespace. On Windows an agent may also be a `.cmd` shim, where cmd.exe
+    /// reads that line.
+    fn passes_literally_on(self, s: &str, windows: bool) -> bool {
         let spaced = s.contains(char::is_whitespace);
         match self {
             Self::Posix | Self::Nushell => true,
             Self::PowerShell => {
+                let shim_safe =
+                    !s.contains('%') && (spaced || !s.contains(['&', '|', '<', '>', '^']));
                 !s.is_empty()
-                    && !s.contains(['"', '%'])
+                    && !s.contains('"')
                     && !(spaced && s.ends_with('\\'))
-                    && (spaced || !s.contains(['&', '|', '<', '>', '^']))
+                    && (shim_safe || !windows)
             }
             // cmd.exe expands percent/bang variables and treats these glyphs
             // as syntax even inside some quoting contexts. A final backslash
@@ -168,17 +174,14 @@ mod tests {
     #[test]
     fn arguments_a_windows_shell_would_change_are_not_literal() {
         let shell = ShellSyntax::PowerShell;
-        for arg in [
-            "",
-            r#"{"a":1}"#,
-            r#"a" --flag "b"#,
-            "a&calc",
-            "a|b",
-            "a^b",
-            "%PATH%",
-            r"C:\a b\",
-        ] {
-            assert!(!shell.passes_literally(arg), "{arg:?}");
+        for arg in ["", r#"{"a":1}"#, r#"a" --flag "b"#, r"C:\a b\"] {
+            assert!(!shell.passes_literally_on(arg, true), "{arg:?}");
+            assert!(!shell.passes_literally_on(arg, false), "{arg:?}");
+        }
+        // Only a Windows batch shim reads these as syntax.
+        for arg in ["a&calc", "a|b", "a^b", "%PATH%", "100%"] {
+            assert!(!shell.passes_literally_on(arg, true), "{arg:?}");
+            assert!(shell.passes_literally_on(arg, false), "{arg:?}");
         }
         for arg in [
             "plain",
@@ -189,12 +192,49 @@ mod tests {
             r"C:\a b",
             "done!",
         ] {
-            assert!(shell.passes_literally(arg), "{arg:?}");
+            assert!(shell.passes_literally_on(arg, true), "{arg:?}");
         }
         assert!(!ShellSyntax::Cmd.passes_literally("a&calc"));
         assert!(!ShellSyntax::Cmd.passes_literally(r"C:\a\"));
         assert!(ShellSyntax::Cmd.passes_literally(r"C:\a b"));
         assert!(ShellSyntax::Posix.passes_literally(r#"{"a":1}"#));
+    }
+
+    /// Skipped where PowerShell is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn unix_powershell_passes_accepted_arguments_to_native_programs() {
+        let syntax = ShellSyntax::PowerShell;
+        let args = [
+            "two words",
+            "100%",
+            "a&b|c<d>e^f",
+            "it's",
+            "x\u{2019};echo INJECTED;\u{2019}",
+            r"a\b\",
+            "$HOME `id` $(id)",
+        ];
+        assert!(args.iter().all(|arg| syntax.passes_literally(arg)));
+        let quoted: String = args
+            .iter()
+            .map(|arg| format!(" {}", syntax.quote(arg)))
+            .collect();
+        let output = match std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("& '/usr/bin/printf' '%s|'{quoted}"))
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("pwsh: {error}"),
+        };
+        let expected: String = args.iter().map(|arg| format!("{arg}|")).collect();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// Start a native program and a batch shim from Windows PowerShell and

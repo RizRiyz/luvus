@@ -247,18 +247,15 @@ pub fn resume_command_with_flags(
     let syntax = ShellSyntax::classify(shell);
     // The line is typed into most shells, where a control character edits or
     // submits it. cmd.exe has no quoting that keeps every character literal.
-    let ambiguous = |flag: &String| {
-        flag.chars().any(char::is_control)
-            || !syntax.passes_literally(flag)
-            || (syntax == ShellSyntax::Cmd && syntax.arg(flag) != *flag)
-    };
+    let ambiguous =
+        |flag: &String| flag.chars().any(char::is_control) || !syntax.passes_literally(flag);
     if extra.is_empty() || extra.iter().any(ambiguous) {
         return Some(base);
     }
     let quoted = extra
         .iter()
         .map(|flag| match syntax {
-            ShellSyntax::Cmd => flag.clone(),
+            ShellSyntax::Cmd => syntax.arg(flag),
             _ => syntax.quote(flag),
         })
         .collect::<Vec<_>>()
@@ -970,13 +967,14 @@ mod tests {
         let plain = resume_command("claude", "abc").unwrap();
         // POSIX quoting would let the first apostrophe end a PowerShell string.
         assert!(resume("';calc;'", "pwsh.exe").ends_with(" '--model' ''';calc;'''\r"));
-        // PowerShell would split or run part of these, so the flags are left out.
-        for flag in [r#"a" --other "b"#, "a&calc"] {
+        // PowerShell would split or drop these, so the flags are left out.
+        for flag in [r#"a" --other "b"#, ""] {
             assert!(!resume(flag, "pwsh.exe").contains("--model"), "{flag:?}");
         }
         assert!(resume("\u{2019};calc", "powershell").ends_with(" '\u{2019}\u{2019};calc'\r"));
         assert!(resume(r"\'", "fish").ends_with(" ''\\\\''\\'''\r"));
         assert!(resume("opus", "cmd.exe").ends_with(" --model opus\r"));
+        assert!(resume("a=b c", "cmd.exe").ends_with(" --model \"a=b c\"\r"));
         assert_eq!(resume("a&calc", "cmd.exe"), plain);
         assert_eq!(resume("\u{3}calc", "zsh"), plain);
     }

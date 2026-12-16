@@ -1375,6 +1375,34 @@ fn server_owned_agent_start_reserves_name_and_waits_for_detection() {
 }
 
 #[test]
+fn agent_start_refuses_an_argument_before_it_creates_a_pane() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    app.config.shell = "pwsh".to_string();
+    let before_panes = app.panes.len();
+    let before_events = crate::ipc::api::current_sequence(&app.events);
+    let (reply, response) = std::sync::mpsc::channel();
+
+    app.start_agent_launch(
+        "start-refused".into(),
+        json!({"name":"reviewer", "kind":"codex", "args":["a\" --flag \"b"], "timeout_s":10}),
+        reply,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let value: Value = serde_json::from_str(&response.recv().unwrap()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_request");
+    assert_eq!(app.panes.len(), before_panes);
+    assert_eq!(
+        crate::ipc::api::current_sequence(&app.events),
+        before_events,
+        "no pane event is published"
+    );
+    assert!(app.agent_names.is_empty());
+    assert!(app.agent_starts.is_empty());
+}
+
+#[test]
 fn server_owned_agent_start_keeps_null_targets_terminal() {
     for params in [
         json!({

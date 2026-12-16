@@ -655,7 +655,7 @@ pub(in crate::app::dispatch) fn agent_start_args(p: &Value) -> Result<Vec<String
 }
 
 /// Quote `value` as one literal argument for the pane's shell.
-pub(in crate::app::dispatch) fn shell_word(value: &str, shell: &str) -> Result<String, String> {
+fn shell_word(value: &str, shell: &str) -> Result<String, String> {
     let syntax = ShellSyntax::classify(shell);
     if !syntax.passes_literally(value) {
         let shell = match syntax {
@@ -667,12 +667,23 @@ pub(in crate::app::dispatch) fn shell_word(value: &str, shell: &str) -> Result<S
     Ok(syntax.quote(value))
 }
 
-/// Quote `program` so the pane's shell runs it. PowerShell and Nushell read a
-/// leading quoted string as a value unless it is invoked explicitly.
-pub(in crate::app::dispatch) fn shell_program(
+/// The line that starts `program` with `args` in the pane's shell.
+pub(in crate::app::dispatch) fn agent_launch_line(
     program: &str,
+    args: &[String],
     shell: &str,
 ) -> Result<String, String> {
+    let mut line = shell_program(program, shell)?;
+    for arg in args {
+        line.push(' ');
+        line.push_str(&shell_word(arg, shell)?);
+    }
+    Ok(line)
+}
+
+/// Quote `program` so the pane's shell runs it. PowerShell and Nushell read a
+/// leading quoted string as a value unless it is invoked explicitly.
+fn shell_program(program: &str, shell: &str) -> Result<String, String> {
     Ok(ShellSyntax::classify(shell).invoke(&shell_word(program, shell)?))
 }
 
@@ -879,7 +890,10 @@ mod shell_word_tests {
         );
         assert_eq!(shell_word(r"\'", "fish").unwrap(), r"''\\''\'''");
         assert!(shell_word("a&calc", "cmd.exe").is_err());
-        assert!(shell_word("a&calc", "powershell.exe").is_err());
+        assert_eq!(
+            shell_word("a&calc", "powershell.exe").is_err(),
+            cfg!(windows)
+        );
         assert!(shell_word(r#"{"a":1}"#, "powershell.exe").is_err());
     }
 
