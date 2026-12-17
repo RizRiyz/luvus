@@ -849,6 +849,8 @@ impl App {
                 ),
             };
 
+            let process_has_known_agent = self.manifests.agent_in_processes(running).is_some();
+
             if let Some(s) = self.status.get_mut(&id) {
                 if program_status.is_some()
                     && det.identity_source == "process_tree"
@@ -896,6 +898,12 @@ impl App {
                     } else {
                         detect::PromptEvidence::Unknown
                     };
+                    let authority_changed = s.program_status_authority != program_status_authority;
+                    s.program_status_authority = program_status_authority;
+                    presentation_metadata_changed |= authority_changed;
+                    if program_status_changed_this_pane || done_acknowledged || authority_changed {
+                        title_check_panes.push(id);
+                    }
                     continue;
                 }
                 s.last_resize = None;
@@ -960,7 +968,20 @@ impl App {
                         agent_appeared = true;
                     }
                 }
-                if agent_changed || program_status_changed_this_pane || done_acknowledged {
+                let authority_after = s.program_status.as_ref().is_some_and(|store| {
+                    store.has_current_reports()
+                        || (!self.manifests.is_agent(&s.agent)
+                            && s.agent_session.is_none()
+                            && !process_has_known_agent)
+                });
+                let authority_changed = s.program_status_authority != authority_after;
+                s.program_status_authority = authority_after;
+                presentation_metadata_changed |= authority_changed;
+                if agent_changed
+                    || program_status_changed_this_pane
+                    || done_acknowledged
+                    || authority_changed
+                {
                     title_check_panes.push(id);
                 }
                 // The state the raw reading wants right now.

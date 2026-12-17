@@ -1989,6 +1989,7 @@ pub struct PaneStatus {
     program_status_exit_boundary: Option<u64>,
     program_status_completed_through: u64,
     program_status_presentation_changed: bool,
+    program_status_authority: bool,
 }
 
 impl PaneStatus {
@@ -2062,6 +2063,7 @@ impl PaneStatus {
             program_status_exit_boundary: None,
             program_status_completed_through: 0,
             program_status_presentation_changed: false,
+            program_status_authority: false,
         }
     }
 }
@@ -5793,6 +5795,7 @@ impl App {
         let mut background = false;
         let mut title_changed = false;
         let mut changed = Vec::new();
+        let mut hidden_panes = Vec::new();
         let mut status_events = Vec::new();
         for (id, pane) in &self.panes {
             // Clear the wake flag before taking metadata. A reader that races
@@ -5809,13 +5812,18 @@ impl App {
                 visible = true;
             } else {
                 background = true;
-                title_changed |= self.hidden_title_changed(*id);
+                hidden_panes.push(*id);
             }
         }
         for (id, store) in status_events {
             // Hidden-pane sidebar rows only need a repaint when the summary
             // they draw changed; a repeated progress report does not.
             title_changed |= self.sync_program_status(id, store);
+        }
+        // Check hidden OSC 0/2 titles only after pending OSC 7501 stores have
+        // been applied so a combined burst never publishes a stale OSC 2 title.
+        for id in hidden_panes {
+            title_changed |= self.hidden_title_changed(id);
         }
         // A reader can append more bytes while its wake flag is already set.
         // Publish at the re-arm boundary so backend observers receive that

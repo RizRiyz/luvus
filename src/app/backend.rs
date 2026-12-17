@@ -2351,6 +2351,120 @@ mod tests {
         assert_eq!(events[1]["data"]["title"], "Build");
     }
 
+    #[test]
+    fn process_authority_loss_under_custom_agent_report_publishes_fallback_title() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+        use crate::ui::theme::State;
+
+        let _env = crate::persist::test_env("backend-osc7501-custom-report-authority");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        engine.lock().unwrap().advance(b"\x1b]2;B\x07");
+        app.panes.get_mut(&pane).unwrap().engine = engine;
+
+        let now = Instant::now() + Duration::from_secs(1);
+        {
+            let status = app.status.get_mut(&pane).unwrap();
+            status.agent = "custom-agent".into();
+            status.agent_report = Some(crate::app::AgentReport {
+                source: "plugin".into(),
+                agent: "custom-agent".into(),
+                state: State::Working,
+                message: None,
+                sequence: 1,
+                expires_at: now + Duration::from_secs(60),
+            });
+        }
+        app.proc_commands.insert(pane, vec!["-zsh".into()]);
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // Left-behind OSC 7501 result ("A" -> QQ==) has authority while only a shell runs.
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=done:id=old:title=QQ==").unwrap());
+        let boundary = store.revision();
+        store.clear_transient_through(boundary);
+        assert!(app.sync_program_status(pane, store));
+        app.detect_tick_with(now, true);
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("A"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "A");
+
+        // A process scan discovers `codex`: the active custom report keeps `agent_changed`
+        // false, yet program-status authority drops and OSC 2 title "B" takes over.
+        app.proc_commands
+            .insert(pane, vec!["/usr/local/bin/codex".into()]);
+        app.status.get_mut(&pane).unwrap().force_detect = true;
+        app.detect_tick_with(now + Duration::from_secs(1), true);
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("B"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["title"], "B");
+    }
+
+    #[test]
+    fn resize_grace_still_publishes_program_status_title_fallback() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+
+        let _env = crate::persist::test_env("backend-osc7501-resize-grace-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent = "antigravity".into();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        engine.lock().unwrap().advance(b"\x1b]2;B\x07");
+        app.panes.get_mut(&pane).unwrap().engine = engine;
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // Start with an authoritative OSC 7501 title "A".
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=done:id=old:title=QQ==").unwrap());
+        let boundary = store.revision();
+        store.clear_transient_through(boundary);
+        store.apply(parse_report(b"state=idle:id=cur").unwrap());
+        assert!(app.sync_program_status(pane, store.clone()));
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("A"));
+
+        // Clear the current record directly on PaneStatus (mimicking deferred runtime
+        // sync) while the pane is within RESIZE_GRACE and has lost program authority.
+        let now = Instant::now() + Duration::from_secs(1);
+        store.apply(parse_report(b"state=clear:id=cur").unwrap());
+        {
+            let status = app.status.get_mut(&pane).unwrap();
+            status.program_status = Some(store);
+            status.program_status_presentation_changed = true;
+            status.last_resize = Some(now);
+            status.force_detect = true;
+        }
+        app.detect_tick_with(now, true);
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("B"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["title"], "B");
+    }
+
     fn assert_capture_succeeds(app: &mut App, mut params: Value) {
         params["mode"] = json!("visible");
         params["lines"] = json!(24);
