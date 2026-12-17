@@ -753,12 +753,28 @@ impl App {
             })
     }
 
-    /// The pane's live session title, trimmed, if non-empty. OSC title wins;
-    /// otherwise a module-provided title (`ui.agent_title.push`). Luvus pane
-    /// aliases (`=name`) are never used as a title. The AGENTS sidebar shows
-    /// this in place of the meta line when the "show agent session title"
-    /// setting is on (`config.layout.agent_title`).
+    /// The pane's live session title, trimmed, if non-empty. An authoritative
+    /// OSC 7501 program-status `title` wins over terminal OSC 0/2 (which may
+    /// still hold the parent shell's prompt title), followed by a
+    /// module-provided title (`ui.agent_title.push`). Luvus pane aliases
+    /// (`=name`) are never used as a title. The AGENTS sidebar shows this in
+    /// place of the meta line when the "show agent session title" setting is on
+    /// (`config.layout.agent_title`).
     pub(crate) fn pane_title(&self, pane: PaneId) -> Option<String> {
+        if let Some(title) = self
+            .program_status_has_authority(pane)
+            .then(|| {
+                self.status
+                    .get(&pane)
+                    .and_then(|s| s.program_status.as_ref())
+                    .and_then(|store| store.effective_title())
+            })
+            .flatten()
+            .map(|s| strip_title_icon(&crate::terminal::program_status::display_message(s)))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(title);
+        }
         if let Some(title) = self
             .panes
             .get(&pane)

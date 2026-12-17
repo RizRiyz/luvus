@@ -88,6 +88,7 @@ pub struct ProgramStatusRecord {
     done_read: bool,
     left_behind: bool,
     shown_app: Option<String>,
+    shown_title: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -103,6 +104,7 @@ pub struct ProgramStatusStore {
 struct ProgramStatusSummary {
     state: State,
     app: Option<String>,
+    title: Option<Arc<str>>,
     message: Option<Arc<str>>,
     progress: Option<u8>,
     unread_result: bool,
@@ -188,16 +190,23 @@ impl ProgramStatusStore {
     }
 
     fn mark_left_behind_through(&mut self, boundary: u64) {
-        let apps: Vec<_> = self
+        let frozen: Vec<_> = self
             .records
             .values()
             .filter(|r| r.state.is_result() && !r.left_behind && r.update_sequence <= boundary)
-            .map(|r| (r.id.clone(), self.inherited_app(r).map(str::to_string)))
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    self.inherited_app(r).map(str::to_string),
+                    self.inherited_title(r).map(Arc::from),
+                )
+            })
             .collect();
-        for (id, app) in apps {
+        for (id, app, title) in frozen {
             let record = self.records.get_mut(&id).expect("retained result");
             record.left_behind = true;
             record.shown_app = app;
+            record.shown_title = title;
         }
     }
 
@@ -292,6 +301,7 @@ impl ProgramStatusStore {
                 done_read,
                 left_behind: false,
                 shown_app: None,
+                shown_title: None,
             },
         );
         self.refresh_summary();
@@ -312,6 +322,25 @@ impl ProgramStatusStore {
             }
             if id.is_empty() {
                 return record.shown_app.as_deref();
+            }
+            id = id.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+
+    pub(crate) fn inherited_title<'a>(
+        &'a self,
+        record: &'a ProgramStatusRecord,
+    ) -> Option<&'a str> {
+        let mut id = record.id.as_str();
+        loop {
+            if let Some(title) = self.records.get(id).and_then(|r| r.title.as_deref()) {
+                return (!title.trim().is_empty()).then_some(title);
+            }
+            if id.is_empty() {
+                return record
+                    .shown_title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty());
             }
             id = id.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
@@ -343,6 +372,11 @@ impl ProgramStatusStore {
                 } else {
                     self.inherited_app(record).map(str::to_string)
                 },
+                title: if record.left_behind {
+                    record.shown_title.clone()
+                } else {
+                    self.inherited_title(record).map(Arc::from)
+                },
                 message: record.message.clone(),
                 progress: record.progress,
                 unread_result: record.state.is_result() && !record.done_read,
@@ -353,6 +387,9 @@ impl ProgramStatusStore {
         self.summary
             .as_ref()
             .map(|s| (s.state, s.app.as_deref(), s.message.as_deref()))
+    }
+    pub(crate) fn effective_title(&self) -> Option<&str> {
+        self.summary.as_ref().and_then(|s| s.title.as_deref())
     }
     pub(crate) fn effective_progress(&self) -> Option<u8> {
         self.summary.as_ref().and_then(|s| s.progress)
@@ -881,6 +918,40 @@ mod tests {
             super::decode_text(Some("4oCuQUJD"), 2732, 2048).unwrap(),
             Some("\u{202e}ABC".into())
         );
+    }
+
+    #[test]
+    fn effective_title_inherits_from_parent_freezes_on_exit_and_tracks_changes() {
+        let mut store = ProgramStatusStore::default();
+        // "Fix auth" -> Rml4IGF1dGg=
+        store.apply(parse_report(b"state=idle:app=agy:title=Rml4IGF1dGg=").unwrap());
+        assert_eq!(store.effective_title(), Some("Fix auth"));
+
+        let before_child = store.clone();
+        // Child working task without its own title inherits the root title.
+        store.apply(parse_report(b"state=working:id=sub").unwrap());
+        assert_eq!(store.effective_title(), Some("Fix auth"));
+        assert!(!store.same_presentation(&before_child));
+
+        // Child with its own title overrides for the active record.
+        let before_override = store.clone();
+        // "Run tests" -> UnVuIHRlc3Rz
+        store.apply(parse_report(b"state=working:id=sub:title=UnVuIHRlc3Rz").unwrap());
+        assert_eq!(store.effective_title(), Some("Run tests"));
+        assert!(!store.same_presentation(&before_override));
+
+        // Explicit empty title clears the title instead of inheriting stale text.
+        store.apply(parse_report(b"state=clear:id=sub").unwrap());
+        store.apply(parse_report(b"state=idle:app=agy:title=").unwrap());
+        assert_eq!(store.effective_title(), None);
+
+        // Retained done result freezes inherited title when the producer exits.
+        // "Ship release" -> U2hpcCByZWxlYXNl
+        store.apply(parse_report(b"state=working:app=agy:title=U2hpcCByZWxlYXNl").unwrap());
+        store.apply(parse_report(b"state=done:id=turn").unwrap());
+        let boundary = store.revision();
+        store.clear_transient_through(boundary);
+        assert_eq!(store.effective_title(), Some("Ship release"));
     }
 
     #[test]

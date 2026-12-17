@@ -559,6 +559,9 @@ impl App {
         };
         let presentation_changed = status.sync_program_status(store, &self.manifests);
         self.detection_dirty.insert(id);
+        if presentation_changed {
+            self.publish_agent_session_title_if_changed(id);
+        }
         presentation_changed
     }
 

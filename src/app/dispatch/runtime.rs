@@ -590,6 +590,7 @@ impl App {
         // the active tab. Hidden PTY bytes do not schedule presentation, so the
         // detector must explicitly surface this metadata-only invalidation.
         let mut presentation_metadata_changed = false;
+        let mut title_check_panes: Vec<PaneId> = Vec::new();
         let mut expired_reports: Vec<(PaneId, String)> = Vec::new();
         for id in ids {
             self.detection_panes_considered = self.detection_panes_considered.saturating_add(1);
@@ -609,9 +610,11 @@ impl App {
             let Some(pane) = self.panes.get(&id) else {
                 continue;
             };
+            let mut program_status_changed_this_pane = false;
             if let Some(status) = self.status.get_mut(&id) {
-                presentation_metadata_changed |=
+                program_status_changed_this_pane =
                     std::mem::take(&mut status.program_status_presentation_changed);
+                presentation_metadata_changed |= program_status_changed_this_pane;
                 if status
                     .agent_report
                     .as_ref()
@@ -955,6 +958,9 @@ impl App {
                         agent_appeared = true;
                     }
                 }
+                if agent_changed || program_status_changed_this_pane {
+                    title_check_panes.push(id);
+                }
                 // The state the raw reading wants right now.
                 let desired = if !program_authority && s.done && det.state == State::Idle {
                     State::Done
@@ -1025,6 +1031,9 @@ impl App {
                     }
                 }
             }
+        }
+        for id in title_check_panes {
+            self.publish_agent_session_title_if_changed(id);
         }
         if agent_appeared {
             self.session_dirty = true;

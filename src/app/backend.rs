@@ -2190,6 +2190,48 @@ mod tests {
         assert_eq!(events[1]["data"]["title"], "Ship the next release");
     }
 
+    #[test]
+    fn osc7501_title_updates_agent_session_title_and_publishes_events() {
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+
+        let _env = crate::persist::test_env("backend-osc7501-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent = "antigravity".into();
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        let mut store = ProgramStatusStore::default();
+        // "\u{202e}Fix detection" -> 4oCuRml4IGRldGVjdGlvbg==
+        store.apply(parse_report(b"state=working:app=agy:title=4oCuRml4IGRldGVjdGlvbg==").unwrap());
+        assert!(app.sync_program_status(pane, store.clone()));
+        assert_eq!(
+            app.agent_session_title(pane).as_deref(),
+            Some("Fix detection")
+        );
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["pane"], pane.0.to_string());
+        assert_eq!(events[0]["data"]["title"], "Fix detection");
+
+        // A state/progress update without a title change must not emit a duplicate event.
+        store.apply(parse_report(b"state=working:id=sub:progress=40").unwrap());
+        assert!(app.sync_program_status(pane, store.clone()));
+        assert_eq!(
+            backend_events_after(&app, floor, "agent.title_changed").len(),
+            1
+        );
+
+        // Updating the title publishes the new title once.
+        // "Ship fix" -> U2hpcCBmaXg=
+        store.apply(parse_report(b"state=clear:id=sub").unwrap());
+        store.apply(parse_report(b"state=idle:app=agy:title=U2hpcCBmaXg=").unwrap());
+        assert!(app.sync_program_status(pane, store));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["title"], "Ship fix");
+    }
+
     fn assert_capture_succeeds(app: &mut App, mut params: Value) {
         params["mode"] = json!("visible");
         params["lines"] = json!(24);

@@ -551,6 +551,7 @@ impl App {
                             mix_str(hash, app_name.unwrap_or(""));
                             mix_str(hash, message.unwrap_or(""));
                         }
+                        mix_str(hash, store.effective_title().unwrap_or(""));
                     }
                     if let Some(pane_state) = self.panes.get(&pane) {
                         let generation = pane_state

@@ -5836,11 +5836,11 @@ impl App {
     /// Agents such as Claude Code animate a spinner in front of their title
     /// many times a second; the displayed title drops that icon, so those
     /// frames must not flood subscribers with identical events.
-    pub(crate) fn agent_session_title_changed(&self, id: PaneId) -> bool {
+    pub(crate) fn publish_agent_session_title_if_changed(&self, id: PaneId) -> bool {
         let Some(pane) = self.panes.get(&id) else {
             return false;
         };
-        if !self.is_agent_pane(id) || !pane.take_title_change() {
+        if !self.is_agent_pane(id) {
             return false;
         }
         let title = self.agent_session_title(id);
@@ -5850,7 +5850,19 @@ impl App {
                 "agent.title_changed",
                 json!({"pane": id.0.to_string(), "title": title}),
             );
+            return true;
         }
+        false
+    }
+
+    pub(crate) fn agent_session_title_changed(&self, id: PaneId) -> bool {
+        let Some(pane) = self.panes.get(&id) else {
+            return false;
+        };
+        if !self.is_agent_pane(id) || !pane.take_title_change() {
+            return false;
+        }
+        self.publish_agent_session_title_if_changed(id);
         true
     }
 
