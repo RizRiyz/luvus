@@ -2001,12 +2001,13 @@ impl PaneStatus {
         if let Some(previous) = self.program_status.as_ref() {
             store.preserve_done_reads(previous);
         }
-        let presentation_changed = self
-            .program_status
-            .as_ref()
-            .map_or(!store.is_empty(), |previous| {
-                !store.same_presentation(previous)
-            });
+        let presentation_changed =
+            self.program_status
+                .as_ref()
+                .map_or(!store.is_empty(), |previous| {
+                    !store.same_presentation(previous)
+                        || store.has_current_reports() != previous.has_current_reports()
+                });
         self.program_status_presentation_changed |= presentation_changed;
         self.program_status = (!store.is_empty()).then_some(store);
         if self.program_status.is_none() {
@@ -5841,6 +5842,7 @@ impl App {
             return false;
         };
         if !self.is_agent_pane(id) {
+            pane.note_published_title(&None);
             return false;
         }
         let title = self.agent_session_title(id);
@@ -9778,6 +9780,9 @@ impl App {
             st.agent_absent_scans = 0;
             st.agent = self.manifests.agent_in_processes(cmds).unwrap_or(base);
             if let Some(pane) = self.panes.get(id) {
+                if !self.manifests.is_agent(&st.agent) && st.agent_report.is_none() {
+                    pane.note_published_title(&None);
+                }
                 pane.program_status_process_exited_through(
                     st.program_status_exit_boundary.take().unwrap_or(0),
                 );

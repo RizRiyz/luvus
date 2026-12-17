@@ -2332,7 +2332,10 @@ mod tests {
             PaneAppearance::default(),
         );
         // Simulate a shell precmd OSC 2 title left over before agy launched.
-        engine.lock().unwrap().advance(b"\x1b]2;~/work/luvus\x07");
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;stale-shell-precmd-title\x07");
         app.panes.get_mut(&id).unwrap().engine = engine;
 
         let mut store = ProgramStatusStore::default();
@@ -2352,7 +2355,7 @@ mod tests {
             "authoritative OSC 7501 title overrides stale shell OSC 2 title in AGENTS"
         );
         assert!(
-            !buffer_contains(&term, "~/work/luvus"),
+            !buffer_contains(&term, "stale-shell-precmd-title"),
             "stale shell OSC 2 title must not shadow the live OSC 7501 title"
         );
     }

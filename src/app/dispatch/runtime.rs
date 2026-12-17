@@ -20,7 +20,7 @@ impl App {
 
     /// Retained results still label an idle shell, but cannot override a
     /// replacement agent that has no fresh reports of its own.
-    pub(super) fn program_status_has_authority(&self, id: PaneId) -> bool {
+    pub(crate) fn program_status_has_authority(&self, id: PaneId) -> bool {
         self.status.get(&id).is_some_and(|status| {
             status.program_status.as_ref().is_some_and(|store| {
                 store.has_current_reports()
@@ -631,15 +631,17 @@ impl App {
                 .get(&id)
                 .and_then(|status| status.agent_report.clone());
             let program_status_authority = self.program_status_has_authority(id);
+            let mut done_acknowledged = false;
             if clients_attached && id == focus && report.is_none() && program_status_authority {
                 if let Some(store) = self
                     .status
                     .get_mut(&id)
                     .and_then(|status| status.program_status.as_mut())
                 {
-                    store.acknowledge_done();
+                    done_acknowledged = store.acknowledge_done();
                 }
             }
+            presentation_metadata_changed |= done_acknowledged;
             let program_status = self
                 .status
                 .get(&id)
@@ -958,7 +960,7 @@ impl App {
                         agent_appeared = true;
                     }
                 }
-                if agent_changed || program_status_changed_this_pane {
+                if agent_changed || program_status_changed_this_pane || done_acknowledged {
                     title_check_panes.push(id);
                 }
                 // The state the raw reading wants right now.

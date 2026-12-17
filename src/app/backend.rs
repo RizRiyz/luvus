@@ -2232,6 +2232,125 @@ mod tests {
         assert_eq!(events[1]["data"]["title"], "Ship fix");
     }
 
+    #[test]
+    fn acknowledging_done_publishes_title_change_when_another_record_wins() {
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+
+        let _env = crate::persist::test_env("backend-osc7501-ack-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let first = app.layout().focus;
+        app.run_cmd(crate::app::Cmd::SplitRight);
+        let second = app.layout().focus;
+        assert_ne!(first, second);
+        app.status.get_mut(&first).unwrap().agent = "antigravity".into();
+        app.proc_commands
+            .insert(first, vec!["/Users/me/.local/bin/agy".into()]);
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // Older unread `done` child ("Child" -> Q2hpbGQ=) outranks newer `idle` root ("Root" -> Um9vdA==).
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=done:id=sub:app=agy:title=Q2hpbGQ=").unwrap());
+        store.apply(parse_report(b"state=idle:app=agy:title=Um9vdA==").unwrap());
+        assert!(app.sync_program_status(first, store));
+        let now = Instant::now() + Duration::from_secs(1);
+        app.detect_tick_with(now, true);
+        assert_eq!(app.agent_session_title(first).as_deref(), Some("Child"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "Child");
+
+        // Focusing the pane acknowledges the unread result so the newer idle root ("Root") wins.
+        app.layout_mut().focus = first;
+        app.detect_tick_with(now + Duration::from_secs(1), true);
+        assert_eq!(app.agent_session_title(first).as_deref(), Some("Root"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["title"], "Root");
+    }
+
+    #[test]
+    fn losing_program_status_authority_publishes_fallback_osc2_title() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+
+        let _env = crate::persist::test_env("backend-osc7501-authority-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent = "antigravity".into();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        engine.lock().unwrap().advance(b"\x1b]2;other\x07");
+        app.panes.get_mut(&pane).unwrap().engine = engine;
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // Unread left-behind result ("needle7501" -> bmVlZGxlNzUwMQ==) plus a current idle record.
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=done:id=old:title=bmVlZGxlNzUwMQ==").unwrap());
+        let boundary = store.revision();
+        store.clear_transient_through(boundary);
+        store.apply(parse_report(b"state=idle:id=cur").unwrap());
+        assert!(app.sync_program_status(pane, store.clone()));
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("needle7501"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "needle7501");
+
+        // Clearing the last current record leaves the summary unchanged, but drops authority.
+        store.apply(parse_report(b"state=clear:id=cur").unwrap());
+        assert!(app.sync_program_status(pane, store));
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("other"));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["title"], "other");
+    }
+
+    #[test]
+    fn exiting_an_agent_resets_published_title_for_a_later_agent_with_the_same_title() {
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+
+        let _env = crate::persist::test_env("backend-osc7501-reset-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent = "antigravity".into();
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // First agent publishes "Build" (QnVpbGQ=).
+        let mut store = ProgramStatusStore::default();
+        store.apply(parse_report(b"state=working:app=agy:title=QnVpbGQ=").unwrap());
+        assert!(app.sync_program_status(pane, store.clone()));
+        assert_eq!(
+            backend_events_after(&app, floor, "agent.title_changed").len(),
+            1
+        );
+
+        // Agent exits back to shell: ownership ends and cached published title clears.
+        app.status.get_mut(&pane).unwrap().agent = "zsh".into();
+        app.status.get_mut(&pane).unwrap().program_status = None;
+        assert!(!app.publish_agent_session_title_if_changed(pane));
+        assert_eq!(
+            backend_events_after(&app, floor, "agent.title_changed").len(),
+            1
+        );
+
+        // A subsequent agent in the same pane using "Build" publishes again.
+        app.status.get_mut(&pane).unwrap().agent = "antigravity".into();
+        assert!(app.sync_program_status(pane, store));
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["title"], "Build");
+    }
+
     fn assert_capture_succeeds(app: &mut App, mut params: Value) {
         params["mode"] = json!("visible");
         params["lines"] = json!(24);
