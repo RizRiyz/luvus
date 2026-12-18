@@ -72,6 +72,15 @@ pub(crate) fn create_private_file(path: &Path) -> Option<std::fs::File> {
             let _ = std::fs::remove_file(path);
             return None;
         }
+        // A folder's inheritable macOS ACL entry is copied onto every new
+        // file and grants access the mode bits do not show. Strip it before
+        // any secret byte is written, or give up.
+        #[cfg(target_os = "macos")]
+        if acl::has_entries(&file) != Some(false) && !acl::clear(&file) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
         if mode != Some(0o600) {
             if file
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
@@ -115,9 +124,14 @@ pub(crate) fn opened_file_is_user_private(file: &std::fs::File) -> bool {
             return false;
         };
         let mode = metadata.permissions().mode() & 0o777;
-        metadata.file_type().is_file()
+        let private = metadata.file_type().is_file()
             && mode & 0o077 == 0
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == unsafe { libc::geteuid() };
+        // Mode bits do not show a macOS ACL entry that grants someone else
+        // access, so a file carrying any entry is not proven private.
+        #[cfg(target_os = "macos")]
+        let private = private && acl::has_entries(file) == Some(false);
+        private
     }
     #[cfg(windows)]
     {
@@ -128,6 +142,57 @@ pub(crate) fn opened_file_is_user_private(file: &std::fs::File) -> bool {
     {
         let _ = file;
         false
+    }
+}
+
+/// Extended ACLs on macOS. They grant access independently of the mode bits,
+/// and `libc` does not bind them, so the few calls needed are declared here.
+#[cfg(target_os = "macos")]
+mod acl {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+
+    type Acl = *mut c_void;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+    extern "C" {
+        fn acl_get_fd(fd: libc::c_int) -> Acl;
+        fn acl_set_fd(fd: libc::c_int, acl: Acl) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> Acl;
+        fn acl_get_entry(acl: Acl, entry_id: libc::c_int, entry: *mut *mut c_void) -> libc::c_int;
+        fn acl_free(object: *mut c_void) -> libc::c_int;
+    }
+
+    /// `Some(false)` when the file carries no ACL entry; `None` when that
+    /// cannot be read, which callers treat as not private.
+    pub(super) fn has_entries(file: &std::fs::File) -> Option<bool> {
+        // SAFETY: the descriptor is open for the call; a non-null result is
+        // an ACL this function owns and frees below.
+        let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+        if acl.is_null() {
+            let missing = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            return missing.then_some(false);
+        }
+        let mut entry = std::ptr::null_mut();
+        // SAFETY: `acl` is valid until freed; `entry` borrows from it only here.
+        let found = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+        // SAFETY: `acl` came from `acl_get_fd` and is freed exactly once.
+        unsafe { acl_free(acl) };
+        Some(found)
+    }
+
+    /// Replace the file's ACL with an empty one, then prove it is gone.
+    pub(super) fn clear(file: &std::fs::File) -> bool {
+        // SAFETY: a non-null result is an ACL this function owns.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return false;
+        }
+        // SAFETY: the descriptor is open and `empty` is a valid ACL.
+        let set = unsafe { acl_set_fd(file.as_raw_fd(), empty) } == 0;
+        // SAFETY: `empty` came from `acl_init` and is freed exactly once.
+        unsafe { acl_free(empty) };
+        set && has_entries(file) == Some(false)
     }
 }
 
@@ -2575,5 +2640,47 @@ mod tests {
             "git_root={found:?} worktree={worktree:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod acl_tests {
+    use super::*;
+
+    fn add_acl(path: &Path, rule: &str) {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", rule])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod +a {rule}");
+    }
+
+    #[test]
+    fn private_files_shed_an_inherited_acl_and_refuse_one_added_later() {
+        let dir = std::env::temp_dir().join(format!(
+            "luvus-acl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        add_acl(&dir, "everyone allow read,file_inherit");
+        // The folder really passes its entry on to an ordinary new file.
+        let plain = std::fs::File::create(dir.join("plain")).unwrap();
+        assert_eq!(acl::has_entries(&plain), Some(true));
+        assert!(!opened_file_is_user_private(&plain));
+
+        let path = dir.join("secret");
+        let file = create_private_file(&path).expect("inherited entry is stripped");
+        assert_eq!(acl::has_entries(&file), Some(false));
+        assert!(opened_file_is_user_private(&file));
+
+        add_acl(&path, "everyone allow read");
+        let reopened = std::fs::File::open(&path).unwrap();
+        assert!(!opened_file_is_user_private(&reopened));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

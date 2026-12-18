@@ -769,14 +769,27 @@ impl ProgramResume {
             .collect()
     }
 
-    pub(crate) fn note_owner(&mut self, pid: u32, alive: bool, now: std::time::Instant) -> bool {
+    /// Apply one liveness result. `start` is the start marker the scan
+    /// checked: a result for an earlier process that reused this pid must not
+    /// expire the record a newer report installed while the scan ran.
+    pub(crate) fn note_owner(
+        &mut self,
+        pid: u32,
+        start: &str,
+        alive: bool,
+        now: std::time::Instant,
+    ) -> bool {
         if self.frozen {
             return false;
         }
         let Some(record) = self.owners.get_mut(&pid) else {
             return false;
         };
-        if record.command.is_none() {
+        if record
+            .command
+            .as_ref()
+            .is_none_or(|command| command.start != start)
+        {
             return false;
         }
         match (record.expires_at, alive) {

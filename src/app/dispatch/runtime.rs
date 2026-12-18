@@ -4,7 +4,8 @@ use super::projection::*;
 use super::*;
 use std::sync::Arc;
 
-type OwnerLiveness = Vec<(PaneId, u32, bool)>;
+/// Pane, owner pid, the start marker that was checked, and whether it lives.
+type OwnerLiveness = Vec<(PaneId, u32, String, bool)>;
 type ForegroundLiveness = Vec<(PaneId, bool)>;
 
 fn resume_liveness(
@@ -19,7 +20,7 @@ fn resume_liveness(
         .iter()
         .filter_map(|(pane, root, pid, start, root_start)| {
             let alive = owner_still_inside(parents, *root, *pid, start, root_start)?;
-            Some((*pane, *pid, alive))
+            Some((*pane, *pid, start.clone(), alive))
         })
         .collect();
     let foreground = foreground

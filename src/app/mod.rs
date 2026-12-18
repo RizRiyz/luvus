@@ -2692,6 +2692,10 @@ pub struct App {
     resume_watches: HashSet<PaneId>,
     resume_jobs: HashMap<PaneId, ResumeJob>,
     resume_saves: Vec<ResumeSave>,
+    /// Panes whose restart hints a saved worktree removal retired while the
+    /// removal still waits on its provider. Saves leave them out until the
+    /// removal finishes, so a closed program cannot return in the meantime.
+    resume_removal_hold: HashSet<PaneId>,
     /// POSIX native-agent text to type only if a deferred OSC program fails
     /// to spawn. A successful program launch drops it without sending.
     pending_native_resume: HashMap<PaneId, String>,
@@ -3626,6 +3630,7 @@ impl App {
             resume_watches: HashSet::new(),
             resume_jobs: HashMap::new(),
             resume_saves: Vec::new(),
+            resume_removal_hold: HashSet::new(),
             pending_native_resume: HashMap::new(),
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
@@ -4521,6 +4526,7 @@ impl App {
             resume_watches,
             resume_jobs: HashMap::new(),
             resume_saves: Vec::new(),
+            resume_removal_hold: HashSet::new(),
             pending_native_resume,
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
@@ -7313,6 +7319,9 @@ impl App {
                         Ok(())
                     });
                     let changed = finish(app, result);
+                    // Success closed the held panes; failure keeps them, and
+                    // their hints may be saved again as after a Git failure.
+                    app.resume_removal_hold.clear();
                     app.start_pending_automation_runs(crate::automation::unix_now());
                     changed
                 })

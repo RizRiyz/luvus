@@ -31,7 +31,7 @@ pub enum ClientInput {
 
 pub struct ProcScan {
     pub commands: Option<std::collections::HashMap<u32, Vec<String>>>,
-    pub resume: Vec<(crate::ids::PaneId, u32, bool)>,
+    pub resume: Vec<(crate::ids::PaneId, u32, String, bool)>,
     /// Restored foreground jobs. `true` means the shell still has a live
     /// descendant; there is no reporting pid to key.
     pub foreground: Vec<(crate::ids::PaneId, bool)>,

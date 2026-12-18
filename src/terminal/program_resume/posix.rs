@@ -369,6 +369,8 @@ fi
     script
 }
 
+/// One literal word for sh, bash, zsh and fish alike. fish reads `\\` and
+/// `\'` as escapes even inside single quotes, so backslashes leave the quotes.
 pub(super) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    crate::shell_syntax::ShellSyntax::Posix.quote(value)
 }

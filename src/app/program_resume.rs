@@ -81,7 +81,9 @@ impl App {
     }
 
     pub(crate) fn omit_resume_hint(&self, id: PaneId) -> bool {
-        self.resume_retirement_waiting(id) || self.resume_jobs.contains_key(&id)
+        self.resume_retirement_waiting(id)
+            || self.resume_removal_hold.contains(&id)
+            || self.resume_jobs.contains_key(&id)
     }
 
     pub(super) fn resume_retirement_waiting(&self, id: PaneId) -> bool {
@@ -117,7 +119,15 @@ impl App {
                             if let Some(params) = request.params.as_object_mut() {
                                 params.remove("if_revision");
                             }
+                            // A provider removal finishes later. Keep the
+                            // retired hints out of every save until it does.
+                            self.resume_removal_hold.extend(save.panes.iter().copied());
                             self.handle_api_request(request);
+                            if !self.worktree_provider_inflight {
+                                for id in &save.panes {
+                                    self.resume_removal_hold.remove(id);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -246,12 +256,12 @@ impl App {
 
     pub(super) fn apply_resume_liveness(
         &mut self,
-        owners: Vec<(PaneId, u32, bool)>,
+        owners: Vec<(PaneId, u32, String, bool)>,
         foreground: Vec<(PaneId, bool)>,
     ) {
         let now = Instant::now();
-        for (id, pid, alive) in owners {
-            self.note_program_resume_owner(id, pid, alive, now);
+        for (id, pid, start, alive) in owners {
+            self.note_program_resume_owner(id, pid, &start, alive, now);
         }
         for (id, alive) in foreground {
             self.note_program_resume_foreground(id, alive, now);
@@ -304,6 +314,7 @@ impl App {
         &mut self,
         id: PaneId,
         pid: u32,
+        start: &str,
         alive: bool,
         now: Instant,
     ) {
@@ -314,7 +325,7 @@ impl App {
             .resume()
             .lock()
             .ok()
-            .is_some_and(|mut resume| resume.note_owner(pid, alive, now));
+            .is_some_and(|mut resume| resume.note_owner(pid, start, alive, now));
         if changed {
             self.session_dirty = true;
         }

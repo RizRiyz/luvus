@@ -1097,3 +1097,19 @@ fn a_close_that_waits_for_a_save_replies_with_the_revision() {
     assert!(revision > 0 && revision <= crate::ipc::api::current_sequence(&app.events));
     app.drain_io_jobs();
 }
+
+#[test]
+fn a_hint_held_for_a_provider_removal_stays_out_of_every_save() {
+    let _env = resume_env("resume-removal-hold");
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    let id = app.layout().focus;
+    install_resume_hint(&mut app, id, "vim", 42);
+    assert_eq!(saved_resume_programs(&persist::snapshot(&app)), ["vim"]);
+    // The removal's first save retired the hint; the provider is still running.
+    app.resume_removal_hold.insert(id);
+    assert!(saved_resume_programs(&persist::snapshot(&app)).is_empty());
+    // A failed removal keeps the pane, so the hint may be saved again.
+    app.resume_removal_hold.clear();
+    assert_eq!(saved_resume_programs(&persist::snapshot(&app)), ["vim"]);
+}

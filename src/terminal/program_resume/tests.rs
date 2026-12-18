@@ -583,8 +583,11 @@ fn restored_direct_owner_follows_the_new_root_and_fallback_clears_it() {
     assert!(state.live_owners().iter().any(|(pid, _)| *pid == 50));
     assert!(state.foreground_watch().is_none());
     let now = std::time::Instant::now();
-    assert!(!state.note_owner(4, false, now));
-    assert!(state.note_owner(50, false, now));
+    assert!(!state.note_owner(4, "old", false, now));
+    // A scan of an earlier process that reused pid 50 must not expire it.
+    assert!(!state.note_owner(50, "earlier-start", false, now));
+    assert!(state.command().unwrap().to_private().owner == 50);
+    assert!(state.note_owner(50, "new-start", false, now));
     assert!(!state.tick(now + Duration::from_secs(1)));
     assert!(state.command().is_some());
     assert!(state.tick(now + EXIT_GRACE + Duration::from_secs(1)));
@@ -1699,4 +1702,36 @@ fn long_sequences_are_accepted_until_the_limit() {
     let body = vec![b'a'; SEQUENCE_LIMIT - OPEN.len() - 2];
     assert_eq!(stream.feed(&[OPEN, &body, b"\x1b\\"].concat()).len(), 1);
     assert!(stream.feed(&[OPEN, &body, b"a\x1b\\"].concat()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn launcher_quoting_survives_double_backslashes_in_every_posix_shell() {
+    let path = r"/tmp/luvus\\home/it's\/job.sh";
+    let quoted = shell_quote(path);
+    // fish reads `\\` and `\'` as escapes even inside single quotes.
+    let mut fish = String::new();
+    let mut inside = false;
+    let mut chars = quoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (inside, c) {
+            (false, '\'') | (true, '\'') => inside = !inside,
+            (false, '\\') => fish.extend(chars.next()),
+            (true, '\\') if matches!(chars.peek(), Some('\\' | '\'')) => {
+                fish.extend(chars.next());
+            }
+            _ => fish.push(c),
+        }
+    }
+    assert_eq!(fish, path, "fish would read {quoted}");
+    for shell in ["sh", "bash", "zsh", "dash", "ksh"] {
+        let Ok(out) = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!("printf %s {quoted}"))
+            .output()
+        else {
+            continue;
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), path, "{shell}");
+    }
 }
