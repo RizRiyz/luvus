@@ -40,10 +40,10 @@ struct AgentIdent {
     distinct: Vec<String>,
     ambiguous: Vec<String>,
     binary_matcher: Option<fn(&str) -> bool>,
-    /// Adapter check for a wrapper that rewrites argv0. Returns the script
-    /// token's index in the lowercased argv. Cleared when a manifest replaces
-    /// the agent's identity.
-    argv_script: Option<crate::agent::cursor::ArgvScript>,
+    /// Adapter check for a wrapper that rewrites argv0 or execs a differently
+    /// named binary. Returns the identifying token's index in the lowercased
+    /// argv. Cleared when a manifest replaces the agent's identity.
+    argv_script: Option<crate::agent::types::ArgvScript>,
     interpreter_packages: Vec<String>,
     overlap_priority: u8,
 }
@@ -74,7 +74,8 @@ fn builtin_agents() -> Vec<AgentIdent> {
                 .map(|value| value.to_string())
                 .collect(),
             binary_matcher: agent.identity.binary_matcher,
-            argv_script: crate::agent::cursor::argv_script(agent.id),
+            argv_script: crate::agent::cursor::argv_script(agent.id)
+                .or_else(|| crate::agent::antigravity::argv_script(agent.id)),
             interpreter_packages: agent
                 .identity
                 .interpreter_packages
@@ -2637,6 +2638,32 @@ Would you like to proceed?
     }
 
     #[test]
+    fn antigravity_identity_replace_disables_the_packaged_binary_matcher() {
+        let mut m = Manifests::builtin();
+        toml::from_str::<ManifestFile>(
+            r#"
+            agent = "antigravity"
+            [identity]
+            distinct = ["custom-agy"]
+            replace = true
+        "#,
+        )
+        .unwrap()
+        .apply_identity(&mut m.agents);
+
+        assert_eq!(
+            m.agent_in_processes(&[
+                "/opt/homebrew/Caskroom/antigravity-cli/1.5.31,6688508300099584/antigravity".into()
+            ]),
+            None
+        );
+        assert_eq!(
+            m.agent_in_processes(&["custom-agy".into()]),
+            Some("antigravity".into())
+        );
+    }
+
+    #[test]
     fn muse_native_interactions_override_the_working_hint() {
         let classify_muse = |bottom: &str| {
             classify(
@@ -2851,6 +2878,52 @@ Would you like to proceed?
             m.launch_args_for(&[antigravity_windows.into()], "antigravity"),
             Some(vec!["-p".into(), "fix the tests".into()])
         );
+        let antigravity_cask = "/opt/homebrew/Caskroom/antigravity-cli/1.5.31,6688508300099584/antigravity --conversation ec33ebf9-0cba-4100-8142-c61503f6c587 --sandbox";
+        assert_eq!(
+            m.agent_in_processes(&[antigravity_cask.into()]),
+            Some("antigravity".into())
+        );
+        assert_eq!(
+            m.launch_args_for(&[antigravity_cask.into()], "antigravity"),
+            Some(vec![
+                "--conversation".into(),
+                "ec33ebf9-0cba-4100-8142-c61503f6c587".into(),
+                "--sandbox".into(),
+            ])
+        );
+        let antigravity_cask_env = "env AGY_CLI_DISABLE_AUTO_UPDATE=true /usr/local/Caskroom/antigravity-cli/1.5.31/antigravity --model gemini-4";
+        assert_eq!(
+            m.agent_in_processes(&[antigravity_cask_env.into()]),
+            Some("antigravity".into())
+        );
+        assert_eq!(
+            m.launch_args_for(&[antigravity_cask_env.into()], "antigravity"),
+            Some(vec!["--model".into(), "gemini-4".into()])
+        );
+        assert_eq!(
+            m.agent_in_processes(&[
+                r#"C:\Users\me\AppData\Local\antigravity-cli\bin\antigravity.exe -c"#.into()
+            ]),
+            Some("antigravity".into())
+        );
+        assert_eq!(
+            m.agent_in_processes(&["/opt/antigravity-cli/antigravity".into()]),
+            Some("antigravity".into())
+        );
+        for non_cli in [
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            r"C:\Users\me\AppData\Local\Programs\Antigravity\Antigravity.exe",
+            "/usr/local/bin/antigravity",
+            "/opt/homebrew/Caskroom/antigravity-cli/.metadata/antigravity",
+            "/Users/me/antigravity-cli/target/debug/antigravity",
+            "/opt/homebrew/Caskroom/antigravity-cli/1.5.31/helper",
+        ] {
+            assert_eq!(
+                m.agent_in_processes(&[non_cli.into()]),
+                None,
+                "{non_cli} must not be claimed as Antigravity CLI"
+            );
+        }
 
         let kilo_unix = "/opt/homebrew/bin/kilo --session ses_123 --model anthropic/claude";
         assert_eq!(

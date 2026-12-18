@@ -134,9 +134,13 @@ invisible/directional formatting; `agent.explain.program_status` retains the
 raw decoded data.
 
 Reports support `idle`, `working`, `blocked`, `done`, `error`, and `clear`, with
-nested `id` records, optional progress, titles, and messages. Malformed or
-oversized reports are ignored. Existing heuristic detection remains the
-fallback when a pane does not report OSC 7501 or clears its records.
+nested `id` records, optional progress, titles, and messages. When a program
+status store has authority for a pane, its effective `title` (inheriting from
+parent records when omitted) also supplies the pane's live session title ahead
+of terminal OSC 0/2 titles, and publishes `agent.title_changed` updates for
+recognized agent panes. Malformed or oversized reports are ignored. Existing
+heuristic detection remains the fallback when a pane does not report OSC 7501
+or clears its records.
 
 Each report replaces one record completely. The terminal retains at most 256
 records, evicting the least recently updated one on insertion past capacity.
