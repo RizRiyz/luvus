@@ -474,17 +474,12 @@ impl App {
             ],
         )?;
         let pane_id = self.resolve_backend_runtime(params, true)?;
-        let previous_focus = self
-            .workspaces
-            .get(self.active_ws)
-            .and_then(|workspace| workspace.tabs.get(workspace.active_tab))
-            .map(|tab| tab.layout.focus);
-        self.focus_pane_global(pane_id);
         self.close_pane(pane_id);
-        if let Some(previous) = previous_focus.filter(|previous| *previous != pane_id) {
-            if self.pane_location(previous).is_some() {
-                self.focus_pane_global(previous);
-            }
+        if self.panes.contains_key(&pane_id) {
+            return Err(mutation_error(
+                "close_failed",
+                "could not durably forget the resumed program",
+            ));
         }
         Ok(executed_action_json())
     }
@@ -2327,7 +2322,12 @@ mod tests {
         )
         .unwrap();
         app.panes.insert(deferred, ready);
-        app.handle_event(AppEvent::PtyReady { id: deferred, cwd });
+        app.handle_event(AppEvent::PtyReady {
+            id: deferred,
+            cwd,
+            launched_command: None,
+            used_fallback: false,
+        });
         assert_eq!(
             app.backend_terminal_index
                 .get(&app.panes[&deferred].terminal_runtime().unwrap().terminal_id),
@@ -2466,6 +2466,60 @@ mod tests {
             app.proc_scan_inflight,
             "dirty backend process identity must trigger an off-loop refresh"
         );
+    }
+
+    #[test]
+    fn private_restored_argv_is_not_projected_from_the_scan_cache() {
+        let _env = crate::persist::test_env("backend-private-process-argv");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let runtime = app.panes[&pane].terminal_runtime().unwrap();
+        let cwd = app.panes[&pane].cwd.clone();
+        app.panes.get_mut(&pane).unwrap().command = "zsh".into();
+        app.panes[&pane].resume().lock().unwrap().install_private(
+            crate::terminal::program_resume::PrivateResume {
+                argv: vec![
+                    cwd.join("My Name/bin/python").display().to_string(),
+                    "-c".into(),
+                    "secret_marker=1;__import__('time').sleep(999)".into(),
+                ],
+                reported_cwd: Some(cwd.clone()),
+                owner_cwd: Some(cwd),
+                owner: 4,
+                start: "old".into(),
+                user: "user".into(),
+                reported_at: 10,
+                direct: true,
+                depth: 0,
+            },
+        );
+        app.proc_commands.insert(
+            pane,
+            vec![
+                "python3 -c secret_marker=1;__import__('time').sleep(999)".into(),
+                "/Users/My Name/bin/python -c other_secret".into(),
+                "git".into(),
+                "/usr/bin/tool --token=/private/SECRET".into(),
+                r"tool.exe --config=C:\Users\me\VALUE".into(),
+            ],
+        );
+        let api = app.pane_processes(pane);
+        let backend = app
+            .backend_processes(&json!({
+                "server_generation":app.backend_server_generation,
+                "terminal_id":runtime.terminal_id,
+                "pane_id":pane.0.to_string(),
+            }))
+            .unwrap();
+        assert_eq!(api["executables"], json!(["zsh", "python"]));
+        assert_eq!(backend["executables"], api["executables"]);
+        assert_eq!(api["arguments_exposed"], false);
+        assert_eq!(backend["arguments_exposed"], false);
+        let rendered = format!("{api}{backend}");
+        assert!(!rendered.contains("secret_marker"));
+        assert!(!rendered.contains("other_secret"));
+        assert!(!rendered.contains("My Name"));
     }
 
     #[test]

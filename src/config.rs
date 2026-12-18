@@ -162,12 +162,20 @@ pub struct SessionConfig {
     /// be replayed immediately while the restored PTY starts.
     #[serde(default = "yes")]
     pub persist_pane_screen: bool,
+    /// Windows stays opt-in pending native end-to-end verification.
+    #[serde(default = "program_resume_default")]
+    pub program_resume: bool,
+}
+
+fn program_resume_default() -> bool {
+    !cfg!(windows)
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             persist_pane_screen: true,
+            program_resume: program_resume_default(),
         }
     }
 }
@@ -988,6 +996,7 @@ mod tests {
             from_empty.session.persist_pane_screen,
             "existing configs retain instant pane-screen restore"
         );
+        assert_eq!(from_empty.session.program_resume, !cfg!(windows));
         assert!(
             from_empty.direct_keybindings.is_empty(),
             "existing configs do not gain input-stealing direct shortcuts"

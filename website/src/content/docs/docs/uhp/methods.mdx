@@ -569,8 +569,15 @@ and advances the sequence, including when clearing a name. Refresh snapshots to
 observe aliases; the sequence is not an alias ETag because `agent.name` is silent.
 Older servers may omit the field; retain pane-ID display as a fallback.
 
+Closing a pane, tab, or workspace whose program asked to be restarted first saves
+the session without that command, and replies when the save is done. If it fails,
+the error is `persist_failed` and nothing is closed. `resume_close_pending` means
+an earlier close of the same pane is still being saved. `worktree.remove` saves
+in the same way before it removes anything.
+
 `pane.processes` returns the already-cached executable names from Luvus's shared
-off-loop process scan. Full argument vectors are never exposed because they can
+off-loop process scan. In a pane that restarted a program after a crash, it
+returns only the pane command and that program's name. Full argument vectors are never exposed because they can
 contain prompts, credentials, or tokens. `scan:"unavailable"` is uncertainty,
 not proof that the pane has no children.
 

@@ -411,6 +411,9 @@ pub fn run() -> Result<()> {
         }
     };
 
+    // Both listeners and the startup lock belong to this server. Only this
+    // process may clean up the previous lifetime’s unused launch files.
+    crate::terminal::program_resume::remove_staged_resume_files(&state_dir);
     let mut app = match App::restore_or_new(DEFAULT_SIZE.0, DEFAULT_SIZE.1, tx.clone()) {
         Ok(app) => app,
         Err(err) => {
@@ -805,7 +808,12 @@ pub fn run() -> Result<()> {
         }
     }
 
-    app.finish_session_persistence();
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    // Queued spawn failures and resume observations must land before capture.
+    // Client fan-out is already stopping, so apply the snapshot-relevant
+    // events directly instead of rendering them.
+    app.settle_shutdown_for_snapshot(&rx, deadline);
+    app.finish_session_persistence_within(deadline.saturating_duration_since(Instant::now()));
     Ok(())
 }
 

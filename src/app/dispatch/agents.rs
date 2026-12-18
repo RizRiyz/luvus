@@ -660,9 +660,37 @@ impl App {
             .get(&id)
             .and_then(crate::terminal::pty::Pane::terminal_runtime);
         let observed = self.proc_commands.get(&id);
-        let executables = observed
-            .map(|commands| process_executables(commands))
-            .unwrap_or_default();
+        let pane = self.panes.get(&id);
+        let (private, program) = match pane.map(|pane| pane.resume().lock()) {
+            Some(Ok(resume)) => (
+                resume.hide_process_arguments(),
+                resume
+                    .command()
+                    .map(|command| command.program_name().to_string()),
+            ),
+            Some(Err(_)) => (true, None),
+            None => (false, None),
+        };
+        // The cache contains joined argv. Even its last path component
+        // can be a secret, so only use structured names for private panes.
+        let executables = if private {
+            let mut names = Vec::new();
+            for token in pane
+                .map(|p| p.command.as_str())
+                .into_iter()
+                .chain(program.as_deref())
+            {
+                let name = crate::detect::binary_name(token);
+                if !name.is_empty() && !names.iter().any(|item| item == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            names
+        } else {
+            observed
+                .map(|commands| process_executables(commands))
+                .unwrap_or_default()
+        };
         json!({
             "type":"pane_processes",
             "pane":id.0.to_string(),
