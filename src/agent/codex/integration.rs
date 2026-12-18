@@ -65,7 +65,7 @@ fn powershell_script_for(binary: &Path) -> Result<String> {
     let binary = binary
         .to_str()
         .ok_or_else(|| anyhow!("Luvus binary path is not valid Unicode"))?;
-    let quoted = format!("'{}'", binary.replace('\'', "''"));
+    let quoted = crate::shell_syntax::ShellSyntax::PowerShell.quote(binary);
     Ok(POWERSHELL_SCRIPT.replace("__LUVUS_BIN__", &quoted))
 }
 

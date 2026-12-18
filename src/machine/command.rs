@@ -67,12 +67,12 @@ pub(crate) fn posix_script(script: &str, args: &[&str]) -> anyhow::Result<String
 }
 
 fn windows_script(binary: &str, args: &[&str]) -> String {
-    let binary = binary.replace('\'', "''");
+    let binary = crate::shell_syntax::ShellSyntax::PowerShell.quote(binary);
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $info = New-Object System.Diagnostics.ProcessStartInfo
-$info.FileName = '{binary}'
+$info.FileName = {binary}
 $info.Arguments = '{}'
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
