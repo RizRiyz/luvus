@@ -33,6 +33,7 @@ mod persist;
 mod platform;
 mod search;
 mod session;
+mod shell_syntax;
 mod skill;
 mod sound;
 mod terminal;

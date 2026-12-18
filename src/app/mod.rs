@@ -4254,6 +4254,7 @@ impl App {
                             sid,
                             ps.agent_launch.as_deref(),
                             config.resume_launch_flags,
+                            &shell,
                         )
                     });
                     let resume_argv = resume.as_deref().and_then(|r| {
@@ -17410,11 +17411,13 @@ fi
 
         let (agent, sid) = ps.agent_session.clone().unwrap();
         assert_eq!(
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true).as_deref(),
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true, "sh")
+                .as_deref(),
             Some("devin --resume 'quiet-meadow' '--permission-mode' 'auto'\r")
         );
         assert_eq!(
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), false).as_deref(),
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), false, "sh")
+                .as_deref(),
             Some("devin --resume 'quiet-meadow'\r")
         );
     }
@@ -17483,7 +17486,7 @@ fi
                 .map(|(_, ps)| ps)
                 .unwrap();
             let (agent, sid) = ps.agent_session.clone().unwrap();
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true).unwrap()
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true, "sh").unwrap()
         };
         let (ca, cb) = (cmd(a), cmd(b));
         assert!(ca.contains("'--model' 'opus'"), "{ca}");
@@ -17540,7 +17543,8 @@ fi
 
         // And the command that would actually run carries no stray options.
         let (a, sid) = ps.agent_session.clone().unwrap();
-        let cmd = crate::agent::resume_for(&a, &sid, ps.agent_launch.as_deref(), true).unwrap();
+        let cmd =
+            crate::agent::resume_for(&a, &sid, ps.agent_launch.as_deref(), true, "sh").unwrap();
         assert!(!cmd.contains("opus"), "{cmd}");
         assert_eq!(cmd, crate::agent::resume_command(&a, &sid).unwrap());
     }

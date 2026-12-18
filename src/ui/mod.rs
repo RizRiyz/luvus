@@ -2418,9 +2418,21 @@ mod retained_render_tests {
             rows(&mut app).iter().all(|row| !row.contains(note)),
             "no image, no note"
         );
-        app.focused()
-            .expect("a pane")
-            .engine
+        // The pane's shell can print its banner at any time and move the text
+        // off the image's row. Use a screen that shell does not write to.
+        let (response, _response_rx) = mpsc::channel();
+        let focus = app.layout().focus;
+        let pane = app.panes.get_mut(&focus).expect("a pane");
+        let (cols, lines) = pane.size();
+        pane.engine = create_engine(
+            VtEngineKind::Alacritty,
+            cols,
+            lines,
+            response,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        pane.engine
             .lock()
             .unwrap()
             .advance(b"KEEP\x1b[1;11H\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2,c=8,r=1,C=1;AAAAAA==\x1b\\");

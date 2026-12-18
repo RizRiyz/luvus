@@ -311,7 +311,18 @@ fn pane_list_all_tabs_discovers_inactive_panes_without_changing_focus() {
     let explicitly_all = app
         .dispatch("pane.list", &json!({"all_tabs": true}))
         .unwrap();
-    assert_eq!(explicitly_all["panes"], all["panes"]);
+    // A new shell can print its prompt between the two calls, so its history
+    // metrics are not comparable.
+    let stable = |list: &Value| {
+        let mut rows = list["panes"].as_array().unwrap().clone();
+        for row in &mut rows {
+            row.as_object_mut()
+                .unwrap()
+                .retain(|key, _| !key.starts_with("history_"));
+        }
+        rows
+    };
+    assert_eq!(stable(&explicitly_all), stable(&all));
     let rows = all["panes"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     let row = |id: PaneId| {

@@ -218,7 +218,8 @@ pub(crate) const POWERSHELL_HOOK_SCRIPT: &str = "luvus-agent-hook.ps1";
 /// whose base64 text no shell can alter.
 #[cfg(any(windows, test))]
 pub(crate) fn powershell_hook_command(path: &str) -> String {
-    let literal = format!("& '{}'", path.replace('\'', "''"));
+    let shell = crate::shell_syntax::ShellSyntax::PowerShell;
+    let literal = shell.invoke(&shell.quote(path));
     let utf16: Vec<u8> = literal.encode_utf16().flat_map(u16::to_le_bytes).collect();
     format!(
         "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
