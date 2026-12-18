@@ -761,8 +761,31 @@ impl App {
     /// place of the meta line when the "show agent session title" setting is on
     /// (`config.layout.agent_title`).
     pub(crate) fn pane_title(&self, pane: PaneId) -> Option<String> {
-        if let Some(title) = self
-            .program_status_has_authority(pane)
+        if let Some(title) = self.program_status_title(pane) {
+            return Some(title);
+        }
+        let terminal = self
+            .panes
+            .get(&pane)
+            .and_then(|p| p.engine.lock().ok().and_then(|e| e.title()));
+        self.pane_title_after_status(pane, terminal.as_deref())
+    }
+
+    /// Same resolution as [`Self::pane_title`], using a terminal title already
+    /// captured under the engine lock with the pending program-status store.
+    pub(crate) fn pane_title_with_terminal(
+        &self,
+        pane: PaneId,
+        terminal_title: Option<&str>,
+    ) -> Option<String> {
+        if let Some(title) = self.program_status_title(pane) {
+            return Some(title);
+        }
+        self.pane_title_after_status(pane, terminal_title)
+    }
+
+    fn program_status_title(&self, pane: PaneId) -> Option<String> {
+        self.program_status_has_authority(pane)
             .then(|| {
                 self.status
                     .get(&pane)
@@ -772,15 +795,16 @@ impl App {
             .flatten()
             .map(|s| strip_title_icon(&crate::terminal::program_status::display_message(s)))
             .filter(|s| !s.is_empty())
-        {
-            return Some(title);
-        }
-        if let Some(title) = self
-            .panes
-            .get(&pane)
-            .and_then(|p| p.engine.lock().ok().and_then(|e| e.title()))
-            .map(|s| strip_title_icon(&s))
-            .filter(|s| !s.is_empty())
+    }
+
+    fn pane_title_after_status(
+        &self,
+        pane: PaneId,
+        terminal_title: Option<&str>,
+    ) -> Option<String> {
+        if let Some(title) = terminal_title
+            .map(strip_title_icon)
+            .filter(|title| !title.is_empty())
         {
             return Some(title);
         }

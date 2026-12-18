@@ -549,7 +549,7 @@ impl App {
         }
     }
 
-    pub(crate) fn sync_program_status(
+    pub(crate) fn apply_program_status(
         &mut self,
         id: PaneId,
         store: crate::terminal::program_status::ProgramStatusStore,
@@ -559,6 +559,15 @@ impl App {
         };
         let presentation_changed = status.sync_program_status(store, &self.manifests);
         self.detection_dirty.insert(id);
+        presentation_changed
+    }
+
+    pub(crate) fn sync_program_status(
+        &mut self,
+        id: PaneId,
+        store: crate::terminal::program_status::ProgramStatusStore,
+    ) -> bool {
+        let presentation_changed = self.apply_program_status(id, store);
         if presentation_changed {
             self.publish_agent_session_title_if_changed(id);
         }
@@ -579,13 +588,7 @@ impl App {
                 return true;
             }
             AppEvent::ProgramStatusChanged(id) => {
-                if let Some(store) = self
-                    .panes
-                    .get(&id)
-                    .and_then(|pane| pane.take_pending_program_status())
-                {
-                    self.sync_program_status(id, store);
-                }
+                self.sync_consistent_program_title(id);
                 self.request_program_status_cleanup_scan(id);
                 return false; // detection decides which rendered consumers changed
             }
@@ -1001,10 +1004,11 @@ impl App {
                     if let Some(text) = pane.take_pending_clipboard() {
                         self.pending_clipboard = Some(text);
                     }
-                    if let Some(store) = pane.take_pending_program_status() {
-                        self.sync_program_status(id, store);
-                    }
                 }
+                // Apply OSC 7501 and publish from the OSC 0/2 title captured in
+                // the same engine lock. A later live read can observe a newer
+                // combined burst and would announce its shell title first.
+                self.sync_consistent_program_title(id);
                 // The PTY grid has already advanced by the time this event is
                 // delivered. A path resolved under the pointer before that
                 // output is no longer authoritative, even when the replacement

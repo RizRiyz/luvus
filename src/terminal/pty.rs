@@ -197,6 +197,14 @@ impl Drop for Pane {
     }
 }
 
+/// OSC 7501 store and OSC 0/2 title captured together.
+#[derive(Default)]
+pub(crate) struct HiddenTitleSnapshot {
+    pub pending_status: Option<crate::terminal::program_status::ProgramStatusStore>,
+    pub terminal_title: Option<String>,
+    pub title_generation_changed: bool,
+}
+
 impl Pane {
     /// Spawn an interactive shell pane.
     #[allow(clippy::too_many_arguments)]
@@ -769,6 +777,10 @@ impl Pane {
     }
 
     /// Coalesce title-only presentation with the existing PTY output wake.
+    /// Production wakes observe the generation inside
+    /// [`Self::snapshot_hidden_title_inputs`]; tests use this to step one
+    /// generation at a time.
+    #[cfg(test)]
     pub(crate) fn take_title_change(&self) -> bool {
         let Ok(engine) = self.engine.lock() else {
             return false;
@@ -777,6 +789,34 @@ impl Pane {
         self.observed_title_generation
             .swap(generation, Ordering::AcqRel)
             != generation
+    }
+
+    /// Pending OSC 7501 state and the OSC 0/2 title from one engine lock.
+    ///
+    /// The reader applies both inside `advance` while holding that lock, so a
+    /// combined burst is either fully visible here or not yet visible at all.
+    /// `observe_title` records the title generation only for panes that publish
+    /// `agent.title_changed`; other callers still receive the title text.
+    pub(crate) fn snapshot_hidden_title_inputs(&self, observe_title: bool) -> HiddenTitleSnapshot {
+        let Ok(mut engine) = self.engine.lock() else {
+            return HiddenTitleSnapshot::default();
+        };
+        let pending_status = if self.input_tx.program_status_pending() {
+            engine.take_pending_program_status()
+        } else {
+            None
+        };
+        let generation = engine.title_generation();
+        let title_generation_changed = observe_title
+            && self
+                .observed_title_generation
+                .swap(generation, Ordering::AcqRel)
+                != generation;
+        HiddenTitleSnapshot {
+            pending_status,
+            terminal_title: engine.title(),
+            title_generation_changed,
+        }
     }
 
     /// Record `title` as the session title announced to event subscribers.

@@ -1419,14 +1419,13 @@ fn event_render_source(app: &mut App, event: &AppEvent) -> EventRenderSource {
     match event {
         AppEvent::PtyData(id) if app.pane_is_visible(*id) => EventRenderSource::VisiblePty,
         AppEvent::PtyData(id) => {
-            // Apply any pending OSC 7501 store before checking hidden OSC 0/2
-            // title changes so a combined burst never publishes a stale title.
-            let status_changed = app
-                .panes
-                .get(id)
-                .and_then(|pane| pane.take_pending_program_status())
-                .is_some_and(|store| app.sync_program_status(*id, store));
-            if app.hidden_title_changed(*id) || (app.config.layout.agent_title && status_changed) {
+            // The reader commits OSC 2 and OSC 7501 under one engine lock.
+            // Read both from that same lock, then publish the title the
+            // completed burst actually resolves to.
+            let sync = app.sync_consistent_program_title(*id);
+            if app.config.layout.agent_title
+                && (sync.title_generation_changed || sync.presentation_changed)
+            {
                 EventRenderSource::Cause(RenderCause::Metadata)
             } else {
                 EventRenderSource::HiddenPty
@@ -5152,6 +5151,9 @@ mod tests {
             source,
             EventRenderSource::Cause(RenderCause::Metadata)
         ));
+        // The server applies the same wake after classifying it. The second
+        // pass must not announce the OSC 2 title the snapshot already resolved.
+        assert!(app.handle_event(AppEvent::PtyData(hidden)));
         let events: Vec<_> = crate::ipc::api::replayed_events_after(&app.events, floor)
             .into_iter()
             .filter(|event| event["event"] == "agent.title_changed")

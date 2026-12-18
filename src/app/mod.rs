@@ -3533,6 +3533,28 @@ fn child_appearance(
     crate::terminal::appearance::PaneAppearance::resolve(theme.mantle, declared, probed)
 }
 
+/// Result of publishing a title from one program-status and OSC 0/2 snapshot.
+pub(crate) struct ConsistentTitleSync {
+    pub presentation_changed: bool,
+    pub title_generation_changed: bool,
+}
+
+fn displayed_agent_title(title: String) -> Option<String> {
+    let title = title
+        .chars()
+        .take(160)
+        .map(|character| {
+            if character.is_whitespace() || character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
 impl App {
     pub fn new(cols: u16, rows: u16, app_tx: Sender<AppEvent>) -> Result<App> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -5795,8 +5817,7 @@ impl App {
         let mut background = false;
         let mut title_changed = false;
         let mut changed = Vec::new();
-        let mut hidden_panes = Vec::new();
-        let mut status_events = Vec::new();
+        let mut pending = Vec::new();
         for (id, pane) in &self.panes {
             // Clear the wake flag before taking metadata. A reader that races
             // after this boundary will send a fresh wake rather than park a
@@ -5804,26 +5825,22 @@ impl App {
             if !pane.take_data_pending() {
                 continue;
             }
-            if let Some(store) = pane.take_pending_program_status() {
-                status_events.push((*id, store));
-            }
             changed.push(*id);
             if layout.is_some_and(|layout| layout.contains(*id)) {
                 visible = true;
+                pending.push((*id, false));
             } else {
                 background = true;
-                hidden_panes.push(*id);
+                pending.push((*id, true));
             }
         }
-        for (id, store) in status_events {
-            // Hidden-pane sidebar rows only need a repaint when the summary
-            // they draw changed; a repeated progress report does not.
-            title_changed |= self.sync_program_status(id, store);
-        }
-        // Check hidden OSC 0/2 titles only after pending OSC 7501 stores have
-        // been applied so a combined burst never publishes a stale OSC 2 title.
-        for id in hidden_panes {
-            title_changed |= self.hidden_title_changed(id);
+        for (id, hidden) in pending {
+            // One engine lock captures the pending store and the OSC 0/2 title.
+            // Publishing from that pair keeps a combined burst from announcing
+            // the shell title before its OSC 7501 title is applied.
+            let sync = self.sync_consistent_program_title(id);
+            title_changed |= sync.presentation_changed
+                || (hidden && self.config.layout.agent_title && sync.title_generation_changed);
         }
         // A reader can append more bytes while its wake flag is already set.
         // Publish at the re-arm boundary so backend observers receive that
@@ -5835,9 +5852,27 @@ impl App {
         (visible, background, title_changed)
     }
 
-    pub(crate) fn hidden_title_changed(&self, id: PaneId) -> bool {
-        let changed = self.agent_session_title_changed(id);
-        self.config.layout.agent_title && changed
+    /// Apply a pending OSC 7501 store and publish the title resolved from the
+    /// OSC 0/2 text captured in the same snapshot.
+    pub(crate) fn sync_consistent_program_title(&mut self, id: PaneId) -> ConsistentTitleSync {
+        let observe_title = self.is_agent_pane(id);
+        let snapshot = self
+            .panes
+            .get(&id)
+            .map(|pane| pane.snapshot_hidden_title_inputs(observe_title))
+            .unwrap_or_default();
+        let presentation_changed = if let Some(store) = snapshot.pending_status {
+            self.apply_program_status(id, store)
+        } else {
+            false
+        };
+        if presentation_changed || snapshot.title_generation_changed {
+            self.publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref());
+        }
+        ConsistentTitleSync {
+            presentation_changed,
+            title_generation_changed: snapshot.title_generation_changed,
+        }
     }
 
     /// Report whether an agent's OSC title generation moved, and announce
@@ -5846,6 +5881,24 @@ impl App {
     /// many times a second; the displayed title drops that icon, so those
     /// frames must not flood subscribers with identical events.
     pub(crate) fn publish_agent_session_title_if_changed(&self, id: PaneId) -> bool {
+        if !self.is_agent_pane(id) {
+            if let Some(pane) = self.panes.get(&id) {
+                pane.note_published_title(&None);
+            }
+            return false;
+        }
+        let terminal = self
+            .panes
+            .get(&id)
+            .and_then(|pane| pane.engine.lock().ok().and_then(|engine| engine.title()));
+        self.publish_agent_session_title_with_terminal(id, terminal.as_deref())
+    }
+
+    fn publish_agent_session_title_with_terminal(
+        &self,
+        id: PaneId,
+        terminal_title: Option<&str>,
+    ) -> bool {
         let Some(pane) = self.panes.get(&id) else {
             return false;
         };
@@ -5853,7 +5906,9 @@ impl App {
             pane.note_published_title(&None);
             return false;
         }
-        let title = self.agent_session_title(id);
+        let title = self
+            .pane_title_with_terminal(id, terminal_title)
+            .and_then(displayed_agent_title);
         if pane.note_published_title(&title) {
             crate::ipc::api::publish_event(
                 &self.events,
@@ -5865,6 +5920,11 @@ impl App {
         false
     }
 
+    /// Test probe: observe one OSC title generation and publish when the
+    /// displayed title changes. Production paths use
+    /// [`Self::sync_consistent_program_title`] so the title and pending
+    /// program status come from the same engine lock.
+    #[cfg(test)]
     pub(crate) fn agent_session_title_changed(&self, id: PaneId) -> bool {
         let Some(pane) = self.panes.get(&id) else {
             return false;
@@ -5885,21 +5945,7 @@ impl App {
         self.is_agent_pane(id)
             .then(|| self.pane_title(id))
             .flatten()
-            .and_then(|title| {
-                let title = title
-                    .chars()
-                    .take(160)
-                    .map(|character| {
-                        if character.is_whitespace() || character.is_control() {
-                            ' '
-                        } else {
-                            character
-                        }
-                    })
-                    .collect::<String>();
-                let title = title.trim();
-                (!title.is_empty()).then(|| title.to_string())
-            })
+            .and_then(displayed_agent_title)
     }
 
     /// Whether any PTY reader is currently coalescing an output notification.

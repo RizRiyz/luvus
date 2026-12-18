@@ -89,7 +89,9 @@ impl App {
     }
 
     pub(super) fn backend_output_changed(&mut self, pane_id: PaneId) {
-        self.agent_session_title_changed(pane_id);
+        // A burst can land after an earlier status take. Capture the store and
+        // the terminal title together so the published title matches that burst.
+        self.sync_consistent_program_title(pane_id);
         self.check_backend_revision_waits(pane_id);
         let Some(revision) = self.panes.get(&pane_id).map(Pane::content_revision) else {
             return;
