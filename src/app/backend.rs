@@ -2103,6 +2103,88 @@ mod tests {
     }
 
     #[test]
+    fn module_title_edits_keep_the_published_title_cache() {
+        use crate::app::AgentRowTitle;
+
+        let _env = crate::persist::test_env("backend-module-title-cache");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent = "antigravity".into();
+        let engine = app.panes[&pane].engine.clone();
+
+        app.dispatch(
+            "ui.agent_title.push",
+            &serde_json::json!({"titles": [{"pane": pane.0, "title": "Alpha"}]}),
+        )
+        .unwrap();
+        // The same text from OSC 7501 must not look like a new title, and
+        // clearing that report leaves the module fallback in the cache.
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=idle:app=agy:title=QWxwaGE=\x07");
+        app.backend_output_changed(pane);
+        engine.lock().unwrap().advance(b"\x1b]7501;state=clear\x07");
+        app.backend_output_changed(pane);
+
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        app.dispatch(
+            "ui.agent_title.push",
+            &serde_json::json!({"titles": [{"pane": pane.0, "title": "Beta"}]}),
+        )
+        .unwrap();
+        let pane_events = |app: &App, floor: u64| {
+            crate::ipc::api::replayed_events_after(&app.events, floor)
+                .into_iter()
+                .filter(|event| {
+                    event["event"] == "agent.title_changed" && event["data"].get("pane").is_some()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            pane_events(&app, floor).is_empty(),
+            "module edits keep the empty title payload"
+        );
+
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=idle:app=agy:title=QWxwaGE=\x07");
+        app.backend_output_changed(pane);
+        let events = pane_events(&app, floor);
+        assert_eq!(
+            events.len(),
+            1,
+            "returning to Alpha must not match a stale cache"
+        );
+        assert_eq!(events[0]["data"]["title"], "Alpha");
+
+        app.agent_title_panes.insert(
+            pane,
+            AgentRowTitle {
+                owner: Some("module.alpha".into()),
+                text: "Beta".into(),
+            },
+        );
+        app.panes[&pane].note_published_title(&Some("Beta".into()));
+        assert!(app.clear_agent_row_titles_for_owner("module.alpha"));
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=idle:app=agy:title=QmV0YQ==\x07");
+        app.backend_output_changed(pane);
+        let events = pane_events(&app, floor);
+        assert_eq!(
+            events.len(),
+            1,
+            "owner cleanup must not leave the old title cached"
+        );
+        assert_eq!(events[0]["data"]["title"], "Beta");
+    }
+
+    #[test]
     fn agent_osc_title_change_publishes_one_structural_event() {
         use crate::terminal::appearance::PaneAppearance;
         use crate::terminal::vt::{create_engine, VtEngineKind};

@@ -588,9 +588,14 @@ impl App {
                 return true;
             }
             AppEvent::ProgramStatusChanged(id) => {
-                self.sync_consistent_program_title(id);
+                let sync = self.sync_consistent_program_title(id);
                 self.request_program_status_cleanup_scan(id);
-                return false; // detection decides which rendered consumers changed
+                // This wake is queued before PtyData and consumes the OSC title
+                // generation. An unchanged report gives detection nothing to
+                // repaint, and hidden output does not redraw the sidebar, so a
+                // real title change has to request the frame itself. A repeated
+                // report whose displayed title is unchanged stays render-free.
+                return self.config.layout.agent_title && sync.displayed_title_changed;
             }
             AppEvent::IoCompleted(completion) => {
                 return completion.apply(self);

@@ -213,6 +213,9 @@ impl App {
         if changed {
             self.agent_title_panes = panes;
             self.agent_title_sessions = sessions;
+            // Keep the per-pane cache on the title this change actually shows.
+            // The event payload stays empty; clients refresh from a snapshot.
+            self.remember_effective_agent_titles();
             crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
         }
         Ok(changed)

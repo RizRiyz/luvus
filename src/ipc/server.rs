@@ -5182,6 +5182,70 @@ mod tests {
     }
 
     #[test]
+    fn program_status_wake_redraws_a_hidden_osc2_title_change() {
+        let _env = crate::persist::test_env("hidden-agent-status-title-render");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        let hidden = app.layout().focus;
+        app.status.get_mut(&hidden).unwrap().agent = "antigravity".into();
+        // An integration lease skips detection's terminal-title read, so this
+        // wake cannot rely on a later detection pass to repaint the sidebar.
+        app.status.get_mut(&hidden).unwrap().agent_report = Some(crate::app::AgentReport {
+            source: "test".into(),
+            agent: "antigravity".into(),
+            state: crate::ui::theme::State::Idle,
+            message: None,
+            sequence: 1,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        });
+        let engine = app.panes[&hidden].engine.clone();
+        app.dispatch("tab.new", &serde_json::json!({})).unwrap();
+        assert!(!app.pane_is_visible(hidden));
+        app.config.layout.agent_title = true;
+
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;Alpha\x07\x1b]7501;state=idle:app=agy\x07");
+        assert!(app.handle_event(AppEvent::ProgramStatusChanged(hidden)));
+
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;Beta\x07\x1b]7501;state=idle:app=agy\x07");
+        let source = super::event_render_source(&mut app, &AppEvent::ProgramStatusChanged(hidden));
+        let changed = app.handle_event(AppEvent::ProgramStatusChanged(hidden));
+        let mut request = RenderRequest::default();
+        record_event_render_request(source, changed, &mut request);
+        assert!(
+            request.needs_render(),
+            "hidden OSC 2 title must request a frame"
+        );
+        let events: Vec<_> = crate::ipc::api::replayed_events_after(&app.events, floor)
+            .into_iter()
+            .filter(|event| event["event"] == "agent.title_changed")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "Beta");
+        // The generation was consumed above, so the following hidden output
+        // no longer carries a title-render signal of its own.
+        assert!(matches!(
+            super::event_render_source(&mut app, &AppEvent::PtyData(hidden)),
+            EventRenderSource::HiddenPty
+        ));
+
+        engine
+            .lock()
+            .unwrap()
+            .advance("\x1b]2;\u{2736} Beta\x07\x1b]7501;state=idle:app=agy\x07".as_bytes());
+        assert!(
+            !app.handle_event(AppEvent::ProgramStatusChanged(hidden)),
+            "a spinner frame that keeps the displayed title must not redraw"
+        );
+    }
+
+    #[test]
     fn passive_retained_frames_match_full_projection_at_each_client_size() {
         use ratatui::{buffer::Buffer, layout::Rect};
         let _env = crate::persist::test_env("passive-retained-frames");

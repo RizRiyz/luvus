@@ -3537,6 +3537,9 @@ fn child_appearance(
 pub(crate) struct ConsistentTitleSync {
     pub presentation_changed: bool,
     pub title_generation_changed: bool,
+    /// The title subscribers and the sidebar actually show changed. A spinner
+    /// frame that strips to the same text does not set this.
+    pub displayed_title_changed: bool,
 }
 
 fn displayed_agent_title(title: String) -> Option<String> {
@@ -5866,12 +5869,15 @@ impl App {
         } else {
             false
         };
-        if presentation_changed || snapshot.title_generation_changed {
-            self.publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref());
-        }
+        let displayed_title_changed = if presentation_changed || snapshot.title_generation_changed {
+            self.publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref())
+        } else {
+            false
+        };
         ConsistentTitleSync {
             presentation_changed,
             title_generation_changed: snapshot.title_generation_changed,
+            displayed_title_changed,
         }
     }
 
@@ -9922,9 +9928,28 @@ impl App {
         let changed = pane_count != self.agent_title_panes.len()
             || session_count != agent_session_title_count(&self.agent_title_sessions);
         if changed {
+            // The empty payload asks clients to refresh. The pane cache has to
+            // move with the effective title, or the next OSC title that matches
+            // the stale cache is dropped.
+            self.remember_effective_agent_titles();
             crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
         }
         changed
+    }
+
+    /// Point each agent pane's published-title cache at the title it shows now.
+    /// Module title edits publish `{}` rather than a per-pane payload, so this
+    /// does not emit another event.
+    fn remember_effective_agent_titles(&self) {
+        for id in self.panes.keys().copied().collect::<Vec<_>>() {
+            if !self.is_agent_pane(id) {
+                continue;
+            }
+            let title = self.agent_session_title(id);
+            if let Some(pane) = self.panes.get(&id) {
+                pane.note_published_title(&title);
+            }
+        }
     }
 
     pub(crate) fn agent_row_title_for_session(
