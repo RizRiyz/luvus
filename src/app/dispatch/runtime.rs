@@ -1056,7 +1056,9 @@ impl App {
             }
         }
         for id in title_check_panes {
-            self.publish_agent_session_title_if_changed(id);
+            // A queued status wake may now find its snapshot already consumed.
+            let title_changed = self.publish_agent_session_title_if_changed(id);
+            presentation_metadata_changed |= self.config.layout.agent_title && title_changed;
         }
         if agent_appeared {
             self.session_dirty = true;

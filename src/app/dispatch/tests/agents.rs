@@ -2820,7 +2820,7 @@ fn reading_agent_titles_does_not_consume_or_publish_title_events() {
     );
 
     assert!(
-        app.agent_session_title_changed(pane),
+        app.handle_pty_data(pane).displayed_title_changed,
         "the change is still pending"
     );
     let events = events_after(&app, floor);
@@ -2830,7 +2830,7 @@ fn reading_agent_titles_does_not_consume_or_publish_title_events() {
     for _ in 0..3 {
         title_projections(&mut app, pane);
     }
-    assert!(!app.agent_session_title_changed(pane));
+    assert!(!app.handle_pty_data(pane).displayed_title_changed);
     assert_eq!(events_after(&app, floor).len(), 1, "no duplicate events");
 }
 

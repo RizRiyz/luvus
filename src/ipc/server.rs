@@ -559,21 +559,18 @@ pub fn run() -> Result<()> {
                 },
             }
         };
-        if let Some(ev) = received {
+        if received.is_some() {
             LOOP_EVENT_WAKES.fetch_add(1, Ordering::Relaxed);
-            let source = event_render_source(&mut app, &ev);
-            let changed = apply(
-                ev,
-                &mut app,
-                &mut clients,
-                &mut foreground,
-                &mut interactive_size,
-                &mut next_activity,
-            );
-            record_event_render_request(source, changed, &mut render_request);
         }
-        while let Ok(ev) = rx.try_recv() {
-            let source = event_render_source(&mut app, &ev);
+        for ev in received.into_iter().chain(rx.try_iter()) {
+            if let AppEvent::PtyData(id) = ev {
+                if !app.workspaces.is_empty() {
+                    let source = apply_pty_data(&mut app, id);
+                    record_event_render_request(source, true, &mut render_request);
+                }
+                continue;
+            }
+            let source = event_render_source(&ev);
             let changed = apply(
                 ev,
                 &mut app,
@@ -1415,22 +1412,21 @@ enum EventRenderSource {
     Cause(RenderCause),
 }
 
-fn event_render_source(app: &mut App, event: &AppEvent) -> EventRenderSource {
+fn apply_pty_data(app: &mut App, id: crate::ids::PaneId) -> EventRenderSource {
+    let sync = app.handle_pty_data(id);
+    if app.config.layout.agent_title && (sync.displayed_title_changed || sync.presentation_changed)
+    {
+        EventRenderSource::Cause(RenderCause::Metadata)
+    } else if app.pane_is_visible(id) {
+        EventRenderSource::VisiblePty
+    } else {
+        EventRenderSource::HiddenPty
+    }
+}
+
+fn event_render_source(event: &AppEvent) -> EventRenderSource {
     match event {
-        AppEvent::PtyData(id) if app.pane_is_visible(*id) => EventRenderSource::VisiblePty,
-        AppEvent::PtyData(id) => {
-            // The reader commits OSC 2 and OSC 7501 under one engine lock.
-            // Read both from that same lock, then publish the title the
-            // completed burst actually resolves to.
-            let sync = app.sync_consistent_program_title(*id);
-            if app.config.layout.agent_title
-                && (sync.title_generation_changed || sync.presentation_changed)
-            {
-                EventRenderSource::Cause(RenderCause::Metadata)
-            } else {
-                EventRenderSource::HiddenPty
-            }
-        }
+        AppEvent::ProgramStatusChanged(_) => EventRenderSource::Cause(RenderCause::Metadata),
         AppEvent::ClientConnected { .. }
         | AppEvent::ClientInput {
             input: ClientInput::Resize { .. },
@@ -5103,7 +5099,7 @@ mod tests {
         app.config.layout.agent_title = true;
 
         engine.lock().unwrap().advance(b"\x1b]2;reviewing\x07");
-        let source = super::event_render_source(&mut app, &AppEvent::PtyData(hidden));
+        let source = super::apply_pty_data(&mut app, hidden);
         let mut request = RenderRequest::default();
         record_event_render_request(source, true, &mut request);
         assert!(request.needs_render());
@@ -5116,7 +5112,7 @@ mod tests {
             .unwrap()
             .advance(b"ordinary output\x1b]2;reviewing\x07");
         assert!(matches!(
-            super::event_render_source(&mut app, &AppEvent::PtyData(hidden)),
+            super::apply_pty_data(&mut app, hidden),
             EventRenderSource::HiddenPty
         ));
 
@@ -5146,14 +5142,13 @@ mod tests {
         engine.lock().unwrap().advance(
             b"\x1b]2;stale-osc2\x07\x1b]7501;state=working:app=agy:title=QXV0aG9yaXRhdGl2ZQ==\x07",
         );
-        let source = super::event_render_source(&mut app, &AppEvent::PtyData(hidden));
+        let source = super::apply_pty_data(&mut app, hidden);
         assert!(matches!(
             source,
             EventRenderSource::Cause(RenderCause::Metadata)
         ));
-        // The server applies the same wake after classifying it. The second
-        // pass must not announce the OSC 2 title the snapshot already resolved.
-        assert!(app.handle_event(AppEvent::PtyData(hidden)));
+        // The queued status wake must not publish the same title again.
+        assert!(!app.handle_event(AppEvent::ProgramStatusChanged(hidden)));
         let events: Vec<_> = crate::ipc::api::replayed_events_after(&app.events, floor)
             .into_iter()
             .filter(|event| event["event"] == "agent.title_changed")
@@ -5214,7 +5209,7 @@ mod tests {
             .lock()
             .unwrap()
             .advance(b"\x1b]2;Beta\x07\x1b]7501;state=idle:app=agy\x07");
-        let source = super::event_render_source(&mut app, &AppEvent::ProgramStatusChanged(hidden));
+        let source = super::event_render_source(&AppEvent::ProgramStatusChanged(hidden));
         let changed = app.handle_event(AppEvent::ProgramStatusChanged(hidden));
         let mut request = RenderRequest::default();
         record_event_render_request(source, changed, &mut request);
@@ -5231,7 +5226,7 @@ mod tests {
         // The generation was consumed above, so the following hidden output
         // no longer carries a title-render signal of its own.
         assert!(matches!(
-            super::event_render_source(&mut app, &AppEvent::PtyData(hidden)),
+            super::apply_pty_data(&mut app, hidden),
             EventRenderSource::HiddenPty
         ));
 

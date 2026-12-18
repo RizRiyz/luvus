@@ -776,28 +776,16 @@ impl Pane {
         }
     }
 
-    /// Coalesce title-only presentation with the existing PTY output wake.
-    /// Production wakes observe the generation inside
-    /// [`Self::snapshot_hidden_title_inputs`]; tests use this to step one
-    /// generation at a time.
-    #[cfg(test)]
-    pub(crate) fn take_title_change(&self) -> bool {
-        let Ok(engine) = self.engine.lock() else {
-            return false;
-        };
-        let generation = engine.title_generation();
-        self.observed_title_generation
-            .swap(generation, Ordering::AcqRel)
-            != generation
-    }
-
-    /// Pending OSC 7501 state and the OSC 0/2 title from one engine lock.
-    ///
-    /// The reader applies both inside `advance` while holding that lock, so a
-    /// combined burst is either fully visible here or not yet visible at all.
-    /// `observe_title` records the title generation only for panes that publish
-    /// `agent.title_changed`; other callers still receive the title text.
-    pub(crate) fn snapshot_hidden_title_inputs(&self, observe_title: bool) -> HiddenTitleSnapshot {
+    /// Take OSC 7501 and its OSC 0/2 fallback under the same lock as advance().
+    /// Detection must resolve the title even when only agent identity changed.
+    pub(crate) fn take_title_snapshot(
+        &self,
+        observe_title: bool,
+        force: bool,
+    ) -> HiddenTitleSnapshot {
+        if !observe_title && !self.input_tx.program_status_pending() {
+            return HiddenTitleSnapshot::default();
+        }
         let Ok(mut engine) = self.engine.lock() else {
             return HiddenTitleSnapshot::default();
         };
@@ -806,15 +794,21 @@ impl Pane {
         } else {
             None
         };
-        let generation = engine.title_generation();
-        let title_generation_changed = observe_title
-            && self
-                .observed_title_generation
+        let title_generation_changed = observe_title && {
+            let generation = engine.title_generation();
+            self.observed_title_generation
                 .swap(generation, Ordering::AcqRel)
-                != generation;
+                != generation
+        };
+        let terminal_title =
+            if observe_title && (force || title_generation_changed || pending_status.is_some()) {
+                engine.title()
+            } else {
+                None
+            };
         HiddenTitleSnapshot {
             pending_status,
-            terminal_title: engine.title(),
+            terminal_title,
             title_generation_changed,
         }
     }

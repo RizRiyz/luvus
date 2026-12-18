@@ -574,6 +574,56 @@ impl App {
         presentation_changed
     }
 
+    /// Apply one output wake. The server uses the same snapshot to classify
+    /// sidebar damage, so it never consumes a second title change in this wake.
+    pub(crate) fn handle_pty_data(&mut self, id: PaneId) -> ConsistentTitleSync {
+        if let Some(search) = self.pane_search.as_mut().filter(|search| search.pane == id) {
+            search.invalidate_matches();
+        }
+        // The reader's coalescing flag is deliberately NOT cleared here
+        // — it re-arms on the frame/detect cadence (`rearm_pty_notify`),
+        // so a saturated pane wakes the loop at the render rate, not
+        // once per PTY read.
+        if let Some(s) = self.status.get_mut(&id) {
+            s.last_activity = Instant::now();
+        }
+        if let Some(pane) = self.panes.get(&id) {
+            if let Some(text) = pane.take_pending_clipboard() {
+                self.pending_clipboard = Some(text);
+            }
+        }
+        let sync = self.sync_consistent_program_title(id);
+        // The PTY grid has already advanced by the time this event is
+        // delivered. A path resolved under the pointer before that
+        // output is no longer authoritative, even when the replacement
+        // happens to occupy the same screen cells. Require another
+        // deliberate mouse move to resolve the new contents.
+        if self
+            .hover_link
+            .as_ref()
+            .is_some_and(|hover| hover.pane == id)
+        {
+            self.hover_link = None;
+            self.link_scan_at = None;
+            // Retained PTY patching only repaints the engine's damaged
+            // rows. The hover may span other rows, so repair the whole
+            // client projection once to remove every OSC 8 target and
+            // underline that belonged to the old path.
+            self.force_redraw = true;
+        }
+        self.detection_dirty.insert(id);
+        if self.panes.contains_key(&id) {
+            self.runtime_cwd_dirty_panes.insert(id);
+        }
+        self.runtime_proc_dirty = true;
+        self.request_program_status_cleanup_scan(id);
+        // A parked `wait.output` for this pane just got new output to
+        // test against — resolve it on the same wake (docs/81).
+        self.check_output_waits(id);
+        self.backend_output_changed(id);
+        sync
+    }
+
     /// Apply an event; returns whether it changed the rendered UI (→ the loop
     /// should redraw). Input forwarded to a pane returns `false` — the screen only
     /// changes when the pane echoes (a separate `PtyData` event), so we don't waste
@@ -995,53 +1045,7 @@ impl App {
                 true
             }
             AppEvent::PtyData(id) => {
-                if let Some(search) = self.pane_search.as_mut().filter(|search| search.pane == id) {
-                    search.invalidate_matches();
-                }
-                // The reader's coalescing flag is deliberately NOT cleared here
-                // — it re-arms on the frame/detect cadence (`rearm_pty_notify`),
-                // so a saturated pane wakes the loop at the render rate, not
-                // once per PTY read.
-                if let Some(s) = self.status.get_mut(&id) {
-                    s.last_activity = Instant::now();
-                }
-                if let Some(pane) = self.panes.get(&id) {
-                    if let Some(text) = pane.take_pending_clipboard() {
-                        self.pending_clipboard = Some(text);
-                    }
-                }
-                // Apply OSC 7501 and publish from the OSC 0/2 title captured in
-                // the same engine lock. A later live read can observe a newer
-                // combined burst and would announce its shell title first.
-                self.sync_consistent_program_title(id);
-                // The PTY grid has already advanced by the time this event is
-                // delivered. A path resolved under the pointer before that
-                // output is no longer authoritative, even when the replacement
-                // happens to occupy the same screen cells. Require another
-                // deliberate mouse move to resolve the new contents.
-                if self
-                    .hover_link
-                    .as_ref()
-                    .is_some_and(|hover| hover.pane == id)
-                {
-                    self.hover_link = None;
-                    self.link_scan_at = None;
-                    // Retained PTY patching only repaints the engine's damaged
-                    // rows. The hover may span other rows, so repair the whole
-                    // client projection once to remove every OSC 8 target and
-                    // underline that belonged to the old path.
-                    self.force_redraw = true;
-                }
-                self.detection_dirty.insert(id);
-                if self.panes.contains_key(&id) {
-                    self.runtime_cwd_dirty_panes.insert(id);
-                }
-                self.runtime_proc_dirty = true;
-                self.request_program_status_cleanup_scan(id);
-                // A parked `wait.output` for this pane just got new output to
-                // test against — resolve it on the same wake (docs/81).
-                self.check_output_waits(id);
-                self.backend_output_changed(id);
+                self.handle_pty_data(id);
                 true // the pane's screen advanced
             }
             AppEvent::PtyExit(id) => {

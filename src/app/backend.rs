@@ -89,9 +89,6 @@ impl App {
     }
 
     pub(super) fn backend_output_changed(&mut self, pane_id: PaneId) {
-        // A burst can land after an earlier status take. Capture the store and
-        // the terminal title together so the published title matches that burst.
-        self.sync_consistent_program_title(pane_id);
         self.check_backend_revision_waits(pane_id);
         let Some(revision) = self.panes.get(&pane_id).map(Pane::content_revision) else {
             return;
@@ -2103,6 +2100,49 @@ mod tests {
     }
 
     #[test]
+    fn module_titles_only_update_matching_session_caches() {
+        let _env = crate::persist::test_env("backend-module-title-targets");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent_session = Some(crate::app::AgentSession {
+            agent: "cursor-agent".into(),
+            session_id: "live".into(),
+        });
+        let engine = app.panes[&pane].engine.clone();
+        engine.lock().unwrap().advance(b"\x1b]2;Pending\x07");
+        app.dispatch(
+            "ui.agent_title.push",
+            &json!({"titles": [
+                {"agent": "cursor", "session_id": "other", "title": "History"}
+            ]}),
+        )
+        .unwrap();
+        assert!(
+            app.handle_pty_data(pane).displayed_title_changed,
+            "an unrelated module update must not consume the pending event"
+        );
+
+        engine.lock().unwrap().advance(b"\x1b]2;\x07");
+        app.handle_pty_data(pane);
+        app.dispatch(
+            "ui.agent_title.push",
+            &json!({"titles": [
+                {"agent": "cursor", "session_id": "live", "title": "Live"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(app.agent_session_title(pane).as_deref(), Some("Live"));
+        assert!(!app.publish_agent_session_title_if_changed(pane));
+        app.dispatch(
+            "ui.agent_title.clear",
+            &json!({"agent":"cursor", "session_id":"live"}),
+        )
+        .unwrap();
+        assert!(!app.publish_agent_session_title_if_changed(pane));
+    }
+
+    #[test]
     fn module_title_edits_keep_the_published_title_cache() {
         use crate::app::AgentRowTitle;
 
@@ -2124,9 +2164,9 @@ mod tests {
             .lock()
             .unwrap()
             .advance(b"\x1b]7501;state=idle:app=agy:title=QWxwaGE=\x07");
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
         engine.lock().unwrap().advance(b"\x1b]7501;state=clear\x07");
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
 
         let floor = crate::ipc::api::current_sequence(&app.events);
         app.dispatch(
@@ -2151,7 +2191,7 @@ mod tests {
             .lock()
             .unwrap()
             .advance(b"\x1b]7501;state=idle:app=agy:title=QWxwaGE=\x07");
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
         let events = pane_events(&app, floor);
         assert_eq!(
             events.len(),
@@ -2174,7 +2214,7 @@ mod tests {
             .lock()
             .unwrap()
             .advance(b"\x1b]7501;state=idle:app=agy:title=QmV0YQ==\x07");
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
         let events = pane_events(&app, floor);
         assert_eq!(
             events.len(),
@@ -2208,20 +2248,20 @@ mod tests {
         let floor = crate::ipc::api::current_sequence(&app.events);
 
         engine.lock().unwrap().advance(b"\x1b]2;Reviewing\x07");
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
         let events = backend_events_after(&app, floor, "agent.title_changed");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["data"]["pane"], pane.0.to_string());
         assert_eq!(events[0]["data"]["title"], "Reviewing");
 
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
         assert_eq!(
             backend_events_after(&app, floor, "agent.title_changed").len(),
             1
         );
 
         engine.lock().unwrap().advance(b"\x1b]2;Done\x07");
-        app.backend_output_changed(pane);
+        app.handle_pty_data(pane);
         let events = backend_events_after(&app, floor, "agent.title_changed");
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["data"]["title"], "Done");
@@ -2255,10 +2295,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .advance(format!("\x1b]2;{frame} Ship the release\x07").as_bytes());
-            assert!(
-                app.agent_session_title_changed(pane),
-                "the TUI still sees each title generation"
-            );
+            app.handle_pty_data(pane);
         }
         let events = backend_events_after(&app, floor, "agent.title_changed");
         assert_eq!(events.len(), 1, "one announcement for one displayed title");
@@ -2268,7 +2305,7 @@ mod tests {
             .lock()
             .unwrap()
             .advance("\x1b]2;⠂ Ship the next release\x07".as_bytes());
-        app.agent_session_title_changed(pane);
+        app.handle_pty_data(pane);
         let events = backend_events_after(&app, floor, "agent.title_changed");
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["data"]["title"], "Ship the next release");
@@ -2433,6 +2470,55 @@ mod tests {
         let events = backend_events_after(&app, floor, "agent.title_changed");
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["data"]["title"], "Build");
+    }
+
+    #[test]
+    fn detection_publishes_an_existing_osc7501_title_without_a_new_generation() {
+        let _env = crate::persist::test_env("detect-existing-osc7501");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.panes[&pane]
+            .engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=idle:app=agy:title=Qw==\x07");
+        assert!(!app.handle_event(AppEvent::ProgramStatusChanged(pane)));
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        app.proc_commands.insert(pane, vec!["agy".into()]);
+        app.detect_tick_with(Instant::now() + Duration::from_secs(1), true);
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "C");
+    }
+
+    #[test]
+    fn detection_prefers_pending_osc7501_when_an_agent_appears() {
+        let _env = crate::persist::test_env("detect-pending-osc7501");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.config.layout.agent_title = true;
+        app.proc_commands.insert(pane, vec!["agy".into()]);
+        app.status.get_mut(&pane).unwrap().force_detect = true;
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // The reader committed both titles, but detection runs before the wake.
+        app.panes[&pane]
+            .engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;Shell\x07\x1b]7501;state=idle:app=agy:title=Qw==\x07");
+        assert!(app.detect_tick_with(Instant::now() + Duration::from_secs(1), true));
+        assert_eq!(app.status[&pane].agent, "antigravity");
+        let events = backend_events_after(&app, floor, "agent.title_changed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "C");
+        assert!(!app.handle_event(AppEvent::ProgramStatusChanged(pane)));
+        assert_eq!(
+            backend_events_after(&app, floor, "agent.title_changed").len(),
+            1
+        );
     }
 
     #[test]

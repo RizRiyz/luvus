@@ -278,6 +278,21 @@ pub(crate) struct AgentRowTitle {
     pub(crate) text: String,
 }
 
+#[derive(Default)]
+struct AgentTitleChanges {
+    panes: HashSet<PaneId>,
+    sessions: HashMap<String, HashSet<String>>,
+}
+
+impl AgentTitleChanges {
+    fn session(&mut self, agent: &str, session_id: &str) {
+        self.sessions
+            .entry(agent.to_owned())
+            .or_default()
+            .insert(session_id.to_owned());
+    }
+}
+
 pub(crate) const MAX_AGENT_ROW_TITLE_BYTES: usize = 256;
 pub(crate) const MAX_AGENT_ROW_TITLES: usize = 256;
 pub(crate) const MAX_AGENT_ROW_TITLE_AGENT_BYTES: usize = 64;
@@ -3536,7 +3551,6 @@ fn child_appearance(
 /// Result of publishing a title from one program-status and OSC 0/2 snapshot.
 pub(crate) struct ConsistentTitleSync {
     pub presentation_changed: bool,
-    pub title_generation_changed: bool,
     /// The title subscribers and the sidebar actually show changed. A spinner
     /// frame that strips to the same text does not set this.
     pub displayed_title_changed: bool,
@@ -5819,37 +5833,23 @@ impl App {
         let mut visible = false;
         let mut background = false;
         let mut title_changed = false;
-        let mut changed = Vec::new();
         let mut pending = Vec::new();
-        for (id, pane) in &self.panes {
+        for (&id, pane) in &self.panes {
             // Clear the wake flag before taking metadata. A reader that races
-            // after this boundary will send a fresh wake rather than park a
-            // final report behind an already-consumed notification.
-            if !pane.take_data_pending() {
-                continue;
-            }
-            changed.push(*id);
-            if layout.is_some_and(|layout| layout.contains(*id)) {
-                visible = true;
-                pending.push((*id, false));
-            } else {
-                background = true;
-                pending.push((*id, true));
+            // after this boundary will send a fresh wake.
+            if pane.take_data_pending() {
+                let hidden = !layout.is_some_and(|layout| layout.contains(id));
+                visible |= !hidden;
+                background |= hidden;
+                pending.push((id, hidden));
             }
         }
         for (id, hidden) in pending {
-            // One engine lock captures the pending store and the OSC 0/2 title.
-            // Publishing from that pair keeps a combined burst from announcing
-            // the shell title before its OSC 7501 title is applied.
             let sync = self.sync_consistent_program_title(id);
             title_changed |= sync.presentation_changed
-                || (hidden && self.config.layout.agent_title && sync.title_generation_changed);
-        }
-        // A reader can append more bytes while its wake flag is already set.
-        // Publish at the re-arm boundary so backend observers receive that
-        // final revision even when no later command produces another wake.
-        for id in changed {
+                || (hidden && self.config.layout.agent_title && sync.displayed_title_changed);
             self.request_program_status_cleanup_scan(id);
+            // Include any trailing revision coalesced behind the original wake.
             self.backend_output_changed(id);
         }
         (visible, background, title_changed)
@@ -5858,46 +5858,33 @@ impl App {
     /// Apply a pending OSC 7501 store and publish the title resolved from the
     /// OSC 0/2 text captured in the same snapshot.
     pub(crate) fn sync_consistent_program_title(&mut self, id: PaneId) -> ConsistentTitleSync {
-        let observe_title = self.is_agent_pane(id);
+        self.sync_program_title(id, false)
+    }
+
+    /// Identity, authority or acknowledgement can change the selected title
+    /// without any new terminal output. Resolve it even on a quiet generation.
+    pub(crate) fn publish_agent_session_title_if_changed(&mut self, id: PaneId) -> bool {
+        self.sync_program_title(id, true).displayed_title_changed
+    }
+
+    fn sync_program_title(&mut self, id: PaneId, force: bool) -> ConsistentTitleSync {
         let snapshot = self
             .panes
             .get(&id)
-            .map(|pane| pane.snapshot_hidden_title_inputs(observe_title))
+            .map(|pane| pane.take_title_snapshot(self.is_agent_pane(id), force))
             .unwrap_or_default();
-        let presentation_changed = if let Some(store) = snapshot.pending_status {
-            self.apply_program_status(id, store)
-        } else {
-            false
-        };
-        let displayed_title_changed = if presentation_changed || snapshot.title_generation_changed {
-            self.publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref())
-        } else {
-            false
-        };
+        let presentation_changed = snapshot
+            .pending_status
+            .is_some_and(|store| self.apply_program_status(id, store));
+        let displayed_title_changed = (force
+            || presentation_changed
+            || snapshot.title_generation_changed)
+            && self
+                .publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref());
         ConsistentTitleSync {
             presentation_changed,
-            title_generation_changed: snapshot.title_generation_changed,
             displayed_title_changed,
         }
-    }
-
-    /// Report whether an agent's OSC title generation moved, and announce
-    /// `agent.title_changed` only when the displayed title actually changed.
-    /// Agents such as Claude Code animate a spinner in front of their title
-    /// many times a second; the displayed title drops that icon, so those
-    /// frames must not flood subscribers with identical events.
-    pub(crate) fn publish_agent_session_title_if_changed(&self, id: PaneId) -> bool {
-        if !self.is_agent_pane(id) {
-            if let Some(pane) = self.panes.get(&id) {
-                pane.note_published_title(&None);
-            }
-            return false;
-        }
-        let terminal = self
-            .panes
-            .get(&id)
-            .and_then(|pane| pane.engine.lock().ok().and_then(|engine| engine.title()));
-        self.publish_agent_session_title_with_terminal(id, terminal.as_deref())
     }
 
     fn publish_agent_session_title_with_terminal(
@@ -5924,22 +5911,6 @@ impl App {
             return true;
         }
         false
-    }
-
-    /// Test probe: observe one OSC title generation and publish when the
-    /// displayed title changes. Production paths use
-    /// [`Self::sync_consistent_program_title`] so the title and pending
-    /// program status come from the same engine lock.
-    #[cfg(test)]
-    pub(crate) fn agent_session_title_changed(&self, id: PaneId) -> bool {
-        let Some(pane) = self.panes.get(&id) else {
-            return false;
-        };
-        if !self.is_agent_pane(id) || !pane.take_title_change() {
-            return false;
-        }
-        self.publish_agent_session_title_if_changed(id);
-        true
     }
 
     /// The live agent session title every public projection shares: the
@@ -9917,39 +9888,53 @@ impl App {
     }
 
     pub(crate) fn clear_agent_row_titles_for_owner(&mut self, owner: &str) -> bool {
-        let pane_count = self.agent_title_panes.len();
-        self.agent_title_panes
-            .retain(|_, title| title.owner.as_deref() != Some(owner));
-        let session_count = agent_session_title_count(&self.agent_title_sessions);
-        self.agent_title_sessions.retain(|_, sessions| {
-            sessions.retain(|_, title| title.owner.as_deref() != Some(owner));
+        let mut changes = AgentTitleChanges::default();
+        self.agent_title_panes.retain(|&id, title| {
+            let remove = title.owner.as_deref() == Some(owner);
+            if remove {
+                changes.panes.insert(id);
+            }
+            !remove
+        });
+        self.agent_title_sessions.retain(|agent, sessions| {
+            sessions.retain(|session_id, title| {
+                let remove = title.owner.as_deref() == Some(owner);
+                if remove {
+                    changes.session(agent, session_id);
+                }
+                !remove
+            });
             !sessions.is_empty()
         });
-        let changed = pane_count != self.agent_title_panes.len()
-            || session_count != agent_session_title_count(&self.agent_title_sessions);
-        if changed {
-            // The empty payload asks clients to refresh. The pane cache has to
-            // move with the effective title, or the next OSC title that matches
-            // the stale cache is dropped.
-            self.remember_effective_agent_titles();
-            crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
-        }
-        changed
+        self.publish_agent_row_title_changes(changes)
     }
 
-    /// Point each agent pane's published-title cache at the title it shows now.
-    /// Module title edits publish `{}` rather than a per-pane payload, so this
-    /// does not emit another event.
-    fn remember_effective_agent_titles(&self) {
-        for id in self.panes.keys().copied().collect::<Vec<_>>() {
-            if !self.is_agent_pane(id) {
-                continue;
-            }
-            let title = self.agent_session_title(id);
-            if let Some(pane) = self.panes.get(&id) {
-                pane.note_published_title(&title);
+    /// Module events ask clients to refresh the snapshot. Only update caches
+    /// for affected panes, or an unrelated edit can swallow a pending OSC event.
+    fn publish_agent_row_title_changes(&self, mut changes: AgentTitleChanges) -> bool {
+        if changes.panes.is_empty() && changes.sessions.is_empty() {
+            return false;
+        }
+        if !changes.sessions.is_empty() {
+            for (&id, status) in &self.status {
+                let Some(session) = &status.agent_session else {
+                    continue;
+                };
+                if crate::agent::canonical_builtin(&session.agent)
+                    .and_then(|agent| changes.sessions.get(agent))
+                    .is_some_and(|ids| ids.contains(&session.session_id))
+                {
+                    changes.panes.insert(id);
+                }
             }
         }
+        for id in changes.panes {
+            if let Some(pane) = self.panes.get(&id) {
+                pane.note_published_title(&self.agent_session_title(id));
+            }
+        }
+        crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
+        true
     }
 
     pub(crate) fn agent_row_title_for_session(
