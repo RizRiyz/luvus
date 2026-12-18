@@ -1109,7 +1109,14 @@ fn a_hint_held_for_a_provider_removal_stays_out_of_every_save() {
     // The removal's first save retired the hint; the provider is still running.
     app.resume_removal_hold.insert(id);
     assert!(saved_resume_programs(&persist::snapshot(&app)).is_empty());
-    // A failed removal keeps the pane, so the hint may be saved again.
-    app.resume_removal_hold.clear();
+    // A failed removal keeps the pane: its hint is saved again, promptly.
+    app.session_dirty = false;
+    app.release_resume_removal_hold();
+    assert!(app.session_dirty);
     assert_eq!(saved_resume_programs(&persist::snapshot(&app)), ["vim"]);
+    // A successful removal closed the pane, so there is nothing to resave.
+    app.resume_removal_hold.insert(PaneId(u32::MAX));
+    app.session_dirty = false;
+    app.release_resume_removal_hold();
+    assert!(!app.session_dirty);
 }

@@ -7321,7 +7321,7 @@ impl App {
                     let changed = finish(app, result);
                     // Success closed the held panes; failure keeps them, and
                     // their hints may be saved again as after a Git failure.
-                    app.resume_removal_hold.clear();
+                    app.release_resume_removal_hold();
                     app.start_pending_automation_runs(crate::automation::unix_now());
                     changed
                 })

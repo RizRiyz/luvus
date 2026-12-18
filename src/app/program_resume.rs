@@ -80,6 +80,16 @@ impl App {
             .collect()
     }
 
+    /// End a removal's hold. Saves during the wait left these hints out and
+    /// may have consumed a pending save request, so a pane that survived a
+    /// failed removal needs a fresh save to put its restart command back.
+    pub(super) fn release_resume_removal_hold(&mut self) {
+        let held = std::mem::take(&mut self.resume_removal_hold);
+        if held.iter().any(|id| self.panes.contains_key(id)) {
+            self.session_dirty = true;
+        }
+    }
+
     pub(crate) fn omit_resume_hint(&self, id: PaneId) -> bool {
         self.resume_retirement_waiting(id)
             || self.resume_removal_hold.contains(&id)
@@ -124,9 +134,7 @@ impl App {
                             self.resume_removal_hold.extend(save.panes.iter().copied());
                             self.handle_api_request(request);
                             if !self.worktree_provider_inflight {
-                                for id in &save.panes {
-                                    self.resume_removal_hold.remove(id);
-                                }
+                                self.release_resume_removal_hold();
                             }
                             continue;
                         }
