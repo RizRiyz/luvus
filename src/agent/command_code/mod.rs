@@ -19,63 +19,15 @@ pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
 };
 
 /// Whether a lowercased screen line says a turn is running: one space, a frame
-/// of the status glyph, and a label Command Code puts there, then whatever the
-/// pane is wide enough to show after two spaces. Answer and quoted lines are
+/// of the status glyph, a space and any label. Answer and quoted lines are
 /// indented differently. A lost connection replaces the line with a banner.
 pub(crate) fn is_busy_line(line: &str) -> bool {
-    if line.starts_with("connection issue. retrying (attempt ") {
-        return true;
-    }
-    let mut chars = line.chars();
-    if chars.next() != Some(' ') || !chars.next().is_some_and(|c| "·○◇☆✧⌘".contains(c)) {
-        return false;
-    }
-    let Some(label) = chars.as_str().strip_prefix(' ') else {
-        return false;
-    };
-    is_status_label(label.split("  ").next().unwrap_or_default())
-}
-
-/// The labels of the 1.93.0 English UI. Text a server or a sign-in error puts
-/// there cannot be listed; a wide pane still shows the interrupt hint.
-fn is_status_label(label: &str) -> bool {
-    const STARTS: &[&str] = &[
-        "executing: ",
-        "updating ",
-        "model set to ",
-        "provider set to ",
-        "theme set to: ",
-        "language set to: ",
-        "compact mode set to: ",
-        "could not save language: ",
-        "failed to ",
-        "connection issue. retrying...",
-        "connection dropped mid-response.",
-    ];
-    const ENDS: &[&str] = &[
-        "…",
-        "...",
-        " allowed",
-        " denied",
-        " authentication successful",
-    ];
-    const WHOLE: &[&str] = &[
-        "answers submitted",
-        "permission granted",
-        "question cancelled",
-        "connecting to the cloud",
-        "starting the cloud session",
-        "restore failed",
-        "insufficient credits",
-        "model not available",
-        "premium credits exhausted",
-        "spend limit reached",
-        "usage limit reached",
-        "error",
-    ];
-    STARTS.iter().any(|start| label.starts_with(start))
-        || ENDS.iter().any(|end| label.ends_with(end))
-        || WHOLE.contains(&label)
+    line.starts_with("connection issue. retrying (attempt ")
+        || line
+            .strip_prefix(' ')
+            .and_then(|rest| rest.strip_prefix(['·', '○', '◇', '☆', '✧', '⌘']))
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(|label| !label.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -430,37 +382,12 @@ replace = true
     }
 
     #[test]
-    fn every_status_label_is_working_in_a_narrow_pane() {
+    fn status_line_is_working_whatever_the_label() {
         for label in [
             "Shell command allowed",
-            "File operation allowed",
-            "Process termination allowed",
-            "Tool call allowed",
-            "Shell command denied",
-            "Permission denied",
-            "Permission granted",
             "Answers submitted",
-            "Question cancelled",
-            "Connection issue. Retrying... (attempt 2)",
-            "Connection dropped mid-response. Retrying... (1/3)",
-            "Updating 1.93.0 → 1.94.0",
-            "Model set to Claude Sonnet",
-            "Provider set to Anthropic",
-            "Anthropic authentication successful",
-            "Theme set to: Dark",
-            "Language set to: English",
-            "Compact mode set to: Auto",
-            "Could not save language: EACCES",
-            "Failed to set model",
-            "Connecting to the cloud",
-            "Starting the cloud session",
-            "Restore failed",
-            "Insufficient credits",
-            "Model not available",
-            "Premium credits exhausted",
-            "Spend limit reached",
-            "Usage limit reached",
-            "Error",
+            "Context limit reached. Auto-compacting the",
+            "Cloning repository",
         ] {
             for (cols, tokens) in [(60, "  12"), (41, "")] {
                 let status = format!(" ☆ {label}{tokens}");
@@ -472,8 +399,8 @@ replace = true
     }
 
     #[test]
-    fn unlisted_label_with_the_interrupt_hint_is_working() {
-        let status = " ☆ Cloning repository  esc to interrupt • 3s • ↓ 12";
+    fn unknown_status_glyph_with_the_interrupt_hint_is_working() {
+        let status = " ✦ Cloning repository  esc to interrupt • 3s • ↓ 12";
         let found = read_at(100, &narrow_screen(100, SPINNER_ANSWER, status));
         assert_eq!(found.state, State::Working);
         assert_ne!(found.rule_priority, Some(115));
@@ -495,8 +422,8 @@ replace = true
             "> ☆ Investigating…",
             "❯ ☆ Investigating…",
             "☆ Investigating…",
-            " ☆ Investigating",
-            " ☆ Investigating… is what it prints",
+            " ☆",
+            " ☆Investigating…",
             " ✻ Worked for 1s…",
             "  Connection Issue. Retrying (attempt 2)...",
         ] {
