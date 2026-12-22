@@ -20,7 +20,11 @@ pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
 
 #[cfg(test)]
 mod tests {
-    use crate::detect::{classify, Detection, Manifests};
+    use crate::detect::{
+        classify, screen_rows, screen_text_for_detection, screen_uses_non_empty_rows, Detection,
+        Manifests,
+    };
+    use crate::terminal::vt::{alacritty::AlacrittyEngine, VtEngine};
     use crate::ui::theme::State;
 
     const IDLE_STARTED: &str = include_str!("fixtures/idle_started.txt");
@@ -215,6 +219,30 @@ replace = true
                 None,
                 "{command}"
             );
+        }
+    }
+
+    #[test]
+    fn screens_above_a_blank_footer_are_still_read() {
+        let manifests = Manifests::builtin();
+        for (screen, state, priority) in [
+            (WORKING, State::Working, 100),
+            (PERMISSION, State::Blocked, 310),
+            (IDLE_AFTER_TURN, State::Idle, 115),
+        ] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut engine = AlacrittyEngine::new(100, 50, tx, 1024 * 1024);
+            engine.advance(format!("\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n")).as_bytes());
+            assert!(engine.detection_text(14).trim().is_empty());
+            let text = screen_text_for_detection(
+                &engine,
+                screen_rows("command-code", &running(), &manifests),
+                screen_uses_non_empty_rows("command-code", &running(), &manifests),
+                false,
+            );
+            let found = detect(&text);
+            assert_eq!(found.state, state);
+            assert_eq!(found.rule_priority, Some(priority));
         }
     }
 

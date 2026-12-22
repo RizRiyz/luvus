@@ -438,6 +438,8 @@ pub(crate) fn screen_uses_non_empty_rows(
         || manifests.process_has_agent(running, "devin")
         || known_agent.eq_ignore_ascii_case("antigravity")
         || manifests.process_has_agent(running, "antigravity")
+        || known_agent.eq_ignore_ascii_case("command-code")
+        || manifests.process_has_agent(running, "command-code")
 }
 
 /// Probe a blank bottom window for Arc Studio's full live banner only while
