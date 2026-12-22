@@ -115,8 +115,8 @@ Identity must be conservative because process evidence outranks text:
   Bun, or another supported interpreter. Preserve the complete scope.
 - `interpreter_scripts`: extensionless script names that are too short to trust
   elsewhere, such as `cmd`. They count only as the first argument of `node`,
-  `nodejs`, or `bun`, never as a bare executable, title, or screen text,
-  and any such script with that exact name matches. A manifest with
+  `nodejs`, or `bun` and written as a path, never as a bare executable, title,
+  or screen text, and any such script with that exact name matches. A manifest with
   `replace = true` drops them with the rest of the built-in identity.
 - `overlap_priority`: an explicit tie-breaker for a reviewed collision, not a
   general ranking system.

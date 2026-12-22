@@ -1734,17 +1734,19 @@ impl Manifests {
                     .map(|agent| agent.name.clone())
             })
             .or_else(|| {
-                (slot == 0 && matches!(runtime, "node" | "nodejs" | "bun"))
-                    .then(|| {
-                        self.best_agent(|agent| {
-                            agent
-                                .interpreter_scripts
-                                .iter()
-                                .any(|pattern| pattern == segments.last().unwrap_or(&""))
-                        })
+                (slot == 0
+                    && normalized.contains('/')
+                    && matches!(runtime, "node" | "nodejs" | "bun"))
+                .then(|| {
+                    self.best_agent(|agent| {
+                        agent
+                            .interpreter_scripts
+                            .iter()
+                            .any(|pattern| pattern == segments.last().unwrap_or(&""))
                     })
-                    .flatten()
-                    .map(|agent| agent.name.clone())
+                })
+                .flatten()
+                .map(|agent| agent.name.clone())
             })
     }
 

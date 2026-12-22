@@ -14,8 +14,8 @@ pub(crate) struct IdentityDescriptor {
     /// Exact package identities for interpreter-launched agents. Keep the npm
     /// scope so packages with the same basename remain distinct.
     pub interpreter_packages: &'static [&'static str],
-    /// Extensionless script names trusted only as the first argument of
-    /// Node or Bun (`node /usr/bin/cmd`), never as a bare executable, title
+    /// Extensionless script names trusted only as a path in the first argument
+    /// of Node or Bun (`node /usr/bin/cmd`), never as a bare executable, title
     /// or screen text. For a short name that other programs also use.
     pub interpreter_scripts: &'static [&'static str],
     /// Documents intentional overlap precedence without relying on comments.
