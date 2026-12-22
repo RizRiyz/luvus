@@ -18,6 +18,25 @@ pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
     integration: None,
 };
 
+/// Whether a lowercased screen line says a turn is running: one space, a frame
+/// of the status glyph, and a label ending in an ellipsis, then whatever the
+/// pane is wide enough to show after two spaces. Answer and quoted lines are
+/// indented differently. A lost connection replaces the line with a banner.
+pub(crate) fn is_busy_line(line: &str) -> bool {
+    if line.starts_with("connection issue. retrying (attempt ") {
+        return true;
+    }
+    let mut chars = line.chars();
+    if chars.next() != Some(' ') || !chars.next().is_some_and(|c| "·○◇☆✧⌘".contains(c)) {
+        return false;
+    }
+    let Some(label) = chars.as_str().strip_prefix(' ') else {
+        return false;
+    };
+    let label = label.split("  ").next().unwrap_or_default();
+    label.starts_with("executing: ") || label.ends_with('…') || label.ends_with("...")
+}
+
 #[cfg(test)]
 mod tests {
     use crate::detect::{
@@ -229,7 +248,7 @@ replace = true
     fn screens_above_a_blank_footer_are_still_read() {
         let manifests = Manifests::builtin();
         for (screen, state, priority) in [
-            (WORKING, State::Working, 100),
+            (WORKING, State::Working, 116),
             (PERMISSION, State::Blocked, 310),
             (IDLE_AFTER_TURN, State::Idle, 115),
         ] {
@@ -247,14 +266,6 @@ replace = true
             assert_eq!(found.state, state);
             assert_eq!(found.rule_priority, Some(priority));
         }
-    }
-
-    #[test]
-    fn finished_turn_needs_the_glyph() {
-        let screen = IDLE_AFTER_TURN.replace("✻ Worked for", "Worked for");
-        let found = detect(&screen);
-        assert_eq!(found.state, State::Working);
-        assert_eq!(found.rule_priority, Some(110));
     }
 
     #[test]
@@ -301,7 +312,7 @@ replace = true
         let found = detect(WORKING);
         assert_eq!(found.state, State::Working);
         assert_eq!(found.state_source, "manifest_rule");
-        assert_eq!(found.rule_priority, Some(100));
+        assert_eq!(found.rule_priority, Some(116));
     }
 
     #[test]
@@ -315,20 +326,92 @@ replace = true
     }
 
     #[test]
-    fn finished_turn_needs_the_worked_line() {
-        let screen = without(IDLE_AFTER_TURN, WORKED_LINE);
-        assert!(screen.contains(SPINNER_ANSWER));
-        let found = detect(&screen);
-        assert_eq!(found.state, State::Working);
-        assert_eq!(found.rule_priority, Some(110));
+    fn finished_turn_stays_idle_without_the_worked_line_or_an_empty_input() {
+        let typed = IDLE_AFTER_TURN.replace("Ask your question...", "now add a test");
+        let short_or_resumed = without(IDLE_AFTER_TURN, WORKED_LINE);
+        let both = without(&typed, WORKED_LINE);
+        let tool_ending = without(IDLE_AFTER_TURN, SPINNER_ANSWER);
+        for screen in [typed, short_or_resumed, both, tool_ending] {
+            let found = detect(&screen);
+            assert_eq!(found.state, State::Idle, "{screen}");
+            assert_eq!(found.rule_priority, Some(115), "{screen}");
+        }
+    }
+
+    // Built from the status component in the 1.93.0 package, not captured.
+    fn narrow_screen(cols: usize, answer: &str, status: &str) -> String {
+        let rule = "─".repeat(cols);
+        format!("❯ add a test\n\n{answer}\n\n{status}\n{rule}\n❯ Ask your question...\n{rule}\n  ? for shortcuts")
+    }
+
+    fn read_at(cols: u16, screen: &str) -> Detection {
+        let manifests = Manifests::builtin();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut engine = AlacrittyEngine::new(cols, 40, tx, 1024 * 1024);
+        engine.advance(format!("\x1b[2J\x1b[H{}", screen.replace('\n', "\r\n")).as_bytes());
+        let text = screen_text_for_detection(
+            &engine,
+            screen_rows("command-code", &running(), &manifests),
+            screen_uses_non_empty_rows("command-code", &running(), &manifests),
+            false,
+        );
+        detect(&text)
     }
 
     #[test]
-    fn finished_turn_needs_the_input_box() {
-        let screen = without(IDLE_AFTER_TURN, "Ask your question");
-        let found = detect(&screen);
+    fn narrow_status_line_is_working() {
+        let medium = [
+            " · Investigating…  12",
+            " ○ Pondering…  1.2k",
+            " ◇ Compacting conversation...  0",
+            " ☆ Executing: sleep 30  0",
+        ];
+        let narrow = [
+            " ✧ Investigating…",
+            " ⌘ Connecting to the cloud…",
+            " ☆ Executing: sleep 30",
+        ];
+        let layouts = [
+            (71, &medium[..]),
+            (42, &medium[..]),
+            (41, &narrow[..]),
+            (30, &narrow[..]),
+        ];
+        for (cols, statuses) in layouts {
+            for status in statuses {
+                for answer in ["", SPINNER_ANSWER] {
+                    let found = read_at(cols, &narrow_screen(cols.into(), answer, status));
+                    assert_eq!(found.state, State::Working, "{cols} {status:?} {answer:?}");
+                    assert_eq!(found.rule_priority, Some(116), "{cols} {status:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lost_connection_banner_is_working() {
+        let banner = "Connection Issue. Retrying (attempt 2)...";
+        let found = read_at(60, &narrow_screen(60, SPINNER_ANSWER, banner));
         assert_eq!(found.state, State::Working);
-        assert_eq!(found.rule_priority, Some(110));
+        assert_eq!(found.rule_priority, Some(116));
+    }
+
+    #[test]
+    fn lines_that_only_resemble_the_status_line_are_idle() {
+        for line in [
+            "⠶ ☆ Investigating…",
+            "  ☆ Investigating…",
+            "> ☆ Investigating…",
+            "❯ ☆ Investigating…",
+            "☆ Investigating…",
+            " ☆ Investigating",
+            " ☆ Investigating… is what it prints",
+            " ✻ Worked for 1s…",
+            "  Connection Issue. Retrying (attempt 2)...",
+        ] {
+            let found = read_at(60, &narrow_screen(60, SPINNER_ANSWER, line));
+            assert_eq!(found.state, State::Idle, "{line:?}");
+        }
     }
 
     #[test]
@@ -340,7 +423,7 @@ replace = true
         assert!(screen.contains(WORKED_LINE) && screen.contains("esc to interrupt"));
         let found = detect(&screen);
         assert_eq!(found.state, State::Working);
-        assert_ne!(found.rule_priority, Some(115));
+        assert_eq!(found.rule_priority, Some(116));
     }
 
     #[test]

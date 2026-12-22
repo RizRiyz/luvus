@@ -186,6 +186,8 @@ enum Cond {
     /// contains one of these substrings. A live menu footer can sit directly
     /// above a model-status row.
     LastTwoLines(Vec<String>),
+    /// A line in the region has a shape that substrings cannot express.
+    AnyLine(fn(&str) -> bool),
 }
 
 impl Cond {
@@ -217,6 +219,7 @@ impl Cond {
                 .filter(|line| !line.trim().is_empty())
                 .take(2)
                 .any(|line| subs.iter().any(|s| line.contains(s))),
+            Cond::AnyLine(matches) => low.lines().any(matches),
         }
     }
 }
@@ -550,19 +553,28 @@ fn builtin_rules() -> Vec<Rule> {
             Region::Screen,
             vec![any(&["ctrl+c to stop"])],
         ),
-        // Command Code keeps the last answer line, which starts with a braille
-        // cell, above its input box after a turn ends, so the generic spinner
-        // rule would read a finished turn as work. A finished turn prints
-        // `✻ Worked for Ns`; the interrupt hint exists only while one runs.
+        // Command Code starts every answer with `⠶` and never animates a braille
+        // cell, so the generic spinner rule would read an old answer as work.
+        // `✻ Worked for Ns` is printed only when no turn is running, but not for
+        // a turn under a second or a resumed session.
         per(
             "command-code",
             State::Idle,
             115,
             Region::Screen,
             vec![
-                all(&["✻ worked for", "❯ ask your question"]),
+                any(&["⠶ ", "✻ worked for"]),
                 Cond::Not(vec!["esc to interrupt".to_string()]),
             ],
+        ),
+        // Its running turn has a status line of its own, which drops the
+        // interrupt hint under 72 columns.
+        per(
+            "command-code",
+            State::Working,
+            116,
+            Region::Screen,
+            vec![Cond::AnyLine(crate::agent::command_code::is_busy_line)],
         ),
         per(
             "command-code",
