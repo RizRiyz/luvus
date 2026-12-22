@@ -431,7 +431,7 @@ impl App {
             SlashAction::Fork(target) => {
                 let id = self.commander_check_action_pane(&target)?;
                 let result = self
-                    .fork_agent_pane(id, true)
+                    .fork_agent_pane(id, crate::layout::Axis::Col, true)
                     .map_err(|error| match error {
                         AgentForkError::PaneNotFound | AgentForkError::SourceNotPaneTab => {
                             format!("p{} is no longer a live pane", id.0)

@@ -10,7 +10,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "ws": "^8.18.3"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^24.5.2",

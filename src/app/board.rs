@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::orch::{TaskCompletionSource, TaskStatus, TaskWorkerMode, WorkspaceWorkerBinding};
+use crate::shell_syntax::ShellSyntax;
 
 #[derive(Debug)]
 pub struct TaskStartResult {
@@ -3009,95 +3010,15 @@ fn manual_agent_launch(
     })
 }
 
-/// The shell family that reads a worker launch line in a new task pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkerShell {
-    Posix,
-    PowerShell,
-    Cmd,
-}
-
-impl WorkerShell {
-    /// Unix panes always use POSIX syntax. Windows panes follow the configured
-    /// shell; anything unrecognised keeps the POSIX form.
-    fn of(shell: &str) -> Self {
-        if cfg!(windows) {
-            Self::classify(shell)
-        } else {
-            Self::Posix
-        }
-    }
-
-    /// Platform-neutral: split on both separators so a Windows shell path is
-    /// recognised wherever this runs, including Unix CI.
-    fn classify(shell: &str) -> Self {
-        let base = shell
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(shell)
-            .to_ascii_lowercase();
-        match base.trim_end_matches(".exe") {
-            "pwsh" | "powershell" => Self::PowerShell,
-            "cmd" => Self::Cmd,
-            _ => Self::Posix,
-        }
-    }
-
-    /// Quote `s` as one literal argument for this shell.
-    fn quote(self, s: &str) -> String {
-        match self {
-            Self::Posix => format!("'{}'", s.replace('\'', "'\\''")),
-            // PowerShell single-quoted strings expand nothing; every quote
-            // character it recognises (including typographic ones) is
-            // escaped by doubling it.
-            Self::PowerShell => {
-                let mut quoted = String::with_capacity(s.len() + 2);
-                quoted.push('\'');
-                for c in s.chars() {
-                    if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-                        quoted.push(c);
-                    }
-                    quoted.push(c);
-                }
-                quoted.push('\'');
-                quoted
-            }
-            // cmd has no escape for `"` inside quotes; Windows paths cannot
-            // contain one, so soften any stray quote rather than break out.
-            Self::Cmd => format!("\"{}\"", s.replace('"', "'")),
-        }
-    }
-
-    /// Leave plain identifier tokens bare and quote anything else.
-    fn arg(self, s: &str) -> String {
-        let plain = !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-        if plain {
-            s.to_string()
-        } else {
-            self.quote(s)
-        }
-    }
-
-    /// Invoke a quoted program. PowerShell parses a leading quoted string as
-    /// an expression, so it needs the call operator.
-    fn invoke(self, program: &str) -> String {
-        match self {
-            Self::PowerShell => format!("& {program}"),
-            Self::Posix | Self::Cmd => program.to_string(),
-        }
-    }
-}
-
 /// The shell receives only a bounded private-runner command. The runner reloads
 /// the claimed task and passes its full briefing directly to the agent process.
 fn manual_agent_runner_line(shell: &str) -> String {
-    let shell = WorkerShell::of(shell);
+    let shell = ShellSyntax::of(shell);
     let program = match shell {
-        WorkerShell::PowerShell => "\"$env:LUVUS_BIN_PATH\"",
-        WorkerShell::Cmd => "\"%LUVUS_BIN_PATH%\"",
-        WorkerShell::Posix => "\"$LUVUS_BIN_PATH\"",
+        ShellSyntax::PowerShell => "\"$env:LUVUS_BIN_PATH\"",
+        ShellSyntax::Cmd => "\"%LUVUS_BIN_PATH%\"",
+        ShellSyntax::Posix => "\"$LUVUS_BIN_PATH\"",
+        ShellSyntax::Nushell => "$env.LUVUS_BIN_PATH",
     };
     format!("{} __task-worker", shell.invoke(program))
 }
@@ -3115,10 +3036,10 @@ struct AutomationWorkerLaunch {
 
 impl AutomationWorkerLaunch {
     fn line(&self, shell: &str) -> String {
-        self.line_for(WorkerShell::of(shell), !cfg!(windows))
+        self.line_for(ShellSyntax::of(shell), !cfg!(windows))
     }
 
-    fn line_for(&self, shell: WorkerShell, task_id_prefix: bool) -> String {
+    fn line_for(&self, shell: ShellSyntax, task_id_prefix: bool) -> String {
         let command = format!(
             "{} __automation-worker {} {} {}",
             shell.invoke(&shell.quote(&self.executable)),
@@ -3126,8 +3047,15 @@ impl AutomationWorkerLaunch {
             shell.arg(&self.automation_id),
             shell.arg(&self.run_id),
         );
-        if task_id_prefix && shell == WorkerShell::Posix {
+        if task_id_prefix && shell == ShellSyntax::Posix {
             format!("LUVUS_TASK_ID={} {command}", shell.arg(&self.task_id))
+        } else if task_id_prefix && shell == ShellSyntax::Nushell {
+            // Nushell's `NAME=value` prefix rejects a quoted value, so a
+            // task id that needs quoting goes through `with-env`.
+            format!(
+                "with-env {{ LUVUS_TASK_ID: {} }} {{ {command} }}",
+                shell.arg(&self.task_id)
+            )
         } else {
             command
         }
@@ -4826,41 +4754,84 @@ mod tests {
             r"C:\Program Files\PowerShell\7\pwsh.exe",
         ] {
             assert_eq!(
-                WorkerShell::classify(shell),
-                WorkerShell::PowerShell,
+                ShellSyntax::classify(shell),
+                ShellSyntax::PowerShell,
                 "{shell}"
             );
         }
         for shell in ["cmd", "cmd.exe", r"C:\Windows\System32\cmd.exe"] {
-            assert_eq!(WorkerShell::classify(shell), WorkerShell::Cmd, "{shell}");
+            assert_eq!(ShellSyntax::classify(shell), ShellSyntax::Cmd, "{shell}");
         }
-        for shell in ["bash", "/bin/zsh", "fish", "nu", ""] {
-            assert_eq!(WorkerShell::classify(shell), WorkerShell::Posix, "{shell}");
+        for shell in ["bash", "/bin/zsh", "fish", "nushell", ""] {
+            assert_eq!(ShellSyntax::classify(shell), ShellSyntax::Posix, "{shell}");
         }
         if !cfg!(windows) {
-            assert_eq!(WorkerShell::of("pwsh"), WorkerShell::Posix);
+            assert_eq!(ShellSyntax::of("pwsh"), ShellSyntax::Posix);
         }
+    }
+
+    #[test]
+    fn worker_shell_recognises_nushell_on_every_platform() {
+        for shell in [
+            "nu",
+            "/run/current-system/sw/bin/nu",
+            "/nix/store/abc-nushell-0.108.0/bin/nu",
+            r"C:\Program Files\nu\bin\nu.exe",
+        ] {
+            assert_eq!(
+                ShellSyntax::classify(shell),
+                ShellSyntax::Nushell,
+                "{shell}"
+            );
+            assert_eq!(ShellSyntax::of(shell), ShellSyntax::Nushell, "{shell}");
+        }
+    }
+
+    #[test]
+    fn nushell_quotes_with_raw_strings_that_cannot_close_early() {
+        assert_eq!(
+            ShellSyntax::Nushell.quote("/opt/my luvus"),
+            "r#'/opt/my luvus'#"
+        );
+        assert_eq!(ShellSyntax::Nushell.quote("it's $x"), "r#'it's $x'#");
+        assert_eq!(ShellSyntax::Nushell.quote("a'#b'##c"), "r###'a'#b'##c'###");
+        assert_eq!(ShellSyntax::Nushell.quote(""), "r#''#");
+    }
+
+    #[test]
+    fn automation_worker_line_for_nushell_uses_run_external() {
+        let launch = worker_launch("/opt/my luvus/it's/luvus");
+        assert_eq!(
+            launch.line_for(ShellSyntax::Nushell, true),
+            "with-env { LUVUS_TASK_ID: t1 } { run-external r#'/opt/my luvus/it's/luvus'# __automation-worker t1 automation_1 run_1 }"
+        );
+        let mut odd = worker_launch("/bin/luvus");
+        odd.task_id = "t 1".into();
+        assert_eq!(
+            odd.line_for(ShellSyntax::Nushell, true),
+            "with-env { LUVUS_TASK_ID: r#'t 1'# } { run-external r#'/bin/luvus'# __automation-worker r#'t 1'# automation_1 run_1 }"
+        );
     }
 
     #[test]
     fn automation_worker_line_uses_the_powershell_call_operator() {
         let launch = worker_launch(r"C:\Program Files\Luvus\luvus.exe");
         assert_eq!(
-            launch.line_for(WorkerShell::PowerShell, false),
+            launch.line_for(ShellSyntax::PowerShell, false),
             r"& 'C:\Program Files\Luvus\luvus.exe' __automation-worker t1 automation_1 run_1"
         );
         // A single-quoted PowerShell string expands nothing, and doubling is
         // its only escape, so `$`, backticks, and quotes stay literal.
         let launch = worker_launch(r"C:\Users\O'Neil $x `y\luvus.exe");
         assert_eq!(
-            launch.line_for(WorkerShell::PowerShell, false),
+            launch.line_for(ShellSyntax::PowerShell, false),
             r"& 'C:\Users\O''Neil $x `y\luvus.exe' __automation-worker t1 automation_1 run_1"
         );
         let mut odd = worker_launch(r"C:\luvus.exe");
         odd.run_id = "run 1;rm".into();
         odd.automation_id = "it\u{2019}s".into();
         assert_eq!(
-            odd.line_for(WorkerShell::PowerShell, false),
+            odd.line_for(ShellSyntax::PowerShell, false),
             "& 'C:\\luvus.exe' __automation-worker t1 'it\u{2019}\u{2019}s' 'run 1;rm'"
         );
     }
@@ -4869,13 +4840,13 @@ mod tests {
     fn automation_worker_line_for_cmd_quotes_without_call_operator() {
         let launch = worker_launch(r"C:\Program Files\Luvus\luvus.exe");
         assert_eq!(
-            launch.line_for(WorkerShell::Cmd, false),
+            launch.line_for(ShellSyntax::Cmd, false),
             r#""C:\Program Files\Luvus\luvus.exe" __automation-worker t1 automation_1 run_1"#
         );
         let mut odd = worker_launch(r"C:\luvus.exe");
         odd.run_id = "run 1&x".into();
         assert_eq!(
-            odd.line_for(WorkerShell::Cmd, false),
+            odd.line_for(ShellSyntax::Cmd, false),
             r#""C:\luvus.exe" __automation-worker t1 automation_1 "run 1&x""#
         );
     }
@@ -4884,18 +4855,18 @@ mod tests {
     fn automation_worker_line_for_posix_shells_single_quotes() {
         let launch = worker_launch("/opt/my luvus/it's/luvus");
         assert_eq!(
-            launch.line_for(WorkerShell::Posix, true),
+            launch.line_for(ShellSyntax::Posix, true),
             r"LUVUS_TASK_ID=t1 '/opt/my luvus/it'\''s/luvus' __automation-worker t1 automation_1 run_1"
         );
         // Git Bash on Windows keeps the prefix-free form used before.
         assert_eq!(
-            worker_launch(r"C:\Program Files\Luvus\luvus.exe").line_for(WorkerShell::Posix, false),
-            r"'C:\Program Files\Luvus\luvus.exe' __automation-worker t1 automation_1 run_1"
+            worker_launch(r"C:\Program Files\Luvus\luvus.exe").line_for(ShellSyntax::Posix, false),
+            r"'C:'\\'Program Files'\\'Luvus'\\'luvus.exe' __automation-worker t1 automation_1 run_1"
         );
         let mut odd = worker_launch("/bin/luvus");
         odd.task_id = "t 1".into();
         assert_eq!(
-            odd.line_for(WorkerShell::Posix, true),
+            odd.line_for(ShellSyntax::Posix, true),
             "LUVUS_TASK_ID='t 1' '/bin/luvus' __automation-worker 't 1' automation_1 run_1"
         );
     }
@@ -4919,6 +4890,10 @@ mod tests {
         assert_eq!(
             manual_agent_runner_line("bash"),
             "\"$LUVUS_BIN_PATH\" __task-worker"
+        );
+        assert_eq!(
+            manual_agent_runner_line("/run/current-system/sw/bin/nu"),
+            "run-external $env.LUVUS_BIN_PATH __task-worker"
         );
     }
 
@@ -4960,7 +4935,7 @@ mod tests {
     #[test]
     fn gate_command_runner_terminates_a_detached_session() {
         let executable =
-            WorkerShell::Posix.quote(&std::env::current_exe().unwrap().to_string_lossy());
+            ShellSyntax::Posix.quote(&std::env::current_exe().unwrap().to_string_lossy());
         let command = format!(
             "LUVUS_GATE_DETACH_HELPER=1 {executable} --exact app::board::tests::gate_detached_child_helper & sleep 0.05; exit 0"
         );

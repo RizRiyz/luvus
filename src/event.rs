@@ -103,11 +103,24 @@ pub enum AppEvent {
         cols: u16,
         rows: u16,
         terminal_colors: Option<TerminalColors>,
+        /// `false` means the probe has not finished. `true` with `None` is an
+        /// explicit report that this display has no host colors.
+        colors_known: bool,
+        interest: crate::ipc::protocol::SurfaceInterest,
     },
     /// A binary client detached.
     ClientDetach {
         id: u64,
     },
+    /// A later host-color report from one attached display.
+    ClientTerminalColors {
+        id: u64,
+        colors: Option<TerminalColors>,
+    },
+    /// Host colors observed by a monolithic local client. Windows keeps the
+    /// variant for one event enum, but its host-input reader does not emit it.
+    #[cfg_attr(windows, allow(dead_code))]
+    HostTerminalColors(TerminalColors),
     /// Change one client's frame/input ownership without closing its transport.
     ClientSurfaceInterest {
         id: u64,
@@ -149,6 +162,12 @@ pub enum AppEvent {
         id: u64,
         cell_width_px: u16,
         cell_height_px: u16,
+    },
+    /// The display finished its Kitty graphics query. Only `supported` may
+    /// receive placements or make a foreground `a=q` succeed.
+    ClientHostGraphics {
+        id: u64,
+        supported: bool,
     },
     /// Input from a binary display client. The server unwraps this only after
     /// activating the correct per-client viewport; it never reaches `App`.
@@ -256,6 +275,7 @@ pub enum AppEvent {
     },
     DiffNotesLoaded {
         review_id: String,
+        generation: u64,
         result: Result<
             (
                 Vec<crate::diff::ReviewNote>,

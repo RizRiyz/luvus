@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::sound::SoundSignal;
 use crate::terminal::theme_probe::TerminalColors;
 
-pub const PROTOCOL_VERSION: u32 = 22;
+/// 25 adds `ClientMessage::HostGraphics`, `Ready.probe_graphics`, and
+/// `ServerMessage::ProbeHostGraphics`. 24 adds Kitty graphics bytes to
+/// `FrameData` and `FrameDiff`. 23 adds `TerminalColors.palette_mask` so
+/// unreported ANSI slots are not invented. `Hello` stays frozen; mismatched
+/// peers still stop at Welcome.
+pub const PROTOCOL_VERSION: u32 = 25;
 /// v0.14.1 shipped protocol 17 with `Welcome` accidentally moved to enum
 /// variant one. Its mismatch reply must use that released position.
 const V0141_PROTOCOL_VERSION: u32 = 17;
@@ -96,6 +101,12 @@ pub enum ClientMessage {
     /// Native clipboard success for the exact copy sent to this attachment.
     ClipboardSucceeded {
         receipt: u64,
+    },
+    /// This display's one-pixel Kitty graphics query. `supported` is true only
+    /// when the host answered OK. Silence and errors stay false, and the server
+    /// then neither places images here nor acknowledges a child's `a=q`.
+    HostGraphics {
+        supported: bool,
     },
 }
 
@@ -214,6 +225,9 @@ pub enum ServerMessage {
     /// still decode the version-mismatch reply from an older server.
     Ready {
         probe_terminal: bool,
+        /// Kitty graphics are enabled, so the client asks its terminal whether
+        /// it can draw images. While they are off the client never asks.
+        probe_graphics: bool,
     },
     /// Exact client-owned Workspaces dock for the current viewport. `None`
     /// means the client must use its modal/mobile fallback.
@@ -256,6 +270,9 @@ pub enum ServerMessage {
         text: String,
         receipt: u64,
     },
+    /// Kitty graphics were turned on after this client attached. It asks its
+    /// terminal once and answers with `ClientMessage::HostGraphics`.
+    ProbeHostGraphics,
 }
 
 /// The only historical pre-negotiation server shape that shipped with
@@ -359,12 +376,31 @@ pub struct ShellDockRect {
     pub chrome: MachineFormTheme,
 }
 
+impl ShellDockRect {
+    /// The client samples the dock background at its top-left cell.
+    pub(super) fn can_sample_background(&self) -> bool {
+        !self.overlay_dims_background
+            && !self
+                .overlay
+                .is_some_and(|overlay| overlay.contains(self.x, self.y))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShellDockBlock {
     pub x: u16,
     pub y: u16,
     pub width: u16,
     pub height: u16,
+}
+
+impl ShellDockBlock {
+    pub(super) fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.x
+            && x < self.x.saturating_add(self.width)
+            && y >= self.y
+            && y < self.y.saturating_add(self.height)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
@@ -440,6 +476,10 @@ pub struct FrameData {
     /// one hardware cursor. Unset (`explicit == false`) is CSI 0 q; an explicit
     /// steady block is CSI 2 q.
     pub cursor_style: HostCursorStyle,
+    /// Kitty graphics commands for this client's host terminal. Empty when the
+    /// visible placements are unchanged. Never contains Unicode placeholders.
+    #[serde(default)]
+    pub graphics: Vec<u8>,
 }
 
 /// A sparse update sent instead of a full `FrameData` when the dimensions are
@@ -456,6 +496,9 @@ pub struct FrameDiff {
     #[serde(default)]
     pub cursor_visible: bool,
     pub cursor_style: HostCursorStyle,
+    /// Kitty graphics delta for this client's host terminal.
+    #[serde(default)]
+    pub graphics: Vec<u8>,
 }
 
 /// A maximal run of adjacent changed cells that share `fg`/`bg`/`mods`. `symbols`
@@ -634,6 +677,7 @@ pub fn frame_from_buffer(
         cursor,
         cursor_visible: cursor.is_some() && cursor_visible,
         cursor_style,
+        graphics: Vec::new(),
     }
 }
 
@@ -978,6 +1022,7 @@ mod tests {
             cursor: Some((1, 0)),
             cursor_visible: true,
             cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         });
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).unwrap();
@@ -1292,6 +1337,7 @@ mod tests {
             cursor: Some((0, 0)),
             cursor_visible: true,
             cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut new = old.clone();
         new.cells[1] = cell("X"); // one cell changed
@@ -1313,6 +1359,7 @@ mod tests {
                 cursor: new.cursor,
                 cursor_visible: new.cursor_visible,
                 cursor_style: HostCursorStyle::default(),
+                graphics: Vec::new(),
             },
         );
         assert!(rebuilt == new, "diff reconstructs the new frame");
@@ -1338,6 +1385,7 @@ mod tests {
             cursor: None,
             cursor_visible: false,
             cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let links = [crate::app::RenderedHyperlink {
             pane: crate::ids::PaneId(7),
@@ -1398,6 +1446,7 @@ mod tests {
             cursor: None,
             cursor_visible: false,
             cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut new = old.clone();
         // "hi" same color at 1..3, then a different-color "X" at 3.
@@ -1433,6 +1482,7 @@ mod tests {
             cursor: Some((0, 0)),
             cursor_visible: true,
             cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut f2 = f1.clone();
         f2.cells[3] = cell("Z", 9);
@@ -1447,6 +1497,7 @@ mod tests {
             cursor: f2.cursor,
             cursor_visible: f2.cursor_visible,
             cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         });
         let mut wire = Vec::new();
         write_message(&mut wire, &frame_msg).unwrap();

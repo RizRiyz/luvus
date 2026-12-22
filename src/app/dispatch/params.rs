@@ -1,6 +1,7 @@
 //! Pure request parsing, validation, bounds, and error conversion.
 
 use super::*;
+use crate::shell_syntax::ShellSyntax;
 
 pub(in crate::app::dispatch) fn not_found() -> (String, String) {
     ("not_found".to_string(), "pane not found".to_string())
@@ -45,6 +46,10 @@ pub(in crate::app::dispatch) fn pane_move_error(err: PaneMoveError) -> (String, 
         PaneMoveError::SameTab => "source and destination tabs must differ",
         PaneMoveError::TargetNotPaneTab => "destination must be a normal pane tab",
         PaneMoveError::NoChange => "moving the only pane to a new tab would not change the layout",
+        PaneMoveError::TargetPaneNotFound => {
+            "target_pane must be another pane in a normal pane tab of the same workspace"
+        }
+        PaneMoveError::SamePane => "a pane cannot be moved next to itself",
     };
     let code = if err == PaneMoveError::PaneNotFound {
         "not_found"
@@ -637,51 +642,49 @@ pub(in crate::app::dispatch) fn agent_start_args(p: &Value) -> Result<Vec<String
         .map(|value| {
             value
                 .as_str()
-                .filter(|arg| arg.chars().count() <= 4096 && !arg.contains(['\n', '\r', '\0']))
+                // The line is typed into the pane's shell, where a control
+                // character edits or submits it before any quoting is read.
+                .filter(|arg| arg.chars().count() <= 4096 && !arg.chars().any(char::is_control))
                 .map(String::from)
                 .ok_or_else(|| {
-                    "each agent argument must be a string of at most 4096 characters without control lines"
+                    "each agent argument must be a string of at most 4096 characters without control characters"
                         .to_string()
                 })
         })
         .collect()
 }
 
-#[cfg(not(windows))]
-pub(in crate::app::dispatch) fn shell_word(value: &str, _shell: &str) -> Result<String, String> {
-    Ok(format!("'{}'", value.replace('\'', "'\"'\"'")))
+/// Quote `value` as one literal argument for the pane's shell.
+fn shell_word(value: &str, shell: &str) -> Result<String, String> {
+    let syntax = ShellSyntax::classify(shell);
+    if !syntax.passes_literally(value) {
+        let shell = match syntax {
+            ShellSyntax::Cmd => "cmd.exe",
+            _ => "PowerShell",
+        };
+        return Err(format!("{shell} cannot pass this agent argument unchanged"));
+    }
+    Ok(syntax.quote(value))
 }
 
-#[cfg(windows)]
-pub(in crate::app::dispatch) fn shell_word(value: &str, shell: &str) -> Result<String, String> {
-    let base = std::path::Path::new(shell)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(shell)
-        .trim_end_matches(".exe")
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
-            Ok(format!("'{}'", value.replace('\'', "'\"'\"'")))
-        }
-        "cmd" => {
-            // cmd.exe expands percent/bang variables and treats these glyphs as
-            // syntax even inside some quoting contexts. Refuse ambiguous input
-            // instead of turning an argument into an injected shell command.
-            if value.chars().any(|ch| {
-                ch.is_control()
-                    || matches!(
-                        ch,
-                        '"' | '%' | '!' | '^' | '&' | '|' | '<' | '>' | '(' | ')'
-                    )
-            }) {
-                Err("agent arguments for cmd.exe cannot contain shell metacharacters".to_string())
-            } else {
-                Ok(format!("\"{value}\""))
-            }
-        }
-        _ => Ok(format!("'{}'", value.replace('\'', "''"))),
+/// The line that starts `program` with `args` in the pane's shell.
+pub(in crate::app::dispatch) fn agent_launch_line(
+    program: &str,
+    args: &[String],
+    shell: &str,
+) -> Result<String, String> {
+    let mut line = shell_program(program, shell)?;
+    for arg in args {
+        line.push(' ');
+        line.push_str(&shell_word(arg, shell)?);
     }
+    Ok(line)
+}
+
+/// Quote `program` so the pane's shell runs it. PowerShell and Nushell read a
+/// leading quoted string as a value unless it is invoked explicitly.
+fn shell_program(program: &str, shell: &str) -> Result<String, String> {
+    Ok(ShellSyntax::classify(shell).invoke(&shell_word(program, shell)?))
 }
 
 pub(in crate::app::dispatch) fn required_report_source(
@@ -873,4 +876,58 @@ pub(in crate::app::dispatch) fn parse_reported_usage(
         value: usage,
         updated_at,
     })
+}
+
+#[cfg(test)]
+mod shell_word_tests {
+    use super::*;
+
+    #[test]
+    fn arguments_stay_literal_in_every_shell() {
+        assert_eq!(
+            shell_word("x\u{2019};calc;\u{2019}", "pwsh.exe").unwrap(),
+            "'x\u{2019}\u{2019};calc;\u{2019}\u{2019}'"
+        );
+        assert_eq!(shell_word(r"\'", "fish").unwrap(), r"''\\''\'''");
+        assert!(shell_word("a&calc", "cmd.exe").is_err());
+        assert_eq!(
+            shell_word("a&calc", "powershell.exe").is_err(),
+            cfg!(windows)
+        );
+        assert!(shell_word(r#"{"a":1}"#, "powershell.exe").is_err());
+    }
+
+    #[test]
+    fn arguments_with_control_characters_are_refused() {
+        for arg in [
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "\x15id\x0f",
+            "\x1b[201~id",
+            "a\u{9b}b",
+            "\x7f",
+        ] {
+            assert!(
+                agent_start_args(&json!({ "args": [arg] })).is_err(),
+                "{arg:?}"
+            );
+        }
+        let plain = [
+            "--model",
+            "two words",
+            "it's",
+            r"C:\a",
+            "caf\u{e9} \u{1f600}",
+        ];
+        assert_eq!(agent_start_args(&json!({ "args": plain })).unwrap(), plain);
+    }
+
+    #[test]
+    fn powershell_invokes_the_quoted_program() {
+        assert_eq!(shell_program("claude", "pwsh").unwrap(), "& 'claude'");
+        assert_eq!(shell_program("claude", "zsh").unwrap(), "'claude'");
+        assert_eq!(shell_program("claude", "cmd.exe").unwrap(), "\"claude\"");
+    }
 }

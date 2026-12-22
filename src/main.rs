@@ -33,6 +33,7 @@ mod persist;
 mod platform;
 mod search;
 mod session;
+mod shell_syntax;
 mod skill;
 mod sound;
 mod terminal;
@@ -960,34 +961,27 @@ fn remote_fallback_ssh_command(args: &[String]) -> Result<Command> {
     }
 
     let mut bridge_args = Vec::new();
-    if let Some(name) = session::active_name() {
-        bridge_args.push("--session".to_string());
-        bridge_args.push(name);
+    let name;
+    if let Some(active) = session::active_name() {
+        name = active;
+        bridge_args.extend(["--session", name.as_str()]);
     } else if session::explicit_session_requested() {
-        bridge_args.push("--session".to_string());
-        bridge_args.push(session::DEFAULT_SESSION_NAME.to_string());
+        bridge_args.extend(["--session", session::DEFAULT_SESSION_NAME]);
     }
-    bridge_args.push("remote-client-bridge".to_string());
-    let bridge_args = bridge_args
-        .iter()
-        .map(|arg| posix_shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let script = format!(
-        "for luvus_bin in \"$HOME/.local/bin/luvus\" \"$HOME/.cargo/bin/luvus\" \
-         \"$HOME/.nix-profile/bin/luvus\" /usr/local/bin/luvus \
-         /opt/homebrew/bin/luvus /home/linuxbrew/.linuxbrew/bin/luvus; do \
-         if [ -x \"$luvus_bin\" ]; then exec \"$luvus_bin\" {bridge_args}; fi; done; \
-         printf '%s\\n' 'luvus remote: executable not found in common install locations' >&2; \
-         exit 127"
-    );
-    cmd.arg(host).arg(script).stderr(Stdio::inherit());
+    bridge_args.push("remote-client-bridge");
+    // The remote login shell need not be POSIX, so the search runs under `sh`.
+    let line = machine::command::posix_script(REMOTE_FALLBACK_SCRIPT, &bridge_args)?;
+    cmd.arg(host).arg(line).stderr(Stdio::inherit());
     Ok(cmd)
 }
 
-fn posix_shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
+/// Finds Luvus in the official installer's locations and execs it with this
+/// script's arguments.
+const REMOTE_FALLBACK_SCRIPT: &str = r#"for luvus_bin in "$HOME/.local/bin/luvus" "$HOME/.cargo/bin/luvus" "$HOME/.nix-profile/bin/luvus" /usr/local/bin/luvus /opt/homebrew/bin/luvus /home/linuxbrew/.linuxbrew/bin/luvus; do
+  if [ -x "$luvus_bin" ]; then exec "$luvus_bin" "$@"; fi
+done
+printf '%s\n' 'luvus remote: executable not found in common install locations' >&2
+exit 127"#;
 
 fn server_running(sock: &Path) -> bool {
     ipc::transport::endpoint_exists(sock, Duration::from_millis(50))
@@ -1578,15 +1572,21 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     // local session that never resizes would split on the fallback aspect.
     let (cell_width_px, cell_height_px) = ipc::protocol::local_cell_pixels();
     app.set_client_cell_pixels(cell_width_px, cell_height_px);
-    let pending = if app.config.theme == "terminal" {
-        let probe = terminal::theme_probe::probe();
-        if let Some(colors) = probe.colors.as_ref() {
-            app.apply_terminal_colors(colors);
-        }
-        probe.pending
+    let probe = if app.wants_host_color_probe() {
+        terminal::theme_probe::probe()
     } else {
-        Vec::new()
+        terminal::theme_probe::ProbeResult::default()
     };
+    if let Some(colors) = probe.colors.as_ref() {
+        app.apply_terminal_colors(colors);
+    }
+    // --local has no host placement encoder, so it never asks the terminal
+    // about graphics and never advertises child drawing support.
+    app.host_draw
+        .store(false, std::sync::atomic::Ordering::Release);
+    #[cfg(not(windows))]
+    let partial = probe.partial;
+    let pending = probe.pending;
     // Match the client path: query colors before enabling input protocols, so
     // any interleaved bytes are ordinary keys that can be replayed losslessly.
     let _ = execute!(
@@ -1601,7 +1601,10 @@ fn run(terminal: &mut DefaultTerminal) -> Result<bool> {
     push_key_protocol();
     {
         let tx = tx.clone();
+        #[cfg(windows)]
         thread::spawn(move || input_loop(tx, pending));
+        #[cfg(not(windows))]
+        thread::spawn(move || input_loop(tx, pending, partial));
     }
     ipc::api::start_server(api_listener, tx.clone(), events);
     drop(startup_lock);
@@ -1741,7 +1744,11 @@ fn remove_unbound_socket(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn input_loop(tx: Sender<AppEvent>, pending: Vec<Event>) {
+fn input_loop(
+    tx: Sender<AppEvent>,
+    pending: Vec<Event>,
+    #[cfg(not(windows))] partial: terminal::theme_probe::ColorAccumulator,
+) {
     #[cfg(windows)]
     {
         crate::terminal::host_input::run_input_loop(pending, |event| send_input_event(&tx, event));
@@ -1749,7 +1756,12 @@ fn input_loop(tx: Sender<AppEvent>, pending: Vec<Event>) {
 
     #[cfg(not(windows))]
     {
-        terminal::theme_probe::run_input_loop(pending, |event| send_input_event(&tx, event));
+        terminal::theme_probe::run_input_loop(
+            pending,
+            partial,
+            |event| send_input_event(&tx, event),
+            |colors| tx.send(AppEvent::HostTerminalColors(colors)).is_ok(),
+        );
     }
 }
 
@@ -2189,21 +2201,65 @@ mod tests {
             ]
         );
         assert_eq!(actual[7], "devbox");
-        let script = &actual[8];
-        assert!(script.contains("\"$HOME/.local/bin/luvus\""));
-        assert!(script.contains("\"$HOME/.cargo/bin/luvus\""));
-        assert!(script.contains("\"$HOME/.nix-profile/bin/luvus\""));
-        assert!(script.contains("/usr/local/bin/luvus"));
-        assert!(script.contains("/opt/homebrew/bin/luvus"));
-        assert!(script.contains("/home/linuxbrew/.linuxbrew/bin/luvus"));
-        assert!(script.contains("'--session' 'api' 'remote-client-bridge'"));
-        assert!(script.ends_with("exit 127"));
+        let line = &actual[8];
+        assert!(line.starts_with("sh -c "), "{line}");
+        assert!(line.contains("\"$HOME/.local/bin/luvus\""));
+        assert!(line.contains("\"$HOME/.cargo/bin/luvus\""));
+        assert!(line.contains("\"$HOME/.nix-profile/bin/luvus\""));
+        assert!(line.contains("/usr/local/bin/luvus"));
+        assert!(line.contains("/opt/homebrew/bin/luvus"));
+        assert!(line.contains("/home/linuxbrew/.linuxbrew/bin/luvus"));
+        assert!(line.contains("exit 127"));
+        assert!(
+            line.ends_with("' '--session' 'api' 'remote-client-bridge'"),
+            "{line}"
+        );
     }
 
+    /// The fallback reaches the remote login shell as one command line. It must
+    /// exec the installed binary with the bridge arguments under a POSIX login
+    /// shell and under Nushell, which rejects POSIX loops.
+    #[cfg(unix)]
     #[test]
-    fn remote_bridge_shell_arguments_are_single_quoted() {
-        assert_eq!(posix_shell_quote("plain"), "'plain'");
-        assert_eq!(posix_shell_quote("team's"), "'team'\\''s'");
+    fn remote_bridge_fallback_runs_under_posix_and_nushell_login_shells() {
+        let _env = crate::persist::test_env("remote-fallback-shells");
+        let home = crate::persist::config_dir().join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("luvus");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `...` is a valid session name that Nushell would expand if bare.
+        let line = machine::command::posix_script(
+            REMOTE_FALLBACK_SCRIPT,
+            &["--session", "...", "remote-client-bridge"],
+        )
+        .unwrap();
+        for shell in ["sh", "nu"] {
+            let mut command = Command::new(shell);
+            if shell == "nu" {
+                command.arg("--no-config-file");
+            }
+            let output = match command.arg("-c").arg(&line).env("HOME", &home).output() {
+                Ok(output) => output,
+                // Nushell is optional on CI hosts; POSIX `sh` is not.
+                Err(error) if shell == "nu" && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue
+                }
+                Err(error) => panic!("{shell}: {error}"),
+            };
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "--session|...|remote-client-bridge|",
+                "{shell}"
+            );
+        }
     }
 
     /// Manual benchmark of the server render hot path (full UI render + in-place
@@ -3367,14 +3423,26 @@ mod tests {
         );
 
         // All the way down: Down keeps stepping through every reference row until
-        // the last block (Mouse) is on screen — nothing is unreachable.
+        // the last block (Sidebar docks) is on screen — nothing is unreachable.
         for _ in 0..app.settings_rows(crate::app::SettingsTab::Keys) {
             app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
         let bottom = screen(&mut app);
         assert!(
-            bottom.contains("Mouse") && bottom.contains("right-click"),
-            "the last reference block (Mouse) is reachable:\n{bottom}"
+            bottom.contains("Sidebar docks") && bottom.contains("enter / a"),
+            "the last reference block (Sidebar docks) is reachable:\n{bottom}"
+        );
+        let mut mouse_view = bottom.clone();
+        for _ in 0..app.settings_rows(crate::app::SettingsTab::Keys) {
+            if mouse_view.contains("Mouse") && mouse_view.contains("right-click") {
+                break;
+            }
+            app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            mouse_view = screen(&mut app);
+        }
+        assert!(
+            mouse_view.contains("Mouse") && mouse_view.contains("right-click"),
+            "the Mouse reference stays reachable above Sidebar docks:\n{mouse_view}"
         );
         // Copy & paste is its own labeled section (just above Mouse), so a user
         // looking for it can reach it even when reference row counts change.

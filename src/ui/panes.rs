@@ -395,6 +395,18 @@ pub(super) fn patch_terminal_damage(
         {
             return Err(());
         }
+        // Notes for images this display cannot draw come from the full
+        // renderer. A row patch would erase them, so redraw that pane fully.
+        if app.config.kitty_graphics
+            && !app.shown_graphics_ready()
+            && app.panes.get(&id).is_some_and(|pane| {
+                pane.engine
+                    .lock()
+                    .is_ok_and(|engine| engine.has_kitty_graphics())
+            })
+        {
+            return Err(());
+        }
 
         let blank = Style::new().bg(theme.mantle);
         let buffer = f.buffer_mut();
@@ -422,7 +434,15 @@ pub(super) fn patch_terminal_damage(
                     combined.extend(cell.zero_width.iter());
                     &combined
                 };
-                paint_terminal_cell(buffer, content, row.row, cell.column, symbol, style);
+                paint_terminal_cell(
+                    buffer,
+                    content,
+                    row.row,
+                    cell.column,
+                    symbol,
+                    style,
+                    app.config.kitty_graphics,
+                );
             }
             for hyperlink in &row.hyperlinks {
                 let start = hyperlink.start.min(content.width);
@@ -583,7 +603,8 @@ fn draw_one_pane(
             let scan_pi = agent == "pi";
             let mut pi_caret: Option<(u16, u16)> = None;
             {
-                let buf = f.buffer_mut();
+                let drag = sel.is_some_and(|s| s.has_range());
+                let mut selected_run = Rect::ZERO;
                 engine.for_each_linked_cell(&mut |row, col, sym, cell, hyperlink| {
                     if row >= content.height || col >= content.width {
                         return;
@@ -595,7 +616,7 @@ fn draw_one_pane(
                     let y = content.y + row;
                     let mut style = terminal_cell_style(cell, t, downsample);
                     // Highlight the cell if it's inside the mouse selection.
-                    if sel.is_some_and(|selection| {
+                    let selected = sel.is_some_and(|selection| {
                         selection.retained.map_or_else(
                             || selection.contains(x, y),
                             |retained| {
@@ -608,23 +629,26 @@ fn draw_one_pane(
                                 })
                             },
                         )
-                    }) {
+                    });
+                    if selected {
                         style = style.bg(t.sel_bg);
                     }
-                    if copy.is_some_and(|copy| {
+                    let copied = copy.is_some_and(|copy| {
                         copy_top.is_some_and(|top| {
                             copy.contains(top.saturating_add(row as usize), col as usize)
                         })
-                    }) {
+                    });
+                    if copied {
                         style = style.bg(t.sel_bg);
                     }
                     // The terminal's own cursor belongs to the child. During
                     // copy mode, draw Luvus's selection cursor instead.
-                    if copy.is_some_and(|copy| {
+                    let copy_cursor = copy.is_some_and(|copy| {
                         copy_top.is_some_and(|top| {
                             copy.cursor == (top.saturating_add(row as usize), col as usize)
                         })
-                    }) {
+                    });
+                    if copy_cursor {
                         style = style.add_modifier(ratatui::style::Modifier::REVERSED);
                     }
                     // Underline the `Ctrl`-hovered link, so it reads as clickable
@@ -635,7 +659,27 @@ fn draw_one_pane(
                             .fg(t.accent)
                             .add_modifier(ratatui::style::Modifier::UNDERLINED);
                     }
-                    paint_terminal_cell(buf, content, row, col, sym, style);
+                    let width = paint_terminal_cell(
+                        f.buffer_mut(),
+                        content,
+                        row,
+                        col,
+                        sym,
+                        style,
+                        app.config.kitty_graphics,
+                    );
+                    if (drag && selected) || copied || copy_cursor {
+                        // The cell painter includes a wide glyph's spacer in its highlight.
+                        if selected_run.y == y
+                            && selected_run.right() == x
+                            && !selected_run.is_empty()
+                        {
+                            selected_run.width += width;
+                        } else {
+                            f.cover_graphics(selected_run);
+                            selected_run = Rect::new(x, y, width, 1);
+                        }
+                    }
                     if let Some(uri) = hyperlink {
                         push_rendered_hyperlink(
                             context.rendered_hyperlinks,
@@ -647,6 +691,22 @@ fn draw_one_pane(
                         );
                     }
                 });
+                if !selected_run.is_empty() {
+                    f.cover_graphics(selected_run);
+                }
+            }
+            if app.config.kitty_graphics
+                && !app.shown_graphics_ready()
+                && engine.has_kitty_graphics()
+            {
+                let (cell_width, cell_height) = app.shown_cell_pixels();
+                draw_undrawable_image_notes(
+                    f.buffer_mut(),
+                    content,
+                    &engine.kitty_visible_placements(cell_width, cell_height),
+                    app.catalog.image_unsupported,
+                    Style::default().fg(t.subtext0),
+                );
             }
             retained_top = engine.history_len().saturating_sub(engine.scroll_offset());
             scrolled = engine.scroll_offset();
@@ -807,6 +867,44 @@ fn terminal_cell_style(
     style
 }
 
+/// `kitty_graphics` blanks Kitty placeholder cells. With the setting off,
+/// cells are painted exactly as the child wrote them.
+#[allow(clippy::too_many_arguments)]
+/// Graphics are on, but this terminal cannot draw them. Label each image's
+/// reserved area so it does not read as unexplained blank space. The image
+/// stays stored for a terminal that can draw it.
+fn draw_undrawable_image_notes(
+    buf: &mut Buffer,
+    content: Rect,
+    placements: &[crate::terminal::kitty_graphics::VisiblePlacement],
+    note: &str,
+    style: Style,
+) {
+    for placement in placements {
+        let (Ok(row), Ok(col)) = (
+            u16::try_from(placement.viewport_row),
+            u16::try_from(placement.viewport_col),
+        ) else {
+            continue;
+        };
+        let Ok(span) = u16::try_from(placement.grid_cols) else {
+            continue;
+        };
+        if row >= content.height || col >= content.width || span == 0 {
+            continue;
+        }
+        // Stay inside the image. A one-cell placement must not cover the text
+        // the child wrote beside it.
+        buf.set_stringn(
+            content.x + col,
+            content.y + row,
+            note,
+            usize::from(span.min(content.width - col)),
+            style,
+        );
+    }
+}
+
 fn paint_terminal_cell(
     buf: &mut Buffer,
     content: Rect,
@@ -814,14 +912,17 @@ fn paint_terminal_cell(
     column: u16,
     symbol: &str,
     style: Style,
-) {
+    kitty_graphics: bool,
+) -> u16 {
     if row >= content.height || column >= content.width {
-        return;
+        return 0;
     }
     // Ratatui rejects C0/C1 text. The symbol is otherwise the complete
     // grapheme cluster, including combining marks and emoji joiners.
     let symbol = if symbol.starts_with(char::is_control) {
         " "
+    } else if kitty_graphics {
+        crate::terminal::kitty_graphics::host_cell_symbol(symbol)
     } else {
         symbol
     };
@@ -837,6 +938,9 @@ fn paint_terminal_cell(
         let next = &mut buf[(x + 1, y)];
         next.set_symbol("");
         next.set_style(style);
+        2
+    } else {
+        1
     }
 }
 

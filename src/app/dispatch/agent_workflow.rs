@@ -386,6 +386,13 @@ impl App {
                     };
                     split.insert("pane".into(), json!(anchor.0.to_string()));
                 }
+                // The new pane runs the configured shell. Refuse arguments it
+                // cannot pass before a pane appears.
+                let shell = crate::platform::resolve_shell(&self.config.shell);
+                if let Err(message) = agent_launch_line(kind, &args, &shell) {
+                    fail("invalid_request", message);
+                    return;
+                }
                 split.insert("focus".into(), json!(false));
                 if let Some(direction) = p.get("direction") {
                     split.insert("direction".into(), direction.clone());
@@ -421,8 +428,8 @@ impl App {
             return;
         };
         let shell = target.command.clone();
-        let mut command = match shell_word(kind, &shell) {
-            Ok(word) => word,
+        let command = match agent_launch_line(kind, &args, &shell) {
+            Ok(line) => line,
             Err(message) => {
                 if created {
                     self.close_pane(pane);
@@ -431,20 +438,6 @@ impl App {
                 return;
             }
         };
-        for arg in args {
-            command.push(' ');
-            let word = match shell_word(&arg, &shell) {
-                Ok(word) => word,
-                Err(message) => {
-                    if created {
-                        self.close_pane(pane);
-                    }
-                    fail("invalid_request", message);
-                    return;
-                }
-            };
-            command.push_str(&word);
-        }
         let program_status_boundary = target.program_status_revision();
         if let Err(message) = target.try_submit_text(&command) {
             if created {

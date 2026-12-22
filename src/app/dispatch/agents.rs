@@ -128,8 +128,19 @@ impl App {
                     ))
                 }
             };
+            let axis = match p.get("direction") {
+                None | Some(Value::Null) => Axis::Col,
+                Some(Value::String(dir)) if dir == "right" => Axis::Col,
+                Some(Value::String(dir)) if dir == "down" || dir == "stack" => Axis::Row,
+                Some(_) => {
+                    return Err((
+                        "invalid_request".to_string(),
+                        "direction must be right or down".to_string(),
+                    ))
+                }
+            };
             let forked = self
-                .fork_agent_pane(pane, focus)
+                .fork_agent_pane(pane, axis, focus)
                 .map_err(agent_fork_error)?;
             if let Some(alias) = name {
                 self.set_agent_name(forked.pane, Some(alias));

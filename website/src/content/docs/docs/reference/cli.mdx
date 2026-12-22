@@ -92,7 +92,7 @@ panes / agents:
   pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
-  pane move [<id>] (--tab <n> | --new-tab)  move a pane within its workspace
+  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)   move a pane within its workspace
   pane run [<id>] <cmd...>   run a command in a pane
   pane send [<id>] <text>    paste text into a pane
   pane read [<id>]           print a pane's recent output
@@ -103,7 +103,7 @@ panes / agents:
   agent list                 list every agent across all workspaces/tabs
   agent start <name> --kind <k> [--pane <id> | --anchor <id>] [--auto|--right|--down] [--timeout <s>] [-- <args>]
                              spawn beside an anchor or reuse a pane, wait until ready, name it
-  agent fork <target> [--name <alias>] [--no-focus]
+  agent fork <target> [--right|--down] [--name <alias>] [--no-focus]
                              fork a supported agent's session into a sibling pane
   agent name <name>          alias the current agent, same as pane name (--clear to drop)
   agent prompt <target> <text> [--terminal-id ID] [--strict] [--wait] [--until STATE] [--timeout <s>]

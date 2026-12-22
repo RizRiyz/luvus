@@ -398,8 +398,10 @@ inherits the source conversation but receives its own new session:
 
 ```sh
 luvus agent get <target>
-luvus agent fork <target> [--name <alias>] [--no-focus]
+luvus agent fork <target> [--right|--down] [--name <alias>] [--no-focus]
 ```
+
+The fork opens to the right of the source by default; `--down` stacks it below.
 
 Native forks currently support Claude, Grok, Codex, Kilo Code, Pi, and OMP. Report
 `unsupported_agent`, `session_unknown`, or `spawn_failed` exactly when returned.
@@ -418,12 +420,17 @@ After a lost response, inspect the layout before retrying: this toggle is not
 idempotent, and transposing twice restores the original.
 
 Move an existing pane only after resolving its id and listing the destination
-tabs in that pane's workspace. Tab numbers are 1-based:
+tabs or panes in that pane's workspace. Tab numbers are 1-based:
 
 ```sh
 luvus pane move <pane-id> --tab <tab-number>
 luvus pane move <pane-id> --new-tab
+luvus pane move <pane-id> --beside <target-pane-id>
+luvus pane move <pane-id> --below <target-pane-id>
 ```
+
+`--beside` and `--below` split the target pane, which must be another pane in
+the same workspace (any tab).
 
 Reorder tabs in the active workspace only after `luvus tab list` confirms the
 source and final positions:

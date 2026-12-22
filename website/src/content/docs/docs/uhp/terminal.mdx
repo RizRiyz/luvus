@@ -162,8 +162,10 @@ OSC 7501 reports arrive.
 Status emitted by the shell itself
 with no child process is treated the same way. This needs a working process
 scan, so a pane whose root is not a shell (an SSH session, or a program launched
-directly) still relies on explicit clears, prompt markers, or exit. No heartbeat
-or new process polling is added.
+directly) still relies on explicit clears, prompt markers, or exit. A server
+with no attached client still runs this cleanup: output from a pane holding
+current records, such as the prompt after the program exits, requests the same
+throttled scan. No heartbeat or new process polling is added.
 
 OSC 7501 follows the existing asymmetric state debounce: `working` and
 `blocked` publish immediately; a quiet `idle` or `done` candidate must remain

@@ -148,7 +148,7 @@ panes / agents:
   pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
-  pane move [<id>] (--tab <n> | --new-tab)  move a pane within its workspace
+  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)   move a pane within its workspace
   pane run [<id>] <cmd...>   run a command in a pane
   pane send [<id>] <text>    paste text into a pane
   pane read [<id>]           print a pane's recent output
@@ -159,7 +159,7 @@ panes / agents:
   agent list                 list every agent across all workspaces/tabs
   agent start <name> --kind <k> [--pane <id> | --anchor <id>] [--auto|--right|--down] [--timeout <s>] [-- <args>]
                              spawn beside an anchor or reuse a pane, wait until ready, name it
-  agent fork <target> [--name <alias>] [--no-focus]
+  agent fork <target> [--right|--down] [--name <alias>] [--no-focus]
                              fork a supported agent's session into a sibling pane
   agent name <name>          alias the current agent, same as pane name (--clear to drop)
   agent prompt <target> <text> [--terminal-id ID] [--strict] [--wait] [--until STATE] [--timeout <s>]
@@ -1601,9 +1601,11 @@ fn doctor(context: crate::i18n::cli::Context) -> i32 {
     ];
 
     let mut missing_git = false;
+    let mut have_ssh = false;
     for (name, cmd, arg, unlocks, required, hint) in tools {
         match probe(cmd, arg) {
             Some(ver) => {
+                have_ssh |= name == "ssh";
                 // Trim noisy version banners (e.g. curl's) to keep it scannable.
                 let short: String = ver.chars().take(26).collect();
                 println!("  ✓ {name:<6}{short:<28}{unlocks}");
@@ -1622,6 +1624,38 @@ fn doctor(context: crate::i18n::cli::Context) -> i32 {
                     context.text("not found")
                 );
                 println!("           ↳ {hint}");
+            }
+        }
+    }
+
+    // Saved machines use the system OpenSSH unchanged, so post-quantum key
+    // exchange is available exactly when this client (and the remote) offer it.
+    // `ssh -Q kex` only lists local algorithms; it never connects.
+    if have_ssh {
+        let kex = Command::new("ssh")
+            .args(["-Q", "kex"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        match ssh_post_quantum_kex(&kex) {
+            Some(algorithm) => println!(
+                "  ✓ ssh-pq  {}",
+                context.render(
+                    "post-quantum key exchange available: {algorithm} (actual use depends on both hosts' SSH settings)",
+                    &[("algorithm", algorithm)],
+                )
+            ),
+            None => {
+                println!(
+                    "  ! ssh-pq  {}",
+                    context.text("no post-quantum key exchange in this ssh · optional")
+                );
+                println!(
+                    "           ↳ {}",
+                    context.text("upgrade OpenSSH to 9.9+ here and on remote hosts for ML-KEM")
+                );
             }
         }
     }
@@ -1678,6 +1712,20 @@ fn doctor(context: crate::i18n::cli::Context) -> i32 {
         println!("{}", context.text("All set — you're good to go. ✓"));
     }
     0
+}
+
+/// The strongest post-quantum hybrid key exchange in `ssh -Q kex` output.
+/// ML-KEM (OpenSSH 9.9+, the default from 10.0) wins over the older
+/// Streamlined NTRU Prime hybrid (OpenSSH 9.0+).
+fn ssh_post_quantum_kex(kex_list: &str) -> Option<&'static str> {
+    const PREFERRED: [&str; 3] = [
+        "mlkem768x25519-sha256",
+        "sntrup761x25519-sha512",
+        "sntrup761x25519-sha512@openssh.com",
+    ];
+    PREFERRED
+        .into_iter()
+        .find(|wanted| kex_list.lines().any(|line| line.trim() == *wanted))
 }
 
 enum KeyProto {
@@ -2806,7 +2854,8 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
         ("agent", "sessions") => ("agent.sessions".into(), json!({})),
         ("agent", "resume") => ("agent.resume".into(), one("session_id", arg0())),
         ("agent", "fork") => {
-            let usage = "usage: luvus agent fork <target> [--name <alias>] [--no-focus]";
+            let usage =
+                "usage: luvus agent fork <target> [--right|--down] [--name <alias>] [--no-focus]";
             let target = rest
                 .first()
                 .filter(|v| !v.starts_with("--"))
@@ -2814,9 +2863,17 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
                 .clone();
             let mut name: Option<String> = None;
             let mut no_focus = false;
+            let mut direction: Option<&'static str> = None;
             let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    flag @ ("--right" | "--down") => {
+                        if direction.is_some() {
+                            return Err(anyhow!("pass only one of --right or --down"));
+                        }
+                        direction = Some(if flag == "--down" { "down" } else { "right" });
+                        i += 1;
+                    }
                     "--name" => {
                         let alias = rest
                             .get(i + 1)
@@ -2850,6 +2907,9 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
             }
             if no_focus {
                 obj.insert("focus".to_string(), json!(false));
+            }
+            if let Some(direction) = direction {
+                obj.insert("direction".to_string(), json!(direction));
             }
             ("agent.fork".into(), Value::Object(obj))
         }
@@ -3438,13 +3498,26 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
         }
         ("pane", "focus") => ("pane.focus".into(), with_pane(serde_json::Map::new())),
         ("pane", "move") => {
-            let usage = "usage: luvus pane move [<id>] (--tab <n> | --new-tab)";
+            let usage = "usage: luvus pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)";
             let mut pane_id: Option<String> = None;
             let mut tab: Option<String> = None;
             let mut new_tab = false;
+            let mut anchor: Option<(&'static str, String)> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    flag @ ("--beside" | "--below") => {
+                        let raw = rest
+                            .get(i + 1)
+                            .filter(|v| v.parse::<u32>().is_ok())
+                            .ok_or_else(|| anyhow!("{flag} needs a numeric pane id"))?;
+                        if anchor.is_some() {
+                            return Err(anyhow!("pass only one of --beside or --below"));
+                        }
+                        let direction = if flag == "--below" { "down" } else { "right" };
+                        anchor = Some((direction, raw.clone()));
+                        i += 2;
+                    }
                     "--tab" => {
                         let raw = rest
                             .get(i + 1)
@@ -3475,13 +3548,18 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
                     }
                 }
             }
-            if new_tab == tab.is_some() {
+            if usize::from(new_tab) + usize::from(tab.is_some()) + usize::from(anchor.is_some())
+                != 1
+            {
                 return Err(anyhow!(
-                    "pass exactly one destination: --tab <n> or --new-tab"
+                    "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, or --below <pane>"
                 ));
             }
             let mut obj = serde_json::Map::new();
-            if new_tab {
+            if let Some((direction, target)) = anchor {
+                obj.insert("target_pane".to_string(), json!(target));
+                obj.insert("direction".to_string(), json!(direction));
+            } else if new_tab {
                 obj.insert("new_tab".to_string(), json!(true));
             } else {
                 let raw = tab.unwrap();
@@ -5388,7 +5466,48 @@ mod tests {
             "luvus agent fork 7 --name",
             "luvus agent fork 7 --name one --name two",
             "luvus agent fork 7 --no-focus --no-focus",
-            "luvus agent fork 7 --down",
+            "luvus agent fork 7 --down --right",
+            "luvus agent fork 7 --down --down",
+            "luvus agent fork 7 --auto",
+        ] {
+            assert!(parse(&argv(bad)).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn maps_agent_fork_direction() {
+        let (method, params) = parse(&argv("luvus agent fork 7 --down")).unwrap();
+        assert_eq!(method, "agent.fork");
+        assert_eq!(params, json!({"target": "7", "direction": "down"}));
+        let (_, params) = parse(&argv(
+            "luvus agent fork reviewer --right --name twin --no-focus",
+        ))
+        .unwrap();
+        assert_eq!(
+            params,
+            json!({"target": "reviewer", "direction": "right", "name": "twin", "focus": false})
+        );
+    }
+
+    #[test]
+    fn maps_pane_move_beside_and_below_another_pane() {
+        let (method, params) = parse(&argv("luvus pane move 4 --below 2")).unwrap();
+        assert_eq!(method, "pane.move");
+        assert_eq!(
+            params,
+            json!({"pane": "4", "target_pane": "2", "direction": "down"})
+        );
+        let (_, params) = parse(&argv("luvus pane move 4 --beside 2")).unwrap();
+        assert_eq!(
+            params,
+            json!({"pane": "4", "target_pane": "2", "direction": "right"})
+        );
+        for bad in [
+            "luvus pane move 4 --below",
+            "luvus pane move 4 --below two",
+            "luvus pane move 4 --below 2 --beside 3",
+            "luvus pane move 4 --below 2 --tab 1",
+            "luvus pane move 4 --beside 2 --new-tab",
         ] {
             assert!(parse(&argv(bad)).is_err(), "{bad} must be rejected");
         }
@@ -6467,6 +6586,52 @@ mod tests {
         let (detail, action) = unsupported_key_guidance(false, false);
         assert!(detail.contains("only the modified-Enter shortcut is affected"));
         assert!(action.contains("Alt/Option+Enter"));
+    }
+
+    #[test]
+    fn doctor_prefers_ml_kem_and_recognizes_older_post_quantum_ssh() {
+        // OpenSSH 9.9+ lists both hybrids; ML-KEM is the one to report.
+        let modern = "curve25519-sha256\nsntrup761x25519-sha512\nsntrup761x25519-sha512@openssh.com\nmlkem768x25519-sha256\n";
+        assert_eq!(ssh_post_quantum_kex(modern), Some("mlkem768x25519-sha256"));
+        // OpenSSH 9.0-9.8 has only Streamlined NTRU Prime, under either name.
+        assert_eq!(
+            ssh_post_quantum_kex("curve25519-sha256\nsntrup761x25519-sha512@openssh.com\n"),
+            Some("sntrup761x25519-sha512@openssh.com")
+        );
+        assert_eq!(
+            ssh_post_quantum_kex("sntrup761x25519-sha512\r\n"),
+            Some("sntrup761x25519-sha512")
+        );
+        // Classical-only lists, an older ssh without `-Q`, and lookalike names
+        // must not be reported as post-quantum.
+        assert_eq!(
+            ssh_post_quantum_kex("curve25519-sha256\necdh-sha2-nistp256\n"),
+            None
+        );
+        assert_eq!(ssh_post_quantum_kex(""), None);
+        assert_eq!(ssh_post_quantum_kex("mlkem768x25519-sha256-draft"), None);
+    }
+
+    #[test]
+    fn doctor_post_quantum_lines_localize_in_every_language() {
+        use crate::i18n::cli::{text, Language};
+        for code in ["en", "es", "pt", "fr", "de", "id", "zh", "ja", "ko"] {
+            let language = Language::from_code(code);
+            let available = text(
+                "post-quantum key exchange available: {algorithm} (actual use depends on both hosts' SSH settings)",
+                language,
+            );
+            assert!(available.contains("{algorithm}"), "{code}: {available}");
+            text(
+                "no post-quantum key exchange in this ssh · optional",
+                language,
+            );
+            assert!(text(
+                "upgrade OpenSSH to 9.9+ here and on remote hosts for ML-KEM",
+                language
+            )
+            .contains("ML-KEM"));
+        }
     }
 
     // The docs site's CLI reference (website/…/reference/cli.mdx) carries the
