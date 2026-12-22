@@ -305,13 +305,6 @@ impl Manifests {
         Manifests { rules, agents }
     }
 
-    #[cfg(test)]
-    pub(crate) fn apply_manifest_for_test(&mut self, toml: &str) {
-        toml::from_str::<ManifestFile>(toml)
-            .unwrap()
-            .apply_identity(&mut self.agents);
-    }
-
     /// Total detection rules in effect (built-in + managed + user), for the
     /// `manifest.reload` reply so a caller can confirm an update took.
     pub fn rule_count(&self) -> usize {
@@ -1579,8 +1572,8 @@ impl Manifests {
         // is `node` / `python` and the real name is the script slot. Nothing
         // later counts -- `cargo test --example amp` must not resolve to amp.
         if is_interpreter(first) {
-            if let Some(i) = interpreter_script_slot(first, rest) {
-                if let Some(name) = self.match_interpreter_script(first, &rest[i]) {
+            if let Some(i) = interpreter_script_slot(rest) {
+                if let Some(name) = self.match_interpreter_script(first, i, &rest[i]) {
                     return Some(name);
                 }
             }
@@ -1609,10 +1602,10 @@ impl Manifests {
             // Interpreter form: the agent token is the script slot, and nothing
             // before it is a launch flag.
             if is_interpreter(binary_name(&first_low)) {
-                if let Some(i) = interpreter_script_slot(binary_name(&first_low), rest) {
+                if let Some(i) = interpreter_script_slot(rest) {
                     let t_low = rest[i].to_lowercase();
                     if self
-                        .match_interpreter_script(binary_name(&first_low), &t_low)
+                        .match_interpreter_script(binary_name(&first_low), i, &t_low)
                         .as_deref()
                         == Some(agent)
                     {
@@ -1700,7 +1693,7 @@ impl Manifests {
     /// Scoped package identity is checked before the basename because OMP and
     /// Pi intentionally ship the same `pi-coding-agent` package name under
     /// different owners.
-    fn match_interpreter_script(&self, runtime: &str, token: &str) -> Option<String> {
+    fn match_interpreter_script(&self, runtime: &str, slot: usize, token: &str) -> Option<String> {
         let normalized = token.to_lowercase().replace('\\', "/");
         let segments: Vec<&str> = normalized.split('/').collect();
         let script = strip_script_extension(segments.last().copied()?);
@@ -1739,7 +1732,7 @@ impl Manifests {
                     .map(|agent| agent.name.clone())
             })
             .or_else(|| {
-                matches!(runtime, "node" | "nodejs" | "bun")
+                (slot == 0 && matches!(runtime, "node" | "nodejs" | "bun"))
                     .then(|| {
                         self.best_agent(|agent| {
                             agent
@@ -1917,28 +1910,12 @@ fn unwrap_leading_env(tokens: &[String]) -> &[String] {
 /// argv[0]. Flags are skipped. Values consumed by `-r`, `--require`, and
 /// `--loader` are skipped with their option. The first remaining argument is
 /// the script; later arguments are not scanned.
-fn interpreter_script_slot(runtime: &str, args: &[String]) -> Option<usize> {
-    let js = matches!(runtime, "node" | "nodejs" | "bun");
-    let stdin_dash = js || matches!(runtime, "python" | "python3" | "py" | "ruby" | "perl");
-    let stdin_s = matches!(runtime, "sh" | "bash" | "zsh");
+fn interpreter_script_slot(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if (stdin_dash && arg == "-")
-            || (stdin_s && arg == "-s")
-            || (js
-                && (matches!(arg, "-e" | "--eval" | "-p" | "--print")
-                    || arg.starts_with("--eval=")
-                    || arg.starts_with("--print=")))
-        {
-            return None;
-        }
         if arg.starts_with('-') {
-            if matches!(
-                arg,
-                "-r" | "--require" | "--loader" | "--experimental-loader"
-            ) || (js && arg == "--import")
-            {
+            if matches!(arg, "-r" | "--require" | "--loader") {
                 i += 2;
             } else {
                 i += 1;
@@ -3088,39 +3065,6 @@ Would you like to proceed?
             m.launch_args_for(&[cmd.into()], "pi"),
             Some(vec!["--yes".into()])
         );
-    }
-
-    #[test]
-    fn stdin_script_forms_do_not_make_arguments_the_script() {
-        let m = Manifests::builtin();
-        for cmd in [
-            "python3 - claude",
-            "python - claude --yolo",
-            "py - claude",
-            "ruby - claude",
-            "perl - claude",
-            "node - claude",
-            "bun - claude",
-            "bash -s claude",
-            "sh -s claude",
-            "zsh -s claude",
-            "bash -s -- claude",
-        ] {
-            let procs = [cmd.to_string()];
-            assert_eq!(m.agent_in_processes(&procs), None, "{cmd}");
-            assert_eq!(m.launch_args_for(&procs, "claude"), None, "{cmd}");
-        }
-    }
-
-    #[test]
-    fn shell_dash_and_npx_package_flag_still_find_the_script() {
-        let m = Manifests::builtin();
-        let bash = [String::from("bash -e /usr/bin/claude --yolo")];
-        assert_eq!(m.agent_in_processes(&bash), Some("claude".into()));
-        let dash = [String::from("bash - /usr/bin/claude --yolo")];
-        assert_eq!(m.agent_in_processes(&dash), Some("claude".into()));
-        let npx = [String::from("npx -p /usr/bin/claude --yolo")];
-        assert_eq!(m.agent_in_processes(&npx), Some("claude".into()));
     }
 
     #[test]

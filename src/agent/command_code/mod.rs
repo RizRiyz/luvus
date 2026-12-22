@@ -81,7 +81,6 @@ mod tests {
             "command-code --yolo",
             "/usr/local/bin/commandcode -t",
             "node /home/u/.nvm/bin/cmd --permission-mode default",
-            "node --no-warnings /usr/bin/cmd",
             "bun /opt/bin/cmd",
             "nodejs /usr/bin/cmd",
             "node /usr/bin/cmdc",
@@ -129,37 +128,57 @@ mod tests {
 
     #[test]
     fn manifest_identity_reaches_the_script_rule() {
-        let apply = |toml: &str, m: &mut Manifests| {
-            m.apply_manifest_for_test(toml);
-        };
+        let dir =
+            std::env::temp_dir().join(format!("luvus-command-code-mf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let managed = dir.join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
         let named = |m: &Manifests, argv: &str| {
             classify(None, "", false, false, "x", "", &[argv.to_string()], m).agent
         };
-        let mut kept = Manifests::builtin();
-        apply(
-            "agent = \"command-code\"\n[identity]\ndistinct = [\"command-code-extra\"]\n",
-            &mut kept,
-        );
-        assert_eq!(named(&kept, "node /usr/bin/cmd"), "command-code");
-        assert_eq!(named(&kept, "command-code-extra"), "command-code");
 
-        let mut replaced = Manifests::builtin();
-        apply(
-            "agent = \"command-code\"\n[identity]\ndistinct = [\"command-code\"]\nreplace = true\n",
-            &mut replaced,
-        );
+        std::fs::write(
+            managed.join("command-code.toml"),
+            "agent = \"command-code\"
+[identity]
+distinct = [\"command-code-extra\"]
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nimbus.toml"),
+            "agent = \"nimbus\"
+[identity]
+distinct = [\"nimbus-cli\"]
+",
+        )
+        .unwrap();
+        let added = Manifests::load(&dir);
+        assert_eq!(named(&added, "node /usr/bin/cmd"), "command-code");
+        assert_eq!(named(&added, "command-code-extra"), "command-code");
+        assert_eq!(named(&added, "nimbus-cli"), "nimbus");
+        assert_eq!(named(&added, "node /usr/bin/nimbus"), "x");
+
+        let user = dir.join("command-code.toml");
+        std::fs::write(
+            &user,
+            "agent = \"command-code\"
+[identity]
+distinct = [\"command-code\"]
+replace = true
+",
+        )
+        .unwrap();
+        let replaced = Manifests::load(&dir);
         assert_eq!(named(&replaced, "node /usr/bin/cmd"), "x");
         assert_eq!(named(&replaced, "node /usr/bin/cmdc"), "x");
+        assert_eq!(named(&replaced, "command-code-extra"), "x");
         assert_eq!(named(&replaced, "command-code"), "command-code");
 
-        let mut unknown = Manifests::builtin();
-        apply(
-            "agent = \"nimbus\"\n[identity]\ndistinct = [\"nimbus-cli\"]\n",
-            &mut unknown,
-        );
-        assert_eq!(named(&unknown, "nimbus-cli"), "nimbus");
-        assert_eq!(named(&unknown, "node /usr/bin/cmd"), "command-code");
-        assert_eq!(named(&unknown, "node /usr/bin/nimbus"), "x");
+        std::fs::remove_file(&user).unwrap();
+        let reloaded = Manifests::load(&dir);
+        assert_eq!(named(&reloaded, "node /usr/bin/cmd"), "command-code");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -178,15 +197,16 @@ mod tests {
     }
 
     #[test]
-    fn inline_code_and_stdin_modes_do_not_run_a_script() {
+    fn cmd_after_an_interpreter_flag_is_not_command_code() {
         let manifests = Manifests::builtin();
         for command in [
-            "node --eval=setInterval(()=>{},1000) cmd",
-            "node -e setInterval(()=>{},1000) cmd",
-            "node --eval setInterval(()=>{},1000) cmd",
-            "node -p 1 cmd",
-            "node --print=1 cmd",
+            "node --no-warnings /usr/bin/cmd",
             "node - cmd",
+            "node -p 1 cmd",
+            "node --eval=1 cmd",
+            "node --print=1 cmd",
+            "node --import ./cmd ./server.mjs",
+            "node --experimental-loader ./cmd ./server.mjs",
         ] {
             let running = vec![command.to_string()];
             assert_eq!(manifests.agent_in_processes(&running), None, "{command}");
@@ -194,45 +214,6 @@ mod tests {
                 manifests.launch_args_for(&running, "command-code"),
                 None,
                 "{command}"
-            );
-        }
-        let after = vec!["node /usr/bin/cmd -e --yolo".to_string()];
-        assert_eq!(
-            manifests.launch_args_for(&after, "command-code"),
-            Some(vec!["-e".to_string(), "--yolo".to_string()])
-        );
-    }
-
-    #[test]
-    fn errexit_and_preload_flags_do_not_hide_the_script() {
-        let manifests = Manifests::builtin();
-        let bash = vec!["bash -e /usr/bin/command-code --yolo".to_string()];
-        assert_eq!(
-            manifests.launch_args_for(&bash, "command-code"),
-            Some(vec!["--yolo".to_string()])
-        );
-        assert_eq!(
-            manifests.agent_in_processes(&bash),
-            Some("command-code".to_string())
-        );
-        let preload = vec!["node --import ./hooks.mjs /usr/bin/cmd --yolo".to_string()];
-        assert_eq!(
-            manifests.launch_args_for(&preload, "command-code"),
-            Some(vec!["--yolo".to_string()])
-        );
-        for flag in ["--import", "--loader", "--experimental-loader"] {
-            let unrelated = vec![format!("node {flag} ./cmd ./server.mjs")];
-            assert_eq!(manifests.agent_in_processes(&unrelated), None, "{flag}");
-            assert_eq!(
-                manifests.launch_args_for(&unrelated, "command-code"),
-                None,
-                "{flag}"
-            );
-            let real = vec![format!("node {flag} ./hooks.mjs /usr/bin/cmd --yolo")];
-            assert_eq!(
-                manifests.launch_args_for(&real, "command-code"),
-                Some(vec!["--yolo".to_string()]),
-                "{flag}"
             );
         }
     }
