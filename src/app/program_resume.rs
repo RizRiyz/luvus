@@ -423,6 +423,7 @@ impl App {
                 app.resume_jobs.remove(&id);
                 let changed = app.apply_program_resume(id, epoch, root, root_start, resolved);
                 app.collect_program_resume(id);
+                app.resave_released_resume_hint(id);
                 changed
             })
         });
@@ -454,6 +455,24 @@ impl App {
             .collect();
         for id in ids {
             self.collect_program_resume(id);
+            self.resave_released_resume_hint(id);
+        }
+    }
+
+    /// Saves taken while a report was checked or deferred left this pane's
+    /// hint out. Once nothing holds it back, save the retained hint again,
+    /// even when the report itself changed nothing.
+    pub(super) fn resave_released_resume_hint(&mut self, id: PaneId) {
+        if self.omit_resume_hint(id) {
+            return;
+        }
+        let retained = self.panes.get(&id).is_some_and(|pane| {
+            pane.resume()
+                .lock()
+                .is_ok_and(|resume| resume.command().is_some())
+        });
+        if retained {
+            self.session_dirty = true;
         }
     }
 

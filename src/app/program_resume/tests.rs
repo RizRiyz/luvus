@@ -1120,3 +1120,34 @@ fn a_hint_held_for_a_provider_removal_stays_out_of_every_save() {
     app.release_resume_removal_hold();
     assert!(!app.session_dirty);
 }
+
+#[test]
+fn a_hint_left_out_while_its_report_is_checked_is_saved_again() {
+    let _env = resume_env("resume-check-resave");
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    let id = app.layout().focus;
+    install_resume_hint(&mut app, id, "vim", 42);
+    // A save taken while the report is checked leaves the hint out.
+    app.resume_jobs.insert(id, ResumeJob::Observing);
+    assert!(saved_resume_programs(&persist::snapshot(&app)).is_empty());
+    // The check rejects the report without changing the hint: save it again.
+    app.session_dirty = false;
+    app.resume_jobs.remove(&id);
+    app.resave_released_resume_hint(id);
+    assert!(app.session_dirty);
+    assert_eq!(saved_resume_programs(&persist::snapshot(&app)), ["vim"]);
+    // A deferred report that comes to nothing on retry is resaved too.
+    app.resume_jobs.insert(id, ResumeJob::Deferred);
+    assert!(saved_resume_programs(&persist::snapshot(&app)).is_empty());
+    app.session_dirty = false;
+    app.retry_program_resume();
+    assert!(!app.resume_jobs.contains_key(&id));
+    assert!(app.session_dirty);
+    assert_eq!(saved_resume_programs(&persist::snapshot(&app)), ["vim"]);
+    // A pane with no retained command has nothing to save again.
+    let other = PaneId(u32::MAX);
+    app.session_dirty = false;
+    app.resave_released_resume_hint(other);
+    assert!(!app.session_dirty);
+}
