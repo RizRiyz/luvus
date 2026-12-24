@@ -781,18 +781,58 @@ impl App {
             })
     }
 
-    /// The pane's live session title, trimmed, if non-empty. OSC title wins;
-    /// otherwise a module-provided title (`ui.agent_title.push`). Luvus pane
-    /// aliases (`=name`) are never used as a title. The AGENTS sidebar shows
-    /// this in place of the meta line when the "show agent session title"
-    /// setting is on (`config.layout.agent_title`).
+    /// The pane's live session title, trimmed, if non-empty. An authoritative
+    /// OSC 7501 program-status `title` wins over terminal OSC 0/2 (which may
+    /// still hold the parent shell's prompt title), followed by a
+    /// module-provided title (`ui.agent_title.push`). Luvus pane aliases
+    /// (`=name`) are never used as a title. The AGENTS sidebar shows this in
+    /// place of the meta line when the "show agent session title" setting is on
+    /// (`config.layout.agent_title`).
     pub(crate) fn pane_title(&self, pane: PaneId) -> Option<String> {
-        if let Some(title) = self
+        if let Some(title) = self.program_status_title(pane) {
+            return Some(title);
+        }
+        let terminal = self
             .panes
             .get(&pane)
-            .and_then(|p| p.engine.lock().ok().and_then(|e| e.title()))
-            .map(|s| strip_title_icon(&s))
+            .and_then(|p| p.engine.lock().ok().and_then(|e| e.title()));
+        self.pane_title_after_status(pane, terminal.as_deref())
+    }
+
+    /// Same resolution as [`Self::pane_title`], using a terminal title already
+    /// captured under the engine lock with the pending program-status store.
+    pub(crate) fn pane_title_with_terminal(
+        &self,
+        pane: PaneId,
+        terminal_title: Option<&str>,
+    ) -> Option<String> {
+        if let Some(title) = self.program_status_title(pane) {
+            return Some(title);
+        }
+        self.pane_title_after_status(pane, terminal_title)
+    }
+
+    fn program_status_title(&self, pane: PaneId) -> Option<String> {
+        self.program_status_has_authority(pane)
+            .then(|| {
+                self.status
+                    .get(&pane)
+                    .and_then(|s| s.program_status.as_ref())
+                    .and_then(|store| store.effective_title())
+            })
+            .flatten()
+            .map(|s| strip_title_icon(&crate::terminal::program_status::display_message(s)))
             .filter(|s| !s.is_empty())
+    }
+
+    fn pane_title_after_status(
+        &self,
+        pane: PaneId,
+        terminal_title: Option<&str>,
+    ) -> Option<String> {
+        if let Some(title) = terminal_title
+            .map(strip_title_icon)
+            .filter(|title| !title.is_empty())
         {
             return Some(title);
         }

@@ -17,17 +17,6 @@ one needs you, and close the window without stopping any of them.
 
 **[Website](https://luvus.dev)** · **[Documentation](https://luvus.dev/docs/)** · **[Your first session](https://luvus.dev/docs/getting-started/first-session/)** · **[Releases](https://github.com/RizRiyz/luvus/releases)**
 
-<br />
-
-<sub>Sponsored by</sub>
-
-<a href="https://layerbeat.com">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/layerbeat-white.svg" />
-    <img src="assets/sponsors/layerbeat-black.svg" alt="Layerbeat" width="160" />
-  </picture>
-</a>
-
 </div>
 
 ## Why Luvus

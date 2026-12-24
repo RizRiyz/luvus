@@ -214,6 +214,14 @@ impl Drop for Pane {
     }
 }
 
+/// OSC 7501 store and OSC 0/2 title captured together.
+#[derive(Default)]
+pub(crate) struct HiddenTitleSnapshot {
+    pub pending_status: Option<crate::terminal::program_status::ProgramStatusStore>,
+    pub terminal_title: Option<String>,
+    pub title_generation_changed: bool,
+}
+
 impl Pane {
     /// Spawn an interactive shell pane.
     #[allow(clippy::too_many_arguments)]
@@ -977,15 +985,41 @@ impl Pane {
         }
     }
 
-    /// Coalesce title-only presentation with the existing PTY output wake.
-    pub(crate) fn take_title_change(&self) -> bool {
-        let Ok(engine) = self.engine.lock() else {
-            return false;
+    /// Take OSC 7501 and its OSC 0/2 fallback under the same lock as advance().
+    /// Detection must resolve the title even when only agent identity changed.
+    pub(crate) fn take_title_snapshot(
+        &self,
+        observe_title: bool,
+        force: bool,
+    ) -> HiddenTitleSnapshot {
+        if !observe_title && !self.input_tx.program_status_pending() {
+            return HiddenTitleSnapshot::default();
+        }
+        let Ok(mut engine) = self.engine.lock() else {
+            return HiddenTitleSnapshot::default();
         };
-        let generation = engine.title_generation();
-        self.observed_title_generation
-            .swap(generation, Ordering::AcqRel)
-            != generation
+        let pending_status = if self.input_tx.program_status_pending() {
+            engine.take_pending_program_status()
+        } else {
+            None
+        };
+        let title_generation_changed = observe_title && {
+            let generation = engine.title_generation();
+            self.observed_title_generation
+                .swap(generation, Ordering::AcqRel)
+                != generation
+        };
+        let terminal_title =
+            if observe_title && (force || title_generation_changed || pending_status.is_some()) {
+                engine.title()
+            } else {
+                None
+            };
+        HiddenTitleSnapshot {
+            pending_status,
+            terminal_title,
+            title_generation_changed,
+        }
     }
 
     /// Record `title` as the session title announced to event subscribers.

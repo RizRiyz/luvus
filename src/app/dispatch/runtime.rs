@@ -138,7 +138,7 @@ impl App {
 
     /// Retained results still label an idle shell, but cannot override a
     /// replacement agent that has no fresh reports of its own.
-    pub(super) fn program_status_has_authority(&self, id: PaneId) -> bool {
+    pub(crate) fn program_status_has_authority(&self, id: PaneId) -> bool {
         self.status.get(&id).is_some_and(|status| {
             status.program_status.as_ref().is_some_and(|store| {
                 store.has_current_reports()
@@ -785,6 +785,7 @@ impl App {
         // the active tab. Hidden PTY bytes do not schedule presentation, so the
         // detector must explicitly surface this metadata-only invalidation.
         let mut presentation_metadata_changed = false;
+        let mut title_check_panes: Vec<PaneId> = Vec::new();
         let mut expired_reports: Vec<(PaneId, String)> = Vec::new();
         for id in ids {
             self.detection_panes_considered = self.detection_panes_considered.saturating_add(1);
@@ -804,9 +805,11 @@ impl App {
             let Some(pane) = self.panes.get(&id) else {
                 continue;
             };
+            let mut program_status_changed_this_pane = false;
             if let Some(status) = self.status.get_mut(&id) {
-                presentation_metadata_changed |=
+                program_status_changed_this_pane =
                     std::mem::take(&mut status.program_status_presentation_changed);
+                presentation_metadata_changed |= program_status_changed_this_pane;
                 if status
                     .agent_report
                     .as_ref()
@@ -823,15 +826,17 @@ impl App {
                 .get(&id)
                 .and_then(|status| status.agent_report.clone());
             let program_status_authority = self.program_status_has_authority(id);
+            let mut done_acknowledged = false;
             if clients_attached && id == focus && report.is_none() && program_status_authority {
                 if let Some(store) = self
                     .status
                     .get_mut(&id)
                     .and_then(|status| status.program_status.as_mut())
                 {
-                    store.acknowledge_done();
+                    done_acknowledged = store.acknowledge_done();
                 }
             }
+            presentation_metadata_changed |= done_acknowledged;
             let program_status = self
                 .status
                 .get(&id)
@@ -1039,6 +1044,8 @@ impl App {
                 ),
             };
 
+            let process_has_known_agent = self.manifests.agent_in_processes(running).is_some();
+
             if let Some(s) = self.status.get_mut(&id) {
                 if program_status.is_some()
                     && det.identity_source == "process_tree"
@@ -1086,6 +1093,12 @@ impl App {
                     } else {
                         detect::PromptEvidence::Unknown
                     };
+                    let authority_changed = s.program_status_authority != program_status_authority;
+                    s.program_status_authority = program_status_authority;
+                    presentation_metadata_changed |= authority_changed;
+                    if program_status_changed_this_pane || done_acknowledged || authority_changed {
+                        title_check_panes.push(id);
+                    }
                     continue;
                 }
                 s.last_resize = None;
@@ -1149,6 +1162,22 @@ impl App {
                     if crate::agent::is_resumable(&s.agent) {
                         agent_appeared = true;
                     }
+                }
+                let authority_after = s.program_status.as_ref().is_some_and(|store| {
+                    store.has_current_reports()
+                        || (!self.manifests.is_agent(&s.agent)
+                            && s.agent_session.is_none()
+                            && !process_has_known_agent)
+                });
+                let authority_changed = s.program_status_authority != authority_after;
+                s.program_status_authority = authority_after;
+                presentation_metadata_changed |= authority_changed;
+                if agent_changed
+                    || program_status_changed_this_pane
+                    || done_acknowledged
+                    || authority_changed
+                {
+                    title_check_panes.push(id);
                 }
                 // The state the raw reading wants right now.
                 let desired = if !program_authority && s.done && det.state == State::Idle {
@@ -1220,6 +1249,11 @@ impl App {
                     }
                 }
             }
+        }
+        for id in title_check_panes {
+            // A queued status wake may now find its snapshot already consumed.
+            let title_changed = self.publish_agent_session_title_if_changed(id);
+            presentation_metadata_changed |= self.config.layout.agent_title && title_changed;
         }
         if agent_appeared {
             self.session_dirty = true;

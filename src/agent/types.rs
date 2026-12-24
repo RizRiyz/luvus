@@ -6,6 +6,10 @@ use super::SessionInfo;
 
 pub(crate) type BinaryMatcher = fn(&str) -> bool;
 
+/// Index of the identifying token (binary or script) in a lowercased argv,
+/// used by adapters whose launcher execs a differently named executable.
+pub(crate) type ArgvScript = fn(&[String]) -> Option<usize>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct IdentityDescriptor {
     pub distinct: &'static [&'static str],

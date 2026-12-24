@@ -562,21 +562,18 @@ pub fn run() -> Result<()> {
                 },
             }
         };
-        if let Some(ev) = received {
+        if received.is_some() {
             LOOP_EVENT_WAKES.fetch_add(1, Ordering::Relaxed);
-            let source = event_render_source(&app, &ev);
-            let changed = apply(
-                ev,
-                &mut app,
-                &mut clients,
-                &mut foreground,
-                &mut interactive_size,
-                &mut next_activity,
-            );
-            record_event_render_request(source, changed, &mut render_request);
         }
-        while let Ok(ev) = rx.try_recv() {
-            let source = event_render_source(&app, &ev);
+        for ev in received.into_iter().chain(rx.try_iter()) {
+            if let AppEvent::PtyData(id) = ev {
+                if !app.workspaces.is_empty() {
+                    let source = apply_pty_data(&mut app, id);
+                    record_event_render_request(source, true, &mut render_request);
+                }
+                continue;
+            }
+            let source = event_render_source(&ev);
             let changed = apply(
                 ev,
                 &mut app,
@@ -1423,13 +1420,21 @@ enum EventRenderSource {
     Cause(RenderCause),
 }
 
-fn event_render_source(app: &App, event: &AppEvent) -> EventRenderSource {
+fn apply_pty_data(app: &mut App, id: crate::ids::PaneId) -> EventRenderSource {
+    let sync = app.handle_pty_data(id);
+    if app.config.layout.agent_title && (sync.displayed_title_changed || sync.presentation_changed)
+    {
+        EventRenderSource::Cause(RenderCause::Metadata)
+    } else if app.pane_is_visible(id) {
+        EventRenderSource::VisiblePty
+    } else {
+        EventRenderSource::HiddenPty
+    }
+}
+
+fn event_render_source(event: &AppEvent) -> EventRenderSource {
     match event {
-        AppEvent::PtyData(id) if app.pane_is_visible(*id) => EventRenderSource::VisiblePty,
-        AppEvent::PtyData(id) if app.hidden_title_changed(*id) => {
-            EventRenderSource::Cause(RenderCause::Metadata)
-        }
-        AppEvent::PtyData(_) => EventRenderSource::HiddenPty,
+        AppEvent::ProgramStatusChanged(_) => EventRenderSource::Cause(RenderCause::Metadata),
         AppEvent::ClientConnected { .. }
         | AppEvent::ClientInput {
             input: ClientInput::Resize { .. },
@@ -5102,7 +5107,7 @@ mod tests {
         app.config.layout.agent_title = true;
 
         engine.lock().unwrap().advance(b"\x1b]2;reviewing\x07");
-        let source = super::event_render_source(&app, &AppEvent::PtyData(hidden));
+        let source = super::apply_pty_data(&mut app, hidden);
         let mut request = RenderRequest::default();
         record_event_render_request(source, true, &mut request);
         assert!(request.needs_render());
@@ -5115,7 +5120,7 @@ mod tests {
             .unwrap()
             .advance(b"ordinary output\x1b]2;reviewing\x07");
         assert!(matches!(
-            super::event_render_source(&app, &AppEvent::PtyData(hidden)),
+            super::apply_pty_data(&mut app, hidden),
             EventRenderSource::HiddenPty
         ));
 
@@ -5125,6 +5130,122 @@ mod tests {
         assert!(app.rearm_pty_notify_by_visibility().2);
         app.panes[&hidden].mark_data_pending_for_test();
         assert!(!app.rearm_pty_notify_by_visibility().2);
+    }
+
+    #[test]
+    fn hidden_pane_applies_pending_osc7501_before_osc2_title_publication() {
+        let _env = crate::persist::test_env("hidden-agent-osc7501-order");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        let hidden = app.layout().focus;
+        app.status.get_mut(&hidden).unwrap().agent = "antigravity".into();
+        let engine = app.panes[&hidden].engine.clone();
+        app.dispatch("tab.new", &serde_json::json!({})).unwrap();
+        assert!(!app.pane_is_visible(hidden));
+        app.config.layout.agent_title = true;
+        let floor = crate::ipc::api::current_sequence(&app.events);
+
+        // Both an OSC 2 title and an OSC 7501 title ("Authoritative" -> QXV0aG9yaXRhdGl2ZQ==)
+        // arrive in one PtyData wake on a hidden pane.
+        engine.lock().unwrap().advance(
+            b"\x1b]2;stale-osc2\x07\x1b]7501;state=working:app=agy:title=QXV0aG9yaXRhdGl2ZQ==\x07",
+        );
+        let source = super::apply_pty_data(&mut app, hidden);
+        assert!(matches!(
+            source,
+            EventRenderSource::Cause(RenderCause::Metadata)
+        ));
+        // The queued status wake must not publish the same title again.
+        assert!(!app.handle_event(AppEvent::ProgramStatusChanged(hidden)));
+        let events: Vec<_> = crate::ipc::api::replayed_events_after(&app.events, floor)
+            .into_iter()
+            .filter(|event| event["event"] == "agent.title_changed")
+            .collect();
+        assert_eq!(events.len(), 1, "stale OSC 2 title must not be published");
+        assert_eq!(events[0]["data"]["title"], "Authoritative");
+
+        // Same ordering guarantee at the coalesced re-arm boundary
+        // ("Authoritative-2" -> QXV0aG9yaXRhdGl2ZS0y).
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        engine.lock().unwrap().advance(
+            b"\x1b]2;stale-osc2-2\x07\x1b]7501;state=working:app=agy:title=QXV0aG9yaXRhdGl2ZS0y\x07",
+        );
+        app.panes[&hidden].mark_data_pending_for_test();
+        assert!(app.rearm_pty_notify_by_visibility().2);
+        let events: Vec<_> = crate::ipc::api::replayed_events_after(&app.events, floor)
+            .into_iter()
+            .filter(|event| event["event"] == "agent.title_changed")
+            .collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "coalesced re-arm must not publish stale OSC 2 before syncing OSC 7501"
+        );
+        assert_eq!(events[0]["data"]["title"], "Authoritative-2");
+    }
+
+    #[test]
+    fn program_status_wake_redraws_a_hidden_osc2_title_change() {
+        let _env = crate::persist::test_env("hidden-agent-status-title-render");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        let hidden = app.layout().focus;
+        app.status.get_mut(&hidden).unwrap().agent = "antigravity".into();
+        // An integration lease skips detection's terminal-title read, so this
+        // wake cannot rely on a later detection pass to repaint the sidebar.
+        app.status.get_mut(&hidden).unwrap().agent_report = Some(crate::app::AgentReport {
+            source: "test".into(),
+            agent: "antigravity".into(),
+            state: crate::ui::theme::State::Idle,
+            message: None,
+            sequence: 1,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        });
+        let engine = app.panes[&hidden].engine.clone();
+        app.dispatch("tab.new", &serde_json::json!({})).unwrap();
+        assert!(!app.pane_is_visible(hidden));
+        app.config.layout.agent_title = true;
+
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;Alpha\x07\x1b]7501;state=idle:app=agy\x07");
+        assert!(app.handle_event(AppEvent::ProgramStatusChanged(hidden)));
+
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;Beta\x07\x1b]7501;state=idle:app=agy\x07");
+        let source = super::event_render_source(&AppEvent::ProgramStatusChanged(hidden));
+        let changed = app.handle_event(AppEvent::ProgramStatusChanged(hidden));
+        let mut request = RenderRequest::default();
+        record_event_render_request(source, changed, &mut request);
+        assert!(
+            request.needs_render(),
+            "hidden OSC 2 title must request a frame"
+        );
+        let events: Vec<_> = crate::ipc::api::replayed_events_after(&app.events, floor)
+            .into_iter()
+            .filter(|event| event["event"] == "agent.title_changed")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["title"], "Beta");
+        // The generation was consumed above, so the following hidden output
+        // no longer carries a title-render signal of its own.
+        assert!(matches!(
+            super::apply_pty_data(&mut app, hidden),
+            EventRenderSource::HiddenPty
+        ));
+
+        engine
+            .lock()
+            .unwrap()
+            .advance("\x1b]2;\u{2736} Beta\x07\x1b]7501;state=idle:app=agy\x07".as_bytes());
+        assert!(
+            !app.handle_event(AppEvent::ProgramStatusChanged(hidden)),
+            "a spinner frame that keeps the displayed title must not redraw"
+        );
     }
 
     #[test]
