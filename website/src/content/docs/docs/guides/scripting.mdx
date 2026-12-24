@@ -34,6 +34,43 @@ luvus wait output "$id" --match "done" --timeout 300
 Repeat `--status` or separate states with commas when any terminal state should
 unblock the script.
 
+## Restart a program after a crash
+
+A program can tell Luvus how to start it again after a crash or reboot. Print an
+OSC 7577 report signed with `$OSC7577_TOKEN`, which Luvus puts in the environment
+of each new pane:
+
+```python
+import base64, hashlib, os, sys, time
+
+def field(text):
+    return base64.b64encode(text.encode()).decode()
+
+argv = ["my-tool", "--session", "42"]
+body = f"pid={os.getpid()}:time={int(time.time())}"
+body += ":argv=" + ",".join(map(field, argv)) + ":cwd=" + field(os.getcwd())
+token = os.environ["OSC7577_TOKEN"]
+mac = hashlib.sha256(f"{body}:{token}".encode()).hexdigest()
+sys.stdout.write(f"\x1b]7577;{body}:mac={mac}\x07")
+sys.stdout.flush()
+```
+
+- `argv` holds 1 to 64 arguments. The first one is a program name or an absolute
+  path. Luvus passes every argument to the program unchanged.
+- `cwd` is optional and must be an absolute path.
+- Send `clear=1` instead of `argv` and `cwd` to withdraw the command, for example
+  on a normal exit.
+- Luvus ignores a report when the signature is wrong, `time` is more than 60
+  seconds away, `pid` is not a running process of yours in that pane, a value
+  contains a control character such as a line break, or the whole sequence is
+  longer than 8192 bytes.
+
+Send the report from the running program itself. Luvus forgets the command about
+two seconds after that process exits. Only report a command that is safe to run
+again. Any program in the pane can read
+the token and report one. Panes that were already open when you turn
+`session.program_resume` on have no token, so open a new pane.
+
 ## Watching everything
 
 `luvus events` emits newline-delimited JSON for agent status changes, task and
