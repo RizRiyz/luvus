@@ -1,4 +1,6 @@
-use super::types::{AgentDescriptor, DiscoveryOperations, IdentityDescriptor, SessionOperations};
+use super::types::{
+    AgentDescriptor, ArgvScript, DiscoveryOperations, IdentityDescriptor, SessionOperations,
+};
 
 mod integration;
 mod sessions;
@@ -37,3 +39,37 @@ pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
     }),
     integration: Some(integration::OPERATIONS),
 };
+
+/// argv predicate for Antigravity CLI packages that `exec` a binary named
+/// `antigravity` from an `antigravity-cli` install directory (for example,
+/// Homebrew Cask's `.../Caskroom/antigravity-cli/<version>/antigravity`).
+///
+/// Bare `antigravity` stays unmatched so the desktop editor
+/// (`/Applications/Antigravity.app/Contents/MacOS/Antigravity`) is never
+/// claimed as the CLI.
+pub(crate) fn argv_script(id: &str) -> Option<ArgvScript> {
+    (id == NAME).then_some(binary_slot)
+}
+
+fn binary_slot(argv: &[String]) -> Option<usize> {
+    let first = argv.first()?;
+    is_cli_binary_path(first).then_some(0)
+}
+
+fn is_cli_binary_path(token: &str) -> bool {
+    let parts: Vec<&str> = token
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(last) = parts.last().copied() else {
+        return false;
+    };
+    if last.trim_start_matches('-').trim_end_matches(".exe") != "antigravity" {
+        return false;
+    }
+    match parts.as_slice() {
+        [.., "antigravity-cli", _] => true,
+        [.., "antigravity-cli", segment, _] => !segment.starts_with('.'),
+        _ => false,
+    }
+}

@@ -1,5 +1,6 @@
 use super::types::{
-    AgentDescriptor, AutomationLaunch, AutomationOperations, IdentityDescriptor, SessionOperations,
+    AgentDescriptor, ArgvScript, AutomationLaunch, AutomationOperations, IdentityDescriptor,
+    SessionOperations,
 };
 
 pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
@@ -38,9 +39,6 @@ pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
     }),
     integration: None,
 };
-
-/// Index of the install script in a lowercased argv, when this argv is Cursor.
-pub(crate) type ArgvScript = fn(&[String]) -> Option<usize>;
 
 /// argv predicate for Cursor's `agent` wrapper. `None` unless `id` is Cursor.
 ///
