@@ -276,7 +276,8 @@ pub struct DamageSnapshot {
     pub rows: Vec<DamageRow>,
 }
 
-/// Visible rows occupied by Codex's composer, including its blank padding rows.
+/// Visible rows occupied by Codex's composer, including its blank or ruled
+/// padding rows.
 /// Luvus uses this geometry only for the optional theme-aware composer frame;
 /// the terminal engine remains responsible for recognizing the live grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

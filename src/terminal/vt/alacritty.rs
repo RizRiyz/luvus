@@ -416,6 +416,21 @@ impl AlacrittyEngine {
         });
     }
 
+    /// A solid full-width `─` line, as agents draw above and below their input.
+    fn row_is_rail(&self, row: usize) -> bool {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let mut rails = 0;
+        for col in 0..cols {
+            match grid[Line(row as i32)][Column(col)].c {
+                '─' => rails += 1,
+                ' ' | '\0' => {}
+                _ => return false,
+            }
+        }
+        rails >= cols - 2
+    }
+
     fn write_retained_row(&self, index: usize, output: &mut String) -> bool {
         let Ok(index) = i32::try_from(index) else {
             return false;
@@ -779,12 +794,22 @@ impl VtEngine for AlacrittyEngine {
             .rev()
             .find(|&row| row_has_prompt(row))?;
         let top = prompt.checked_sub(1)?;
-        if !row_is_blank(top) || (prompt..=cursor).any(row_is_blank) {
+        // Codex draws rails instead of blank padding rows when it cannot read
+        // the terminal's background colour. Both edges must be the same kind.
+        let ruled = self.row_is_rail(top);
+        let row_is_edge = |row: usize| {
+            if ruled {
+                self.row_is_rail(row)
+            } else {
+                row_is_blank(row)
+            }
+        };
+        if !row_is_edge(top) || (prompt..=cursor).any(|row| row_is_blank(row) || row_is_edge(row)) {
             return None;
         }
 
         let bottom_limit = (cursor + 8).min(rows - 1);
-        let bottom = ((cursor + 1)..=bottom_limit).find(|&row| row_is_blank(row))?;
+        let bottom = ((cursor + 1)..=bottom_limit).find(|&row| row_is_edge(row))?;
         Some(CodexComposerRegion {
             top: top as u16,
             bottom: bottom as u16,
@@ -808,17 +833,6 @@ impl VtEngine for AlacrittyEngine {
 
         // Claude's input is between two solid full-width rails. Its theme
         // picker also has a selected `❯` item, but not this live geometry.
-        let row_is_rail = |row: usize| {
-            let mut rails = 0;
-            for col in 0..cols {
-                match grid[Line(row as i32)][Column(col)].c {
-                    '─' => rails += 1,
-                    ' ' | '\0' => {}
-                    _ => return false,
-                }
-            }
-            rails >= cols - 2
-        };
         let row_has_prompt = |row: usize| {
             (0..cols.min(3)).any(|col| matches!(grid[Line(row as i32)][Column(col)].c, '❯' | '>'))
         };
@@ -827,13 +841,13 @@ impl VtEngine for AlacrittyEngine {
         // followed by Claude's prompt marker. Continue past divider text.
         let Some(top) = (0..cursor)
             .rev()
-            .find(|&top| row_has_prompt(top + 1) && row_is_rail(top))
+            .find(|&top| row_has_prompt(top + 1) && self.row_is_rail(top))
         else {
             return ClaudeComposerEvidence::Absent;
         };
         let prompt = top + 1;
 
-        if !((cursor + 1)..rows).any(row_is_rail) {
+        if !((cursor + 1)..rows).any(|row| self.row_is_rail(row)) {
             return ClaudeComposerEvidence::Absent;
         }
 
@@ -841,7 +855,7 @@ impl VtEngine for AlacrittyEngine {
         // of a stale compact composer or literal divider text inside a current
         // multiline input. Their VT cells are identical, so preserve the
         // ambiguity for a trusted Claude lifecycle event to resolve.
-        if ((prompt + 1)..=cursor).any(row_is_rail) {
+        if ((prompt + 1)..=cursor).any(|row| self.row_is_rail(row)) {
             ClaudeComposerEvidence::Ambiguous
         } else {
             ClaudeComposerEvidence::Ready
@@ -3704,6 +3718,73 @@ mod tests {
         // A prompt-looking transcript line without the padding geometry must
         // not be restyled as the active composer.
         e.advance(b"\x1b[1;1Htranscript\x1b[2;1H");
+        assert_eq!(e.codex_composer_region(), None);
+    }
+
+    /// Rows 17 to 23 of an 80x24 Codex 0.174.0 screen on Windows, where
+    /// ConPTY keeps the background-colour query from reaching Luvus.
+    fn codex_region_for_rows(top: &str, bottom: &str) -> Option<CodexComposerRegion> {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(80, 24, tx, budget_for_rows(80, 2_000));
+        e.advance(
+            format!(
+                "\x1b[18;1H\x1b[2m• \x1b[0mOriented.\
+                 \x1b[20;1H\x1b[38;5;244m{top}\x1b[0m\
+                 \x1b[21;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\
+                 \x1b[22;1H\x1b[38;5;244m{bottom}\x1b[0m\
+                 \x1b[23;1H  mock-model low · D:\\work · Mock session\
+                 \x1b[24;1H  ← for agents · ? for shortcuts\
+                 \x1b[21;3H"
+            )
+            .as_bytes(),
+        );
+        e.codex_composer_region()
+    }
+
+    #[test]
+    fn codex_composer_region_accepts_a_box_drawn_with_rails_or_blank_rows() {
+        let rail = "─".repeat(80);
+        let region = Some(CodexComposerRegion {
+            top: 19,
+            bottom: 21,
+        });
+
+        assert_eq!(codex_region_for_rows(&rail, &rail), region);
+        assert_eq!(codex_region_for_rows("", ""), region);
+    }
+
+    #[test]
+    fn codex_composer_region_rejects_an_unproven_rail() {
+        let rail = "─".repeat(80);
+        let short = "─".repeat(77);
+        let titled = format!("─ Worked for 1m {}", "─".repeat(64));
+
+        for (top, bottom) in [
+            (rail.as_str(), ""),
+            ("", rail.as_str()),
+            (short.as_str(), rail.as_str()),
+            (rail.as_str(), short.as_str()),
+            (titled.as_str(), rail.as_str()),
+            (rail.as_str(), titled.as_str()),
+        ] {
+            assert_eq!(
+                codex_region_for_rows(top, bottom),
+                None,
+                "{top:?} {bottom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_composer_region_rejects_a_cursor_below_its_ruled_box() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
+        let rail = "─".repeat(40);
+        e.advance(
+            format!("{rail}\r\n› old prompt\r\n{rail}\r\nAllow this command?\r\n{rail}\x1b[4;3H")
+                .as_bytes(),
+        );
+
         assert_eq!(e.codex_composer_region(), None);
     }
 
