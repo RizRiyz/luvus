@@ -170,7 +170,7 @@ Keyboard → Keyboard Shortcuts → Input Sources** so `Ctrl+Space` reaches Luvu
 | Cursor | ✓ | resume command | No |
 | Kilo Code | ✓ | exact-ID resume | No |
 | Arc Studio CLI | ✓ | No | No |
-| Gemini · Aider · Amp · Droid · Qwen · Kiro | ✓ | No | No |
+| Gemini · Aider · Amp · Droid · Qwen · Kiro · Command Code | ✓ | No | No |
 
 Live status works without any agent integration. Hooks make state changes
 exact instead of inferred. See [Agents](https://luvus.dev/docs/guides/agents/)
