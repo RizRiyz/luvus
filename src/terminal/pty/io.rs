@@ -45,8 +45,10 @@ pub(super) fn start(
     engine: Arc<Mutex<dyn VtEngine>>,
     app_tx: mpsc::Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
+    resume_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     _cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -58,8 +60,10 @@ pub(super) fn start(
             engine,
             app_tx,
             data_pending,
+            resume_pending,
             content_revision,
             _cancelled,
+            resume,
         )
     }
     #[cfg(windows)]
@@ -71,7 +75,9 @@ pub(super) fn start(
             engine,
             app_tx,
             data_pending,
+            resume_pending,
             content_revision,
+            resume,
         )
     }
 }

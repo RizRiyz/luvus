@@ -546,11 +546,13 @@ impl App {
                         mix_str(hash, report.message.as_deref().unwrap_or(""));
                     }
                     if let Some(store) = &status.program_status {
+                        mix(hash, &[u8::from(self.program_status_has_authority(pane))]);
                         if let Some((state, app_name, message)) = store.effective_projection() {
                             mix(hash, &[state_tag(state)]);
                             mix_str(hash, app_name.unwrap_or(""));
                             mix_str(hash, message.unwrap_or(""));
                         }
+                        mix_str(hash, store.effective_title().unwrap_or(""));
                     }
                     if let Some(pane_state) = self.panes.get(&pane) {
                         let generation = pane_state
@@ -837,6 +839,46 @@ mod tests {
             !app.filtered_agent_targets()
                 .contains(&AgentDockTarget::Live(reporter)),
             "changing the program label must drop the cached row"
+        );
+
+        // Losing program-status authority with an unchanged retained summary must
+        // invalidate the filter cache so the fallback OSC 2 title takes effect.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = crate::terminal::vt::create_engine(
+            crate::terminal::vt::VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            crate::terminal::appearance::PaneAppearance::default(),
+        );
+        engine.lock().unwrap().advance(b"\x1b]2;fallback-osc2\x07");
+        app.panes.get_mut(&beta).unwrap().engine = engine;
+        let mut authority_store = crate::terminal::program_status::ProgramStatusStore::default();
+        authority_store.apply(
+            crate::terminal::program_status::parse_report(
+                b"state=done:id=old:title=bmVlZGxlNzUwMQ==",
+            )
+            .unwrap(),
+        );
+        let boundary = authority_store.revision();
+        authority_store.clear_transient_through(boundary);
+        authority_store
+            .apply(crate::terminal::program_status::parse_report(b"state=idle:id=cur").unwrap());
+        app.sync_program_status(beta, authority_store.clone());
+        commit_agent_query(&mut app, "needle7501");
+        assert!(
+            app.filtered_agent_targets()
+                .contains(&AgentDockTarget::Live(beta)),
+            "authoritative OSC 7501 title matches while current reports exist"
+        );
+        authority_store
+            .apply(crate::terminal::program_status::parse_report(b"state=clear:id=cur").unwrap());
+        app.sync_program_status(beta, authority_store);
+        assert!(
+            !app.filtered_agent_targets()
+                .contains(&AgentDockTarget::Live(beta)),
+            "losing program-status authority must drop the cached OSC 7501 title match"
         );
     }
 

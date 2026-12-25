@@ -2476,7 +2476,11 @@ mod tests {
         app.proc_scan_demand_panes_inflight.insert(pane);
         app.proc_scan_failure_retries = 0;
 
-        assert!(app.handle_event(AppEvent::ProcScanned(None)));
+        assert!(
+            app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                None
+            )))
+        );
         assert_eq!(
             app.automation.active_target_states.get(&definition.id),
             Some(&crate::automation::ActiveTargetState::NeedsRebind)

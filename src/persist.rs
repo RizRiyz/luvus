@@ -42,6 +42,18 @@ impl SessionSnapshot {
         }
         discarded
     }
+
+    fn discard_program_resume(&mut self) {
+        for pane in self
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.tabs)
+            .flat_map(|tab| &mut tab.panes)
+            .map(|(_, pane)| pane)
+        {
+            pane.program_resume = None;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -128,6 +140,9 @@ pub struct PaneSnap {
     /// takes a native session for resume, in this or any later server lifetime.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation_worker: bool,
+    /// OSC 7577 hint. Private to this snapshot; never copied into API frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<crate::terminal::program_resume::PrivateResume>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -476,7 +491,7 @@ fn ensure_private_server_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn ensure_private_dir(dir: &std::path::Path) {
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) {
     let _ = fs::create_dir_all(dir);
     #[cfg(unix)]
     {
@@ -817,7 +832,7 @@ impl SessionCapture {
 
     pub(crate) fn write(self) -> bool {
         let path = self.path.clone();
-        write_snapshot(&self.finish(), &path)
+        write_snapshot(self.finish(), &path)
     }
 }
 
@@ -840,7 +855,13 @@ pub(crate) fn capture_session(app: &App) -> SessionCapture {
                     &status.agent,
                 )
             });
-        if app.manifests.is_agent(&agent) {
+        if app.manifests.is_agent(&agent)
+            && !app.panes.get(id).is_some_and(|pane| {
+                pane.resume()
+                    .lock()
+                    .map_or(true, |resume| resume.hide_process_arguments())
+            })
+        {
             if let Some(args) = app
                 .proc_commands
                 .get(id)
@@ -852,7 +873,7 @@ pub(crate) fn capture_session(app: &App) -> SessionCapture {
         }
     }
     SessionCapture {
-        snapshot: snapshot_layout(app, &evidence.out),
+        snapshot: snapshot_layout(app),
         evidence,
         launch_args,
         path: session_path(),
@@ -864,16 +885,18 @@ pub fn snapshot(app: &App) -> SessionSnapshot {
     capture_session(app).finish()
 }
 
-fn snapshot_layout(
-    app: &App,
-    sessions: &HashMap<PaneId, Option<(String, String)>>,
-) -> SessionSnapshot {
+fn snapshot_layout(app: &App) -> SessionSnapshot {
+    let closing = app.closing_panes();
+    let mut closed_workspace_paths = app.closed_workspace_paths.clone();
     let mut workspaces = Vec::new();
     let active_workspace_id = app.workspaces.get(app.active_ws).map(|ws| ws.id.as_str());
     for ws in &app.workspaces {
         let mut tabs = Vec::new();
         let active_tab_id = ws.tabs.get(ws.active_tab).map(|tab| tab.id.as_str());
         for tab in &ws.tabs {
+            if !closing.is_empty() && tab.layout.leaves().iter().all(|id| closing.contains(id)) {
+                continue;
+            }
             // A git tab (docs/17) has no real panes — record just the flag; it's
             // re-created as the dashboard (and re-fetched) on restore.
             if tab.is_git() {
@@ -922,7 +945,7 @@ fn snapshot_layout(
                 .leaves()
                 .into_iter()
                 .filter_map(|id| {
-                    if app.backend_non_restorable.contains(&id) {
+                    if app.backend_non_restorable.contains(&id) || closing.contains(&id) {
                         return None;
                     }
                     // A file-view leaf (docs/38 FILE-3) is saved by its path and
@@ -983,36 +1006,11 @@ fn snapshot_layout(
                                 diff,
                                 preview,
                                 automation_worker: false,
+                                program_resume: None,
                             },
                         ));
                     }
                     app.panes.get(&id).map(|p| {
-                        // Resolved once for the whole snapshot so no two panes
-                        // can claim the same session (see `resolve_pane_sessions`).
-                        let agent_session = sessions.get(&id).cloned().flatten();
-                        // The flags the agent was launched with, pulled from the
-                        // live process argv the detection scan already captured
-                        // (docs/62). Only for a recognized agent; a plain shell's
-                        // argv never matches, so it stays None.
-                        // Keyed off the agent in `agent_session` -- the one that
-                        // will actually be resumed -- not the one detection
-                        // currently sees. The two can disagree (a hook reports the
-                        // session precisely, while detection reads the screen), and
-                        // taking the detected name would hand one agent's options
-                        // to another agent's resume command. `launch_args_for` then
-                        // returns None when that agent has no command line in the
-                        // pane, so a mismatch yields *no* options rather than the
-                        // wrong ones.
-                        let agent_launch = agent_session
-                            .as_ref()
-                            .map(|(k, _)| k.as_str())
-                            .filter(|k| app.manifests.is_agent(k))
-                            .and_then(|k| {
-                                app.proc_commands
-                                    .get(&id)
-                                    .and_then(|cmds| app.manifests.launch_args_for(cmds, k))
-                            })
-                            .filter(|v| !v.is_empty());
                         // Capture the visible screen only when the user permits
                         // terminal content on disk. The disabled path avoids the
                         // engine lock and ANSI allocation entirely.
@@ -1029,6 +1027,24 @@ fn snapshot_layout(
                             .module_panes
                             .get(&id)
                             .map(|r| (r.module_id.clone(), r.entrypoint.clone()));
+                        // Scheduled workers are not interactive programs. Their
+                        // OSC 7577 hints must not be saved or restored.
+                        let program_resume = if app.config.session.program_resume
+                            && !app.automation_worker_panes.contains(&id)
+                            && !app.omit_resume_hint(id)
+                        {
+                            p.resume().lock().ok().and_then(|mut resume| {
+                                // Observe the queue and the selected command under one lock.
+                                if resume.has_pending() {
+                                    return None;
+                                }
+                                let record = resume.command()?.to_private();
+                                resume.may_be_saved = true;
+                                Some(record)
+                            })
+                        } else {
+                            None
+                        };
                         (
                             id.0,
                             PaneSnap {
@@ -1036,14 +1052,16 @@ fn snapshot_layout(
                                 command: p.command.clone(),
                                 backend_label: app.backend_labels.get(&id).cloned(),
                                 name: app.agent_name_for(id).map(|s| s.to_string()),
-                                agent_session,
-                                agent_launch,
+                                // Filled together by SessionCapture::finish.
+                                agent_session: None,
+                                agent_launch: None,
                                 screen,
                                 module,
                                 file: None,
                                 diff: None,
                                 preview: None,
                                 automation_worker: app.automation_worker_panes.contains(&id),
+                                program_resume,
                             },
                         )
                     })
@@ -1064,6 +1082,15 @@ fn snapshot_layout(
             });
         }
         if tabs.is_empty() {
+            if !closing.is_empty()
+                && ws
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.layout.leaves())
+                    .all(|id| closing.contains(&id))
+            {
+                crate::app::remember_closed_path(&mut closed_workspace_paths, ws.cwd.clone());
+            }
             continue;
         }
         let active_tab = active_tab_id
@@ -1101,7 +1128,7 @@ fn snapshot_layout(
         version: SNAPSHOT_VERSION,
         active_ws,
         workspaces,
-        closed_workspace_paths: app.closed_workspace_paths.clone(),
+        closed_workspace_paths,
     }
 }
 
@@ -1113,10 +1140,16 @@ pub fn save(app: &App) -> bool {
     capture_session(app).write()
 }
 
-fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
+fn write_snapshot(mut snap: SessionSnapshot, path: &std::path::Path) -> bool {
     if snap.workspaces.is_empty() && snap.closed_workspace_paths.is_empty() {
-        if let Err(error) = fs::remove_file(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if !path.parent().is_some_and(sync_session_directory) {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
                 log_persist_failure("persist_clear");
                 return false;
             }
@@ -1135,31 +1168,79 @@ fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
         log_persist_failure("persist_dir");
         return false;
     }
+    // Decide privacy on the opened file before serializing any private data.
+    // The temporary file is created exclusive and empty before any secret
+    // bytes are written. A predictable `session.json.tmp` could already exist
+    // and be readable by someone else.
+    let mut temp = match create_snapshot_temp(dir, true) {
+        Some(temp) => temp,
+        None => {
+            snap.discard_program_resume();
+            match create_snapshot_temp(dir, false) {
+                Some(temp) => temp,
+                None => {
+                    log_persist_failure("persist_create");
+                    return false;
+                }
+            }
+        }
+    };
     let Ok(json) = serde_json::to_string_pretty(&snap) else {
+        abandon_snapshot_temp(temp);
         log_persist_failure("persist_serialize");
         return false;
     };
-    let tmp = path.with_extension("json.tmp");
-    let Ok(mut file) = fs::File::create(&tmp) else {
-        log_persist_failure("persist_create");
-        return false;
-    };
-    if file.write_all(json.as_bytes()).is_err() {
+    if temp.file.write_all(json.as_bytes()).is_err() {
         log_persist_failure("persist_write");
+        abandon_snapshot_temp(temp);
         return false;
     }
-    if file.flush().is_err() {
-        log_persist_failure("persist_flush");
+    // flush() alone leaves the new contents in the OS page cache. The
+    // serial writer must not acknowledge a close before they are durable.
+    if crate::platform::sync_file(&temp.file).is_err() {
+        log_persist_failure("persist_sync");
+        abandon_snapshot_temp(temp);
         return false;
     }
+    if temp.private && !crate::platform::opened_file_is_user_private(&temp.file) {
+        log_persist_failure("persist_mode");
+        abandon_snapshot_temp(temp);
+        return false;
+    }
+    let SnapshotTemp {
+        path: tmp, file, ..
+    } = temp;
+    // Windows creates the temp without sharing. The handle must be closed
+    // before the replace, and before a failed write is deleted.
+    drop(file);
     if crate::platform::atomic_replace_file(&tmp, path).is_err() {
         log_persist_failure("persist_rename");
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if !sync_session_directory(dir) {
         return false;
     }
     crate::logging::event(
         crate::logging::EventKind::PersistSave,
         &[crate::logging::Field::Outcome(crate::logging::Outcome::Ok)],
     );
+    true
+}
+
+// Persist the rename (or unlink), not just the file contents. On Windows
+// atomic_replace_file already uses MOVEFILE_WRITE_THROUGH.
+fn sync_session_directory(dir: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    if fs::File::open(dir)
+        .and_then(|file| crate::platform::sync_file(&file))
+        .is_err()
+    {
+        log_persist_failure("persist_dir_sync");
+        return false;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     true
 }
 
@@ -1174,12 +1255,123 @@ fn log_persist_failure(error_code: &'static str) {
 
 /// Load a saved session, if one exists and parses at a known version.
 pub fn load() -> Option<SessionSnapshot> {
-    let data = fs::read_to_string(session_path()).ok()?;
-    let snap: SessionSnapshot = serde_json::from_str(&data).ok()?;
+    let path = session_path();
+    let (data, private) = read_snapshot_file(&path)?;
+    let mut snap: SessionSnapshot = serde_json::from_str(&data).ok()?;
     if snap.version > SNAPSHOT_VERSION {
         return None; // newer than we understand — ignore rather than misparse
     }
+    if !private {
+        snap.discard_program_resume();
+    }
     Some(snap)
+}
+
+fn read_snapshot_file(path: &std::path::Path) -> Option<(String, bool)> {
+    use std::io::Read;
+    let (mut file, private) = open_snapshot_file(path)?;
+    let mut data = String::new();
+    file.read_to_string(&mut data).ok()?;
+    Some((data, private))
+}
+
+fn open_snapshot_file(path: &std::path::Path) -> Option<(fs::File, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(file) = options.open(path) {
+            let private = crate::platform::opened_file_is_user_private(&file);
+            return Some((file, private));
+        }
+        // A symlink or other untrusted node can still supply layout, never hints.
+        let file = fs::File::open(path).ok()?;
+        Some((file, false))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = fs::File::open(path).ok()?;
+        let private = crate::platform::opened_file_is_user_private(&file);
+        Some((file, private))
+    }
+}
+
+fn abandon_snapshot_temp(temp: SnapshotTemp) {
+    let SnapshotTemp { path, file, .. } = temp;
+    drop(file);
+    let _ = fs::remove_file(path);
+}
+
+struct SnapshotTemp {
+    path: PathBuf,
+    file: fs::File,
+    private: bool,
+}
+
+fn create_snapshot_temp(dir: &std::path::Path, private: bool) -> Option<SnapshotTemp> {
+    let path = fresh_snapshot_temp(dir)?;
+    let file = if private {
+        crate::platform::create_private_file(&path)?
+    } else {
+        open_redacted_temp(&path)?
+    };
+    Some(SnapshotTemp {
+        path,
+        file,
+        private,
+    })
+}
+
+/// Unix never falls back to a shared temporary file. Windows may store a
+/// redacted snapshot when an owner-only ACL cannot be proven.
+#[cfg(unix)]
+fn open_redacted_temp(_path: &std::path::Path) -> Option<fs::File> {
+    None
+}
+
+#[cfg(not(unix))]
+fn open_redacted_temp(path: &std::path::Path) -> Option<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .ok()
+}
+
+fn fresh_snapshot_temp(dir: &std::path::Path) -> Option<PathBuf> {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    let mut name = String::from("session-");
+    for byte in nonce {
+        name.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
+        name.push(char::from(b"0123456789abcdef"[(byte & 0x0f) as usize]));
+    }
+    name.push_str(".tmp");
+    Some(dir.join(name))
+}
+
+/// Matches only the names [`fresh_snapshot_temp`] creates.
+pub(crate) fn is_snapshot_temp_name(name: &str) -> bool {
+    name.strip_prefix("session-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 #[cfg(test)]
@@ -1395,15 +1587,69 @@ mod tests {
     }
 
     #[test]
+    fn session_directory_sync_requires_an_openable_directory() {
+        let _env = test_env("session-directory-sync");
+        let dir = ensure_session_dir();
+        assert!(sync_session_directory(&dir));
+        assert!(!sync_session_directory(&dir.join("missing")));
+    }
+
+    #[test]
     fn save_reports_failure_when_the_atomic_temp_file_cannot_be_created() {
         let _env = test_env("save-failure");
         let (tx, _rx) = std::sync::mpsc::channel();
         let app = App::new(80, 24, tx).unwrap();
-        let tmp = session_path().with_extension("json.tmp");
-        fs::create_dir_all(&tmp).unwrap();
+        let dir = session_path()
+            .parent()
+            .expect("session path has a parent")
+            .to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        fs::write(&dir, b"not-a-directory").unwrap();
 
         assert!(!save(&app), "the caller must retain its retry state");
-        assert!(tmp.is_dir(), "the failure fixture remains in place");
+        assert!(dir.is_file(), "the session directory was not recreated");
+    }
+
+    #[test]
+    fn resume_secrets_stay_out_of_a_precreated_temp_file() {
+        let _env = test_env("resume-snapshot-private");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let app = App::new(80, 24, tx).unwrap();
+        let id = app.layout().focus;
+        let cwd = app.panes[&id].cwd.clone();
+        let secret = "resume-secret-argument";
+        app.panes[&id].resume().lock().unwrap().install_private(
+            crate::terminal::program_resume::PrivateResume {
+                argv: vec!["nvim".into(), secret.into()],
+                reported_cwd: Some(cwd.clone()),
+                owner_cwd: Some(cwd),
+                owner: 1,
+                start: "start".into(),
+                user: "user".into(),
+                reported_at: 1,
+                direct: false,
+                depth: 1,
+            },
+        );
+        let planted = session_path().with_extension("json.tmp");
+        fs::write(&planted, b"PLANTED").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o666)).unwrap();
+
+        assert!(save(&app));
+        assert_eq!(fs::read(&planted).unwrap(), b"PLANTED");
+        let saved = fs::read_to_string(session_path()).unwrap();
+        assert!(saved.contains(secret));
+        let mode = fs::metadata(session_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "snapshot mode {mode:o}");
+        let leftovers = fs::read_dir(planted.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("session-") && name.ends_with(".tmp")
+            });
+        assert!(!leftovers, "a private temp file was left behind");
     }
 
     #[test]

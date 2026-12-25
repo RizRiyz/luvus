@@ -2311,6 +2311,56 @@ mod tests {
     }
 
     #[test]
+    fn agent_title_prefers_authoritative_osc7501_title_over_stale_shell_title() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+
+        let _env = crate::persist::test_env("agent-osc7501-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.config.layout.agent_title = true;
+        let id = app.layout().focus;
+        app.status.get_mut(&id).unwrap().agent = "antigravity".into();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        // Simulate a shell precmd OSC 2 title left over before agy launched.
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;stale-shell-precmd-title\x07");
+        app.panes.get_mut(&id).unwrap().engine = engine;
+
+        let mut store = ProgramStatusStore::default();
+        // "Fix agy title" -> Rml4IGFneSB0aXRsZQ==
+        store.apply(parse_report(b"state=working:app=agy:title=Rml4IGFneSB0aXRsZQ==").unwrap());
+        app.sync_program_status(id, store);
+        app.status.get_mut(&id).unwrap().state_source = "program_status";
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(
+            buffer_contains(&term, "antigravity"),
+            "recognized agent row displays its canonical agent name"
+        );
+        assert!(
+            buffer_contains(&term, "Fix agy title"),
+            "authoritative OSC 7501 title overrides stale shell OSC 2 title in AGENTS"
+        );
+        assert!(
+            !buffer_contains(&term, "stale-shell-precmd-title"),
+            "stale shell OSC 2 title must not shadow the live OSC 7501 title"
+        );
+    }
+
+    #[test]
     fn resumable_rows_show_module_session_title() {
         let _env = crate::persist::test_env("resumable-module-title");
         let (tx, _rx) = std::sync::mpsc::channel();

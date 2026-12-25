@@ -209,13 +209,29 @@ impl App {
                 "too many agent row titles".into(),
             ));
         }
-        let changed = panes != self.agent_title_panes || sessions != self.agent_title_sessions;
-        if changed {
-            self.agent_title_panes = panes;
-            self.agent_title_sessions = sessions;
-            crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
+        // Compare the final batch with the original maps. Multiple updates to
+        // the same key can cancel one another.
+        let mut changes = AgentTitleChanges::default();
+        for update in updates {
+            if let Some(id) = update.pane {
+                if panes.get(&id) != self.agent_title_panes.get(&id) {
+                    changes.panes.insert(id);
+                }
+            }
+            if let Some((agent, id)) = &update.session {
+                if sessions.get(agent).and_then(|titles| titles.get(id))
+                    != self
+                        .agent_title_sessions
+                        .get(agent)
+                        .and_then(|titles| titles.get(id))
+                {
+                    changes.session(agent, id);
+                }
+            }
         }
-        Ok(changed)
+        self.agent_title_panes = panes;
+        self.agent_title_sessions = sessions;
+        Ok(self.publish_agent_row_title_changes(changes))
     }
 
     fn clear_agent_row_titles_owned(
@@ -932,12 +948,7 @@ impl App {
     }
 
     pub(super) fn api_module_pane_close(&mut self, method: &str, p: &Value) -> DispatchResult {
-        let _ = (method, p);
-        {
-            let id = self.resolve_pane(p)?.ok_or_else(not_found)?;
-            self.close_pane(id);
-            Ok(json!({"type":"ok"}))
-        }
+        self.api_pane_close(method, p)
     }
 
     pub(super) fn api_mission_snapshot(&mut self, method: &str, p: &Value) -> DispatchResult {
