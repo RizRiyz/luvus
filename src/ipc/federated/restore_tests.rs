@@ -347,3 +347,177 @@ fn preparation_failure_rolls_back_input_without_activating_switch_destination() 
     assert!(candidate.is_none());
     assert!(dock.modal_restore.blocked());
 }
+
+fn remote(machine: &str) -> Endpoint {
+    Endpoint::Remote {
+        machine_id: machine.into(),
+        session: "default".into(),
+    }
+}
+
+fn typed(ch: char) -> ClientMessage {
+    ClientMessage::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+}
+
+#[test]
+fn typing_during_a_restore_arrives_in_order_once_the_surface_is_active() {
+    let _env = crate::persist::test_env("restore-held-typing");
+    let mut h = ClientHarness::new();
+    h.open_selector();
+    h.paint_dock().unwrap();
+    h.close_selector().unwrap();
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+
+    let mut held = HeldInput::default();
+    let mut hold = |h: &ClientHarness, message: &ClientMessage| {
+        held.hold(&Endpoint::Local, message, &h.active, h.candidate.as_ref())
+    };
+    assert!(hold(&h, &typed('l')));
+    assert!(hold(&h, &ClientMessage::Paste("s -l".into())));
+    let click = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        !hold(&h, &click),
+        "a click aimed at the old screen is not kept"
+    );
+
+    let mut sent = Vec::new();
+    held.deliver(&h.active, h.candidate.as_ref(), |message| {
+        sent.push(message.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(sent.is_empty(), "the server still discards input");
+    h.surface(
+        Endpoint::Local,
+        ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert_activated(&mut h);
+    held.deliver(&h.active, h.candidate.as_ref(), |message| {
+        sent.push(message.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        sent.as_slice(),
+        [ClientMessage::Key(key), ClientMessage::Paste(text)]
+            if key.code == KeyCode::Char('l') && text == "s -l"
+    ));
+    assert!(
+        !held.hold(
+            &Endpoint::Local,
+            &typed('x'),
+            &h.active,
+            h.candidate.as_ref()
+        ),
+        "typing goes straight through again"
+    );
+}
+
+#[test]
+fn held_typing_never_reaches_another_machine() {
+    let preparing = |endpoint: Endpoint| {
+        Some(SurfaceCandidate {
+            ticket: 1,
+            endpoint,
+            welcomed: true,
+            ready: true,
+            shell_dock: None,
+            boot_id: None,
+            deadline: Instant::now(),
+        })
+    };
+    let (box_a, box_b) = (remote("a"), remote("b"));
+    let mut held = HeldInput::default();
+    // Switching away leaves the active surface taking input as usual.
+    let candidate = preparing(box_b.clone());
+    assert!(!held.hold(&box_a, &typed('x'), &box_a, candidate.as_ref()));
+    let candidate = preparing(box_a.clone());
+    assert!(!held.hold(&box_b, &typed('x'), &box_a, candidate.as_ref()));
+    assert!(held.hold(&box_a, &typed('x'), &box_a, candidate.as_ref()));
+    for active in [&box_b, &box_a] {
+        held.deliver(active, None, |_| panic!("typed for a machine that is gone"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_machine_that_takes_no_messages_does_not_end_the_client() {
+    let _env = crate::persist::test_env("remote-send-failure");
+    let mut h = ClientHarness::new();
+    let lost = remote("lost");
+    let failed = |h: &ClientHarness| h.send_to(&lost, &typed('x')).unwrap_err();
+
+    // It was only the target of a switch: stay here and repaint.
+    let error = failed(&h);
+    h.candidate = Some(SurfaceCandidate {
+        ticket: 1,
+        endpoint: lost.clone(),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: None,
+        deadline: Instant::now(),
+    });
+    h.recover(error).unwrap();
+    assert_eq!(h.active, Endpoint::Local);
+    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    h.surface(
+        Endpoint::Local,
+        ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert_activated(&mut h);
+    assert!(
+        h.dock.warning.is_some(),
+        "the repaint must not hide why the switch failed"
+    );
+
+    // It was on screen: return to the local session.
+    h.active = lost.clone();
+    h.candidate = None;
+    let error = failed(&h);
+    h.recover(error).unwrap();
+    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
+    assert!(matches!(
+        h.wire(),
+        ClientMessage::SurfaceInterest(SurfaceInterest::Prepared)
+    ));
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+
+    assert!(
+        h.recover(anyhow!("local socket closed")).is_err(),
+        "losing the local server still ends the client"
+    );
+}
+
+#[test]
+fn an_open_selector_does_not_time_out_the_restore_beneath_it() {
+    let _env = crate::persist::test_env("restore-under-selector");
+    let mut h = ClientHarness::new();
+    h.open_selector();
+    h.paint_dock().unwrap();
+    h.close_selector().unwrap();
+    h.open_selector();
+    h.candidate.as_mut().unwrap().deadline = Instant::now();
+    assert!(!h.expire().unwrap());
+    assert!(h.candidate.as_ref().unwrap().deadline > Instant::now());
+    // Closing it again starts a full wait of its own.
+    h.candidate.as_mut().unwrap().deadline = Instant::now();
+    h.close_selector().unwrap();
+    assert!(!h.expire().unwrap());
+}

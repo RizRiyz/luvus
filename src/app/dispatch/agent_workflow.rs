@@ -464,6 +464,9 @@ impl App {
             status.prompt_evidence_required = detect::prompt_requires_positive_evidence(kind);
             status.force_detect = true;
         }
+        if !self.automation_run_active(pane) && self.forget_automation_worker(pane) {
+            self.session_dirty = true;
+        }
         self.set_agent_name(pane, Some(name));
         self.agent_starts.insert(
             pane,

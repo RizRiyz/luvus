@@ -248,31 +248,29 @@ pub(super) fn emit_plain(input: &[u8], out: &mut Vec<u8>, swallow: &mut bool) {
     }
 }
 
+/// Decodes one character at a time, so a long run of placeholders stays linear.
 fn skip_zero_width(input: &[u8], mut index: usize) -> usize {
-    while index < input.len() {
-        let rest = &input[index..];
-        let (valid, stop) = match std::str::from_utf8(rest) {
-            Ok(text) => (text, true),
-            Err(err) if err.valid_up_to() > 0 => {
-                let text = std::str::from_utf8(&rest[..err.valid_up_to()]).unwrap_or("");
-                (text, err.error_len().is_some())
-            }
-            Err(_) => return index,
-        };
-        let mut consumed = 0;
-        for ch in valid.chars() {
-            if unicode_width::UnicodeWidthChar::width(ch) != Some(0) {
-                return index;
-            }
-            consumed += ch.len_utf8();
-            index += ch.len_utf8();
-        }
-        if stop || consumed == 0 {
+    while let Some(ch) = first_char(&input[index..]) {
+        if unicode_width::UnicodeWidthChar::width(ch) != Some(0) {
             break;
         }
+        index += ch.len_utf8();
     }
     index
 }
+
+fn first_char(input: &[u8]) -> Option<char> {
+    let window = &input[..input.len().min(4)];
+    let valid = match std::str::from_utf8(window) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&window[..error.valid_up_to()]).ok()?,
+    };
+    valid.chars().next()
+}
+
+/// The protocol defines about thirty keys. Each one costs far more memory
+/// parsed than on the wire, so a header with thousands of them is dropped.
+const MAX_HEADER_KEYS: usize = 256;
 
 fn parse_command(raw: &[u8]) -> Option<ParsedCommand> {
     let split = raw
@@ -287,6 +285,9 @@ fn parse_command(raw: &[u8]) -> Option<ParsedCommand> {
             };
             if eq != 1 || !part[0].is_ascii_alphabetic() {
                 continue;
+            }
+            if entries.len() == MAX_HEADER_KEYS {
+                return None;
             }
             let value = String::from_utf8_lossy(&part[eq + 1..]).into_owned();
             entries.push((part[0] as char, value));

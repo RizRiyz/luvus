@@ -1484,6 +1484,46 @@ impl App {
         true
     }
 
+    pub(super) fn forget_automation_worker(&mut self, pane: crate::ids::PaneId) -> bool {
+        self.automation_worker_ended.remove(&pane);
+        self.automation_worker_panes.remove(&pane)
+    }
+
+    /// Whether a scheduled run still owns this pane.
+    pub(super) fn automation_run_active(&self, pane: crate::ids::PaneId) -> bool {
+        self.orch.tasks.iter().any(|task| {
+            task.assignee == Some(pane.0)
+                && task.automation.is_some()
+                && matches!(
+                    task.status,
+                    TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Blocked
+                )
+        })
+    }
+
+    /// End the worker mark once the user starts an agent in a pane whose
+    /// scheduled run is over. The mark stays while the pane is only a shell:
+    /// its screen still shows the run, which must not be resumed. Returns
+    /// whether the mark was removed.
+    pub(super) fn note_automation_worker_processes(
+        &mut self,
+        pane: crate::ids::PaneId,
+        commands: &[String],
+    ) -> bool {
+        if !self.automation_worker_panes.contains(&pane) {
+            return false;
+        }
+        if self.automation_run_active(pane) {
+            self.automation_worker_ended.remove(&pane);
+            return false;
+        }
+        if self.manifests.agent_in_processes(commands).is_none() {
+            self.automation_worker_ended.insert(pane);
+            return false;
+        }
+        self.automation_worker_ended.contains(&pane) && self.forget_automation_worker(pane)
+    }
+
     /// Mirror native agent attention transitions into the automation-owned
     /// ORCH task. This consumes the existing detector event; it adds no timer,
     /// watcher, or process scan. A worker that resumes after attention is

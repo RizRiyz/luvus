@@ -308,6 +308,13 @@ pub struct Term<T> {
     /// Current style of the cursor.
     cursor_style: Option<CursorStyle>,
 
+    /// Blinking set through private mode 12 while no style was requested.
+    ///
+    /// Kept apart from `cursor_style`: `cnorm` is `CSI ? 12 l CSI ? 25 h` in
+    /// common terminfo entries, so ordinary programs send this mode without
+    /// choosing a cursor shape.
+    cursor_blinking: Option<bool>,
+
     /// Proxy for sending events to the event loop.
     event_proxy: T,
 
@@ -467,6 +474,7 @@ impl<T> Term<T> {
             active_charset: Default::default(),
             vi_mode_cursor: Default::default(),
             cursor_style: Default::default(),
+            cursor_blinking: None,
             colors: color::Colors::default(),
             title_stack: Default::default(),
             is_focused: Default::default(),
@@ -779,9 +787,12 @@ impl<T> Term<T> {
         events
     }
 
-    pub fn replace_graphics_anchor(&mut self, from: u64, to: u64) {
-        self.grid.replace_graphics_anchor(from, to);
-        self.inactive_grid.replace_graphics_anchor(from, to);
+    pub fn replace_graphics_anchors(&mut self, remap: &std::collections::HashMap<u64, u64>) {
+        if remap.is_empty() {
+            return;
+        }
+        self.grid.replace_graphics_anchors(remap);
+        self.inactive_grid.replace_graphics_anchors(remap);
     }
 
     /// Scroll-region origin added by CUP while origin mode is on, or zero.
@@ -1184,12 +1195,31 @@ impl<T> Term<T> {
     /// While vi mode is active, this will automatically return the vi mode cursor style.
     #[inline]
     pub fn cursor_style(&self) -> CursorStyle {
-        let cursor_style = self.cursor_style.unwrap_or(self.config.default_cursor_style);
+        let cursor_style = self.cursor_style.unwrap_or_else(|| self.unrequested_cursor_style());
 
         if self.mode.contains(TermMode::VI) {
             self.config.vi_mode_cursor_style.unwrap_or(cursor_style)
         } else {
             cursor_style
+        }
+    }
+
+    /// Default style with any blinking the child set through mode 12.
+    #[inline]
+    fn unrequested_cursor_style(&self) -> CursorStyle {
+        let mut style = self.config.default_cursor_style;
+        if let Some(blinking) = self.cursor_blinking {
+            style.blinking = blinking;
+        }
+        style
+    }
+
+    /// Record private mode 12. It only changes a style the child already
+    /// requested; on its own it must not turn the default into a request.
+    fn set_cursor_blinking(&mut self, blinking: bool) {
+        match self.cursor_style.as_mut() {
+            Some(style) => style.blinking = blinking,
+            None => self.cursor_blinking = Some(blinking),
         }
     }
 
@@ -2201,6 +2231,7 @@ impl<T: EventListener> Handler for Term<T> {
         }
         self.active_charset = Default::default();
         self.cursor_style = None;
+        self.cursor_blinking = None;
         self.grid.reset();
         self.inactive_grid.reset();
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
@@ -2352,8 +2383,7 @@ impl<T: EventListener> Handler for Term<T> {
             },
             NamedPrivateMode::ColumnMode => self.deccolm(),
             NamedPrivateMode::BlinkingCursor => {
-                let style = self.cursor_style.get_or_insert(self.config.default_cursor_style);
-                style.blinking = true;
+                self.set_cursor_blinking(true);
                 self.event_proxy.send_event(Event::CursorBlinkingChange);
             },
             NamedPrivateMode::SyncUpdate => (),
@@ -2404,8 +2434,7 @@ impl<T: EventListener> Handler for Term<T> {
             NamedPrivateMode::Origin => self.mode.remove(TermMode::ORIGIN),
             NamedPrivateMode::ColumnMode => self.deccolm(),
             NamedPrivateMode::BlinkingCursor => {
-                let style = self.cursor_style.get_or_insert(self.config.default_cursor_style);
-                style.blinking = false;
+                self.set_cursor_blinking(false);
                 self.event_proxy.send_event(Event::CursorBlinkingChange);
             },
             NamedPrivateMode::SyncUpdate => (),
@@ -2422,7 +2451,7 @@ impl<T: EventListener> Handler for Term<T> {
                 NamedPrivateMode::LineWrap => self.mode.contains(TermMode::LINE_WRAP).into(),
                 NamedPrivateMode::BlinkingCursor => self
                     .cursor_style
-                    .unwrap_or(self.config.default_cursor_style)
+                    .unwrap_or_else(|| self.unrequested_cursor_style())
                     .blinking
                     .into(),
                 NamedPrivateMode::ShowCursor => self.mode.contains(TermMode::SHOW_CURSOR).into(),
@@ -2578,6 +2607,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
         trace!("Setting cursor style {style:?}");
         self.cursor_style = style;
+        self.cursor_blinking = None;
 
         // Notify UI about blinking changes.
         self.event_proxy.send_event(Event::CursorBlinkingChange);
@@ -2587,7 +2617,8 @@ impl<T: EventListener> Handler for Term<T> {
     fn set_cursor_shape(&mut self, shape: CursorShape) {
         trace!("Setting cursor shape {shape:?}");
 
-        let style = self.cursor_style.get_or_insert(self.config.default_cursor_style);
+        let default = self.unrequested_cursor_style();
+        let style = self.cursor_style.get_or_insert(default);
         style.shape = shape;
     }
 

@@ -45,214 +45,6 @@ fn refresh_explicit(patch: &mut Value, previous: &Value, desired: &Value) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-
-    fn next_completion(events: &mpsc::Receiver<AppEvent>) -> super::super::io_jobs::Completion {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("I/O completion")
-            {
-                AppEvent::IoCompleted(done) => return done,
-                _ => continue,
-            }
-        }
-    }
-
-    #[test]
-    fn settings_coalesce_behind_slow_work_without_losing_newer_changes() {
-        let _env = persist::test_env("config-coalesced");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        let (release, wait) = mpsc::channel();
-        app.io_jobs
-            .submit(app.app_tx.clone(), move || {
-                let _ = wait.recv();
-                Box::new(|_| false)
-            })
-            .unwrap();
-        app.config.agents_active_only = true;
-        app.persist_config();
-        app.config.agents_this_workspace = true;
-        app.persist_config();
-        assert!(app.config_persistence.inflight && app.config_persistence.dirty);
-        release.send(()).unwrap();
-        app.flush_config_for_test(&rx);
-        let saved = crate::config::load();
-        assert!(saved.agents_active_only && saved.agents_this_workspace);
-    }
-
-    #[test]
-    fn later_delta_preserves_other_sessions_changes_after_old_write() {
-        let _env = persist::test_env("config-ack-merge");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        app.config.agents_active_only = true;
-        app.persist_config();
-        let first = next_completion(&rx);
-        let mut external = crate::config::load();
-        external.theme = "gruvbox-dark".into();
-        crate::config::save(&external);
-        app.config.agents_this_workspace = true;
-        app.persist_config();
-        first.apply(&mut app);
-        app.flush_config_for_test(&rx);
-        let saved = crate::config::load();
-        assert_eq!(saved.theme, "gruvbox-dark");
-        assert!(saved.agents_active_only && saved.agents_this_workspace);
-    }
-
-    #[test]
-    fn failed_explicit_patch_is_retained_and_newer_patch_wins() {
-        let _env = persist::test_env("config-retry-patch");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        let lock = persist::config_dir().join("config.lock");
-        std::fs::create_dir_all(&lock).unwrap();
-        app.persist_config_patch(&json!({"theme":"quattro-rally"}));
-        next_completion(&rx).apply(&mut app);
-        assert!(app.config_persistence.dirty);
-        assert!(app.config_persistence.retry_at.is_some());
-        app.config.theme = "gruvbox-dark".into();
-        app.persist_config_patch(&json!({"theme":"gruvbox-dark"}));
-        std::fs::remove_dir(lock).unwrap();
-        app.schedule_config_save(Instant::now() + Duration::from_secs(3));
-        app.flush_config_for_test(&rx);
-        assert_eq!(crate::config::load().theme, "gruvbox-dark");
-    }
-
-    #[test]
-    fn failed_explicit_patch_yields_to_newer_ui_edits_before_and_after_ack() {
-        for edit_before_ack in [true, false] {
-            let _env = persist::test_env("config-retry-ui-precedence");
-            let (tx, rx) = mpsc::channel();
-            let mut app = App::new(80, 24, tx).unwrap();
-            let lock = persist::config_dir().join("config.lock");
-            std::fs::create_dir_all(&lock).unwrap();
-            app.config.agents_active_only = true;
-            app.persist_config_patch(&json!({"agents_active_only": true}));
-            let failed = next_completion(&rx);
-            if edit_before_ack {
-                assert!(app.set_agents_filter(false));
-            }
-            failed.apply(&mut app);
-            if !edit_before_ack {
-                assert!(app.set_agents_filter(false));
-            }
-            std::fs::remove_dir(lock).unwrap();
-            app.schedule_config_save(Instant::now() + Duration::from_secs(3));
-            app.flush_config_for_test(&rx);
-            assert!(!crate::config::load().agents_active_only);
-            assert!(!app.config_baseline.agents_active_only);
-            assert!(!app.config_save_pending());
-        }
-    }
-
-    #[test]
-    fn unadmitted_explicit_patch_yields_to_newer_ui_edits() {
-        let _env = persist::test_env("config-full-queue-ui-precedence");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        // Completed but unapplied jobs still consume the bounded queue budget.
-        while app
-            .io_jobs
-            .submit(app.app_tx.clone(), || Box::new(|_| false))
-            .is_ok()
-        {}
-        app.config.agents_active_only = true;
-        app.persist_config_patch(&json!({"agents_active_only": true}));
-        assert!(!app.config_persistence.inflight);
-        assert!(app.config_persistence.retry_at.is_some());
-        assert!(app.set_agents_filter(false));
-        next_completion(&rx).apply(&mut app);
-        app.schedule_config_save(Instant::now() + Duration::from_secs(3));
-        app.flush_config_for_test(&rx);
-        assert!(!crate::config::load().agents_active_only);
-        assert!(!app.config_baseline.agents_active_only);
-    }
-
-    #[test]
-    fn shutdown_failed_receipt_yields_to_newer_ui_edits() {
-        let _env = persist::test_env("config-shutdown-failed-ui-precedence");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        let lock = persist::config_dir().join("config.lock");
-        std::fs::create_dir_all(&lock).unwrap();
-        app.config.agents_active_only = true;
-        app.persist_config_patch(&json!({"agents_active_only": true}));
-        let unapplied_ack = next_completion(&rx);
-        assert!(app.set_agents_filter(false));
-        std::fs::remove_dir(lock).unwrap();
-        assert!(app.final_config_save()());
-        assert!(!crate::config::load().agents_active_only);
-        drop(unapplied_ack);
-    }
-
-    #[test]
-    fn refreshing_explicit_intent_preserves_unchanged_nulls_and_nested_siblings() {
-        let mut patch = json!({"layout": {"first": true, "second": null}, "theme": "same"});
-        refresh_explicit(
-            &mut patch,
-            &json!({"layout": {"first": true, "second": "default"}, "theme": "same"}),
-            &json!({"layout": {"first": false, "second": "default"}, "theme": "same"}),
-        );
-        assert_eq!(
-            patch,
-            json!({"layout": {"first": false, "second": null}, "theme": "same"})
-        );
-    }
-
-    #[test]
-    fn reload_waits_for_accepted_settings_write() {
-        let _env = persist::test_env("config-reload-order");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        let stale = Box::new(app.config.clone());
-        app.config.agents_this_workspace = true;
-        app.persist_config();
-        let (reply, response) = mpsc::channel();
-        app.handle_event(AppEvent::ConfigReloaded {
-            id: "reload".into(),
-            config: stale,
-            reply,
-        });
-        assert!(response.try_recv().is_err());
-        app.flush_config_for_test(&rx);
-        next_completion(&rx).apply(&mut app);
-        let result: Value =
-            serde_json::from_str(&response.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
-        assert_eq!(result["result"]["config"]["agents_this_workspace"], true);
-        assert!(app.agents_this_workspace);
-    }
-
-    #[test]
-    fn shutdown_receipt_does_not_replay_a_saved_field_over_another_session() {
-        let _env = persist::test_env("config-shutdown-receipt");
-        let (tx, rx) = mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        app.config.agents_active_only = true;
-        app.persist_config();
-        let unapplied_ack = next_completion(&rx);
-        let mut external = crate::config::load();
-        external.agents_active_only = false;
-        crate::config::save(&external);
-        app.config.agents_this_workspace = true;
-        app.persist_config();
-        app.finish_session_persistence();
-        let saved = crate::config::load();
-        assert!(
-            !saved.agents_active_only,
-            "already saved field belongs to latest external writer"
-        );
-        assert!(saved.agents_this_workspace);
-        drop(unapplied_ack);
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ConfigPersistence {
     pub(super) inflight: bool,
@@ -507,5 +299,213 @@ impl App {
             Some((saved, request)) if saved.load(Ordering::Acquire) => request.write(),
             _ => failure.write(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn next_completion(events: &mpsc::Receiver<AppEvent>) -> super::super::io_jobs::Completion {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("I/O completion")
+            {
+                AppEvent::IoCompleted(done) => return done,
+                _ => continue,
+            }
+        }
+    }
+
+    #[test]
+    fn settings_coalesce_behind_slow_work_without_losing_newer_changes() {
+        let _env = persist::test_env("config-coalesced");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let (release, wait) = mpsc::channel();
+        app.io_jobs
+            .submit(app.app_tx.clone(), move || {
+                let _ = wait.recv();
+                Box::new(|_| false)
+            })
+            .unwrap();
+        app.config.agents_active_only = true;
+        app.persist_config();
+        app.config.agents_this_workspace = true;
+        app.persist_config();
+        assert!(app.config_persistence.inflight && app.config_persistence.dirty);
+        release.send(()).unwrap();
+        app.flush_config_for_test(&rx);
+        let saved = crate::config::load();
+        assert!(saved.agents_active_only && saved.agents_this_workspace);
+    }
+
+    #[test]
+    fn later_delta_preserves_other_sessions_changes_after_old_write() {
+        let _env = persist::test_env("config-ack-merge");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.config.agents_active_only = true;
+        app.persist_config();
+        let first = next_completion(&rx);
+        let mut external = crate::config::load();
+        external.theme = "gruvbox-dark".into();
+        crate::config::save(&external);
+        app.config.agents_this_workspace = true;
+        app.persist_config();
+        first.apply(&mut app);
+        app.flush_config_for_test(&rx);
+        let saved = crate::config::load();
+        assert_eq!(saved.theme, "gruvbox-dark");
+        assert!(saved.agents_active_only && saved.agents_this_workspace);
+    }
+
+    #[test]
+    fn failed_explicit_patch_is_retained_and_newer_patch_wins() {
+        let _env = persist::test_env("config-retry-patch");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let lock = persist::config_dir().join("config.lock");
+        std::fs::create_dir_all(&lock).unwrap();
+        app.persist_config_patch(&json!({"theme":"quattro-rally"}));
+        next_completion(&rx).apply(&mut app);
+        assert!(app.config_persistence.dirty);
+        assert!(app.config_persistence.retry_at.is_some());
+        app.config.theme = "gruvbox-dark".into();
+        app.persist_config_patch(&json!({"theme":"gruvbox-dark"}));
+        std::fs::remove_dir(lock).unwrap();
+        app.schedule_config_save(Instant::now() + Duration::from_secs(3));
+        app.flush_config_for_test(&rx);
+        assert_eq!(crate::config::load().theme, "gruvbox-dark");
+    }
+
+    #[test]
+    fn failed_explicit_patch_yields_to_newer_ui_edits_before_and_after_ack() {
+        for edit_before_ack in [true, false] {
+            let _env = persist::test_env("config-retry-ui-precedence");
+            let (tx, rx) = mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            let lock = persist::config_dir().join("config.lock");
+            std::fs::create_dir_all(&lock).unwrap();
+            app.config.agents_active_only = true;
+            app.persist_config_patch(&json!({"agents_active_only": true}));
+            let failed = next_completion(&rx);
+            if edit_before_ack {
+                assert!(app.set_agents_filter(false));
+            }
+            failed.apply(&mut app);
+            if !edit_before_ack {
+                assert!(app.set_agents_filter(false));
+            }
+            std::fs::remove_dir(lock).unwrap();
+            app.schedule_config_save(Instant::now() + Duration::from_secs(3));
+            app.flush_config_for_test(&rx);
+            assert!(!crate::config::load().agents_active_only);
+            assert!(!app.config_baseline.agents_active_only);
+            assert!(!app.config_save_pending());
+        }
+    }
+
+    #[test]
+    fn unadmitted_explicit_patch_yields_to_newer_ui_edits() {
+        let _env = persist::test_env("config-full-queue-ui-precedence");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        // Completed but unapplied jobs still consume the bounded queue budget.
+        while app
+            .io_jobs
+            .submit(app.app_tx.clone(), || Box::new(|_| false))
+            .is_ok()
+        {}
+        app.config.agents_active_only = true;
+        app.persist_config_patch(&json!({"agents_active_only": true}));
+        assert!(!app.config_persistence.inflight);
+        assert!(app.config_persistence.retry_at.is_some());
+        assert!(app.set_agents_filter(false));
+        next_completion(&rx).apply(&mut app);
+        app.schedule_config_save(Instant::now() + Duration::from_secs(3));
+        app.flush_config_for_test(&rx);
+        assert!(!crate::config::load().agents_active_only);
+        assert!(!app.config_baseline.agents_active_only);
+    }
+
+    #[test]
+    fn shutdown_failed_receipt_yields_to_newer_ui_edits() {
+        let _env = persist::test_env("config-shutdown-failed-ui-precedence");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let lock = persist::config_dir().join("config.lock");
+        std::fs::create_dir_all(&lock).unwrap();
+        app.config.agents_active_only = true;
+        app.persist_config_patch(&json!({"agents_active_only": true}));
+        let unapplied_ack = next_completion(&rx);
+        assert!(app.set_agents_filter(false));
+        std::fs::remove_dir(lock).unwrap();
+        assert!(app.final_config_save()());
+        assert!(!crate::config::load().agents_active_only);
+        drop(unapplied_ack);
+    }
+
+    #[test]
+    fn refreshing_explicit_intent_preserves_unchanged_nulls_and_nested_siblings() {
+        let mut patch = json!({"layout": {"first": true, "second": null}, "theme": "same"});
+        refresh_explicit(
+            &mut patch,
+            &json!({"layout": {"first": true, "second": "default"}, "theme": "same"}),
+            &json!({"layout": {"first": false, "second": "default"}, "theme": "same"}),
+        );
+        assert_eq!(
+            patch,
+            json!({"layout": {"first": false, "second": null}, "theme": "same"})
+        );
+    }
+
+    #[test]
+    fn reload_waits_for_accepted_settings_write() {
+        let _env = persist::test_env("config-reload-order");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let stale = Box::new(app.config.clone());
+        app.config.agents_this_workspace = true;
+        app.persist_config();
+        let (reply, response) = mpsc::channel();
+        app.handle_event(AppEvent::ConfigReloaded {
+            id: "reload".into(),
+            config: stale,
+            reply,
+        });
+        assert!(response.try_recv().is_err());
+        app.flush_config_for_test(&rx);
+        next_completion(&rx).apply(&mut app);
+        let result: Value =
+            serde_json::from_str(&response.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
+        assert_eq!(result["result"]["config"]["agents_this_workspace"], true);
+        assert!(app.agents_this_workspace);
+    }
+
+    #[test]
+    fn shutdown_receipt_does_not_replay_a_saved_field_over_another_session() {
+        let _env = persist::test_env("config-shutdown-receipt");
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.config.agents_active_only = true;
+        app.persist_config();
+        let unapplied_ack = next_completion(&rx);
+        let mut external = crate::config::load();
+        external.agents_active_only = false;
+        crate::config::save(&external);
+        app.config.agents_this_workspace = true;
+        app.persist_config();
+        app.finish_session_persistence();
+        let saved = crate::config::load();
+        assert!(
+            !saved.agents_active_only,
+            "already saved field belongs to latest external writer"
+        );
+        assert!(saved.agents_this_workspace);
+        drop(unapplied_ack);
     }
 }

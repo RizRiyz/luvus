@@ -247,6 +247,10 @@ pub(crate) struct ProgramResume {
     frozen: bool,
     // A restored process can retain its original argv after replacing or clearing its hint.
     hide_process_arguments: bool,
+    /// Launcher of the restored job, kept after its hint is replaced or
+    /// cleared, until that job exits. `None` for a restored pane root.
+    restored_job: Option<(u32, String, PathBuf)>,
+    restored_job_misses: u8,
     /// Private marker file tracking the restored foreground launcher's
     /// startup and exit.
     foreground_marker: Option<PathBuf>,
@@ -282,6 +286,8 @@ impl ProgramResume {
             cleanup: Vec::new(),
             frozen: false,
             hide_process_arguments: false,
+            restored_job: None,
+            restored_job_misses: 0,
             foreground_marker: None,
             foreground_root: None,
             may_be_saved: false,
@@ -368,6 +374,9 @@ impl ProgramResume {
         self.frozen = false;
         self.foreground_marker = None;
         self.foreground_root = None;
+        // The marker file goes away with the reports, so it can no longer
+        // prove that the restored job exited.
+        self.restored_job = None;
         // An unterminated OSC body must not complete after resume is enabled
         // again. Complete reports that arrive later still parse normally.
         self.stream = Stream::default();
@@ -380,6 +389,7 @@ impl ProgramResume {
     /// valid, and a command already replaced by a newer report stays applied.
     pub(crate) fn discard_failed_restore(&mut self) -> Vec<PathBuf> {
         self.hide_process_arguments = false;
+        self.restored_job = None;
         let mut cleanup = std::mem::take(&mut self.cleanup);
         if let Some(marker) = self.foreground_marker.take() {
             cleanup.push(marker);
@@ -696,17 +706,46 @@ impl ProgramResume {
                 .foreground_marker
                 .clone()
                 .map(|marker| (root, root_start.to_string(), marker));
+            self.restored_job.clone_from(&self.foreground_root);
+            self.restored_job_misses = 0;
         }
         Vec::new()
     }
 
-    /// Shell root and private launcher marker for a restored foreground hint.
+    /// Shell root and private launcher marker of a restored foreground job,
+    /// while its hint or its hidden arguments still depend on it.
     pub(crate) fn foreground_watch(&self) -> Option<(u32, String, PathBuf)> {
-        let (root, start, marker) = self.foreground_root.clone()?;
-        self.owners
-            .values()
-            .any(|record| record.foreground && record.command.is_some())
-            .then_some((root, start, marker))
+        self.foreground_root
+            .as_ref()
+            .filter(|_| {
+                self.owners
+                    .values()
+                    .any(|record| record.foreground && record.command.is_some())
+            })
+            .or(self.restored_job.as_ref())
+            .cloned()
+    }
+
+    pub(crate) fn watches_restored_job(&self) -> bool {
+        self.restored_job.is_some()
+    }
+
+    /// Stop hiding arguments once the restored job is gone, so an agent the
+    /// user starts in the pane later keeps its launch options.
+    fn note_restored_job(&mut self, alive: bool) -> bool {
+        if self.restored_job.is_none() {
+            return false;
+        }
+        if alive {
+            self.restored_job_misses = 0;
+            return false;
+        }
+        self.restored_job_misses = self.restored_job_misses.saturating_add(1);
+        if self.restored_job_misses < 2 {
+            return false;
+        }
+        self.restored_job = None;
+        std::mem::take(&mut self.hide_process_arguments)
     }
 
     /// `alive` means the launcher marker still names a live job, or startup
@@ -715,6 +754,11 @@ impl ProgramResume {
     /// the process snapshot itself is late. Callers omit uncertain reads
     /// instead of passing `false`.
     pub(crate) fn note_foreground(&mut self, alive: bool, now: std::time::Instant) -> bool {
+        let shown = self.note_restored_job(alive);
+        self.note_foreground_hint(alive, now) || shown
+    }
+
+    fn note_foreground_hint(&mut self, alive: bool, now: std::time::Instant) -> bool {
         if self.foreground_root.is_none() {
             return false;
         }

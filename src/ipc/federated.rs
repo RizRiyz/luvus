@@ -278,6 +278,8 @@ struct DockState {
     refresh_catalog: bool,
     catalog_revision: u64,
     warning: Option<String>,
+    /// The next repaint restores the active surface after a failed switch.
+    keep_warning: bool,
     heading: &'static str,
     close_label: &'static str,
     clear_label: &'static str,
@@ -364,6 +366,7 @@ impl Default for DockState {
             refresh_catalog: false,
             catalog_revision: 0,
             warning: None,
+            keep_warning: false,
             heading: crate::i18n::EN.machines,
             close_label: crate::i18n::EN.act_close,
             clear_label: crate::i18n::EN.dock_clear,
@@ -698,6 +701,28 @@ fn run_inner(
     let mut cursor_visible = false;
     let mut exit = super::client::ClientExit::Done;
     let mut running = true;
+    let mut held_input = HeldInput::default();
+    // Only losing the local server ends the client.
+    macro_rules! keep_running {
+        ($result:expr, $otherwise:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    recover_remote_send(
+                        error,
+                        &mut dock,
+                        &active,
+                        &mut candidate,
+                        &mut pending_endpoint,
+                        &machines,
+                        &writer,
+                        terminal,
+                    )?;
+                    $otherwise
+                }
+            }
+        };
+    }
 
     while running {
         // Enter the local product surface before launching SSH children. Process
@@ -725,53 +750,92 @@ fn run_inner(
             dock.pending_local_session_click = None;
             dock.warning = Some("machine connection timed out while switching".to_string());
             dock.dirty = true;
+            restore_active_surface(
+                &mut dock,
+                &active,
+                &mut candidate,
+                &machines,
+                &writer,
+                terminal,
+            )?;
         }
         expire_connecting(&mut machines);
-        if expire_candidate(&mut candidate, &active, &mut dock, &machines, &writer)? {
+        let switching = candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.endpoint != active);
+        if keep_running!(
+            expire_candidate(&mut candidate, &active, &mut dock, &machines, &writer),
+            false
+        ) {
             dock.pending_workspace_menu = None;
             dock.pending_local_session_click = None;
             set_machine_form_error(&mut dock, "Remote session preparation timed out.");
             dock.warning = Some("surface preparation timed out".to_string());
             dock.dirty = true;
+            if switching {
+                restore_active_surface(
+                    &mut dock,
+                    &active,
+                    &mut candidate,
+                    &machines,
+                    &writer,
+                    terminal,
+                )?;
+            }
         }
         // Settle client-owned work before parking, including input events
         // consumed by an overlay or sidebar. Such events need not produce a
         // server frame to wake us again.
         if dock.refresh_catalog {
             dock.refresh_catalog = false;
-            refresh_catalog(
-                &mut machines,
-                &mut active,
-                &mut candidate,
-                &writer,
-                &mut dock,
-                &mut dock_rows,
-            )?;
+            keep_running!(
+                refresh_catalog(
+                    &mut machines,
+                    &mut active,
+                    &mut candidate,
+                    &writer,
+                    &mut dock,
+                    &mut dock_rows,
+                ),
+                ()
+            );
         }
-        try_open_pending_endpoint(
-            &mut pending_endpoint,
-            &mut dock,
-            &mut candidate,
-            &mut machines,
-            &writer,
-        )?;
+        keep_running!(
+            try_open_pending_endpoint(
+                &mut pending_endpoint,
+                &mut dock,
+                &mut candidate,
+                &mut machines,
+                &writer,
+            ),
+            ()
+        );
         sync_dock_rows(&machines, &active, &writer, &mut dock_rows, &mut dock)?;
         if candidate.is_none() && pending_endpoint.is_none() {
             if let Some((endpoint, workspace_id, col, row)) = dock.pending_workspace_menu.take() {
                 if endpoint == active {
-                    send_surface(
-                        &endpoint,
-                        &ClientMessage::ShellWorkspaceMenu {
-                            workspace_id,
-                            col,
-                            row,
-                        },
-                        &machines,
-                        &writer,
-                    )?;
+                    keep_running!(
+                        send_surface(
+                            &endpoint,
+                            &ClientMessage::ShellWorkspaceMenu {
+                                workspace_id,
+                                col,
+                                row,
+                            },
+                            &machines,
+                            &writer,
+                        ),
+                        ()
+                    );
                 }
             }
         }
+        keep_running!(
+            held_input.deliver(&active, candidate.as_ref(), |message| {
+                send_surface(&active, message, &machines, &writer)
+            }),
+            ()
+        );
         if dock.dirty {
             paint_dock(
                 terminal,
@@ -872,6 +936,27 @@ fn run_inner(
                 let phase_endpoint = match phase_route {
                     OwnedKeyPhase::Consume => continue,
                     OwnedKeyPhase::ClientRepeat => {
+                        keep_running!(
+                            handle_dock_input(
+                                &message,
+                                &mut dock,
+                                &active,
+                                &mut candidate,
+                                &mut pending_endpoint,
+                                &mut machines,
+                                &writer,
+                                terminal,
+                                &events_tx,
+                            ),
+                            true
+                        );
+                        continue;
+                    }
+                    OwnedKeyPhase::EvaluatePress => None,
+                    OwnedKeyPhase::Server(endpoint) => Some(endpoint),
+                };
+                let consumed = phase_endpoint.is_none()
+                    && keep_running!(
                         handle_dock_input(
                             &message,
                             &mut dock,
@@ -882,24 +967,9 @@ fn run_inner(
                             &writer,
                             terminal,
                             &events_tx,
-                        )?;
-                        continue;
-                    }
-                    OwnedKeyPhase::EvaluatePress => None,
-                    OwnedKeyPhase::Server(endpoint) => Some(endpoint),
-                };
-                let consumed = phase_endpoint.is_none()
-                    && handle_dock_input(
-                        &message,
-                        &mut dock,
-                        &active,
-                        &mut candidate,
-                        &mut pending_endpoint,
-                        &mut machines,
-                        &writer,
-                        terminal,
-                        &events_tx,
-                    )?;
+                        ),
+                        true
+                    );
                 if let ClientMessage::Key(key) = &message {
                     if key.kind == KeyEventKind::Press {
                         dock.key_owners.insert(
@@ -921,6 +991,9 @@ fn run_inner(
                     continue;
                 }
                 let destination = phase_endpoint.as_ref().unwrap_or(&active);
+                if held_input.hold(destination, &message, &active, candidate.as_ref()) {
+                    continue;
+                }
                 if let Err(error) = send_surface(destination, &message, &machines, &writer) {
                     if destination != &active {
                         continue;
@@ -960,43 +1033,49 @@ fn run_inner(
                     &message,
                     ServerMessage::Frame(_) | ServerMessage::PreparedFrame { .. }
                 );
-                if let Some(reason) = handle_surface_message(
-                    Endpoint::Local,
-                    message,
-                    &mut active,
-                    &mut candidate,
-                    &mut machines,
-                    &writer,
-                    terminal,
-                    truecolor,
-                    host_terminal_shares_local_filesystem,
-                    &mut dock,
-                    &mut last_cursor,
-                    host_cursor,
-                    &mut cursor_visible,
-                    &host_colors,
-                )? {
+                if let Some(reason) = keep_running!(
+                    handle_surface_message(
+                        Endpoint::Local,
+                        message,
+                        &mut active,
+                        &mut candidate,
+                        &mut machines,
+                        &writer,
+                        terminal,
+                        truecolor,
+                        host_terminal_shares_local_filesystem,
+                        &mut dock,
+                        &mut last_cursor,
+                        host_cursor,
+                        &mut cursor_visible,
+                        &host_colors,
+                    ),
+                    None
+                ) {
                     exit = reason;
                     running = false;
                 }
                 initial_local_frame_painted |= paints_initial_local_frame;
             }
             ShellEvent::Link(event) => {
-                if let Some(reason) = handle_link_event(
-                    event,
-                    &mut machines,
-                    &mut active,
-                    &mut candidate,
-                    &writer,
-                    terminal,
-                    truecolor,
-                    host_terminal_shares_local_filesystem,
-                    &mut dock,
-                    &mut last_cursor,
-                    host_cursor,
-                    &mut cursor_visible,
-                    &host_colors,
-                )? {
+                if let Some(reason) = keep_running!(
+                    handle_link_event(
+                        event,
+                        &mut machines,
+                        &mut active,
+                        &mut candidate,
+                        &writer,
+                        terminal,
+                        truecolor,
+                        host_terminal_shares_local_filesystem,
+                        &mut dock,
+                        &mut last_cursor,
+                        host_cursor,
+                        &mut cursor_visible,
+                        &host_colors,
+                    ),
+                    None
+                ) {
                     exit = reason;
                     running = false;
                 }
@@ -1041,7 +1120,10 @@ fn run_inner(
             },
             ShellEvent::MachineRemoved { machine_id, result } => match result {
                 Ok(()) => {
-                    close_selector(&mut dock, &active, &mut candidate, &machines, &writer)?;
+                    keep_running!(
+                        close_selector(&mut dock, &active, &mut candidate, &machines, &writer),
+                        ()
+                    );
                     pending_endpoint = pending_endpoint.filter(|endpoint| {
                         !matches!(endpoint, Endpoint::Remote { machine_id: pending_id, .. } if pending_id == &machine_id)
                     });
@@ -1404,6 +1486,12 @@ fn expire_candidate(
     machines: &HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
 ) -> Result<bool> {
+    // A restored frame is ignored while an overlay covers the surface, so its
+    // deadline starts when the overlay closes.
+    if dock.overlay_open() && dock.modal_restore.owns(candidate.as_ref(), active) {
+        restart_deadline(candidate);
+        return Ok(false);
+    }
     if candidate
         .as_ref()
         .is_some_and(|candidate| candidate.deadline <= Instant::now())
@@ -1414,6 +1502,12 @@ fn expire_candidate(
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+fn restart_deadline(candidate: &mut Option<SurfaceCandidate>) {
+    if let Some(candidate) = candidate {
+        candidate.deadline = Instant::now() + SURFACE_PREPARE_TIMEOUT;
     }
 }
 
@@ -2027,8 +2121,7 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                 if is_candidate {
                     let reported = candidate
                         .as_ref()
-                        .and_then(|candidate| candidate.shell_dock)
-                        .flatten();
+                        .and_then(|candidate| candidate.shell_dock);
                     dock.rect =
                         candidate_shell_rect(&endpoint, reported, dock.rect, dock.owner_style);
                 }
@@ -2097,7 +2190,10 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                     dock.machine_form_rect = None;
                     dock.machine_form_hits.clear();
                     dock.machine_form_backdrop_pending = false;
-                    dock.warning = None;
+                    // Repainting after a failed switch must not hide why it failed.
+                    if !std::mem::take(&mut dock.keep_warning) {
+                        dock.warning = None;
+                    }
                     if committed_local {
                         if let Some(click) = dock.pending_local_session_click.take() {
                             send_local(local_writer, &ClientMessage::Mouse(click))?;
@@ -2297,18 +2393,23 @@ fn shell_rect_matches_sidebar_state(rect: ShellDockRect, state: &protocol::Shell
 
 fn candidate_shell_rect(
     endpoint: &Endpoint,
-    reported: Option<ShellDockRect>,
+    reported: Option<Option<ShellDockRect>>,
     current: Option<ShellDockRect>,
     owner: Option<ShellDockRect>,
 ) -> Option<ShellDockRect> {
+    // An endpoint that reported no dock has its sidebar hidden. Another
+    // endpoint's geometry would be painted over its panes.
+    if let Some(reported) = reported {
+        return reported;
+    }
     if matches!(endpoint, Endpoint::Local) {
         // A candidate frame can overtake its ShellDock control message. Keep
         // the last owner-local geometry until that authoritative message is
         // processed instead of flashing or clearing the entire navigation
         // shell during a remote-to-local switch.
-        reported.or(owner).or(current)
+        owner.or(current)
     } else {
-        reported.or(current).or(owner)
+        current.or(owner)
     }
 }
 
@@ -4563,6 +4664,7 @@ fn close_selector(
     // retries this request under backpressure; no pixel/frame clone is replayed.
     // Preserve an already prepared user switch instead of switching back.
     if dock.modal_restore.can_start(candidate.as_ref()) {
+        restart_deadline(candidate);
         let size = match dock.modal_restore.viewport() {
             Some(size) => size,
             None => crossterm::terminal::size()?,
@@ -4760,6 +4862,7 @@ fn request_user_switch(
         }
     }
     dock.warning = None;
+    dock.keep_warning = false;
     if dock.modal_restore.owns(candidate.as_ref(), active) {
         cancel_preparation(candidate, active, dock, |endpoint, interest| {
             send_interest(endpoint, interest, machines, local_writer)
@@ -4855,23 +4958,20 @@ fn request_switch_at_size(
             if !matches!(runtime.state, MachineState::Online) {
                 return Ok(());
             }
-            let control = runtime
-                .control
-                .as_ref()
-                .ok_or_else(|| anyhow!("remote session connection is not ready"))?;
+            let send = |message| send_surface(&endpoint, &message, machines, local_writer);
             if let Some(state) = sidebars {
-                control.send(&ClientMessage::ShellSidebars(state.clone()))?;
+                send(ClientMessage::ShellSidebars(state.clone()))?;
             }
-            control.send(&ClientMessage::ShellDockLayout(dock_layout(
+            send(ClientMessage::ShellDockLayout(dock_layout(
                 &endpoint,
                 machines,
                 local_workspace_count,
             )))?;
             let colors = host_colors.lock().ok().and_then(|colors| colors.clone());
             for message in prepare_surface_messages(&colors, super::client::graphics_supported()) {
-                control.send(&message)?;
+                send(message)?;
             }
-            control.send(&super::client::resize_message(cols, rows))?;
+            send(super::client::resize_message(cols, rows))?;
             *candidate = Some(SurfaceCandidate {
                 ticket: next_connection_generation(),
                 endpoint,
@@ -4937,8 +5037,167 @@ fn send_surface(
             .get(machine_id)
             .and_then(|machine| machine.endpoint(session))
             .and_then(|runtime| runtime.control.as_ref())
-            .ok_or_else(|| anyhow!("remote session connection is unavailable"))?
-            .send(message),
+            .ok_or_else(|| anyhow!("remote session connection is unavailable"))
+            .and_then(|control| control.send(message))
+            .map_err(|error| {
+                RemoteSendFailed {
+                    endpoint: endpoint.clone(),
+                    reason: error.to_string(),
+                }
+                .into()
+            }),
+    }
+}
+
+/// A machine could not take a message. Its link reports a lost connection on
+/// its own, so this must never end the client. See [`recover_remote_send`].
+#[derive(Debug)]
+struct RemoteSendFailed {
+    endpoint: Endpoint,
+    reason: String,
+}
+
+impl std::fmt::Display for RemoteSendFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for RemoteSendFailed {}
+
+/// Keep the client running when a machine cannot take a message: return to the
+/// local session if that machine was on screen, or stay on the active surface
+/// if it was only the target of a switch. Losing the local server still ends
+/// the client.
+#[allow(clippy::too_many_arguments)]
+fn recover_remote_send<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    error: anyhow::Error,
+    dock: &mut DockState,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    pending_endpoint: &mut Option<Endpoint>,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    terminal: &ratatui::Terminal<B>,
+) -> Result<()> {
+    let failed = error.downcast::<RemoteSendFailed>()?.endpoint;
+    if pending_endpoint
+        .as_ref()
+        .is_some_and(|pending| same_selection(pending, &failed))
+    {
+        *pending_endpoint = None;
+    }
+    dock.pending_workspace_menu = None;
+    dock.pending_local_session_click = None;
+    dock.dirty = true;
+    if same_selection(&failed, active) {
+        dock.warning = Some("active machine connection lost".to_string());
+        return prepare_local_failover(candidate, local_writer, terminal);
+    }
+    dock.warning = Some("machine connection lost while switching".to_string());
+    set_machine_form_error(dock, "Remote session connection lost.");
+    if candidate
+        .as_ref()
+        .is_some_and(|pending| same_selection(&pending.endpoint, &failed))
+    {
+        *candidate = None;
+        let _ = send_interest(&failed, SurfaceInterest::Suspended, machines, local_writer);
+    }
+    restore_active_surface(dock, active, candidate, machines, local_writer, terminal)
+}
+
+/// Repaint the active surface after a switch away from it failed. The target's
+/// frame or a closed selector may still be on screen. An open overlay does
+/// this itself when it closes.
+fn restore_active_surface<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    dock: &mut DockState,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    terminal: &ratatui::Terminal<B>,
+) -> Result<()> {
+    if candidate.is_some() || dock.overlay_open() {
+        return Ok(());
+    }
+    dock.keep_warning = true;
+    let size = terminal.size()?;
+    let restored = request_modal_restore(
+        dock,
+        active,
+        candidate,
+        machines,
+        local_writer,
+        (size.width, size.height),
+    );
+    match restored {
+        Err(_) if !matches!(active, Endpoint::Local) => {
+            prepare_local_failover(candidate, local_writer, terminal)
+        }
+        restored => restored,
+    }
+}
+
+/// Typing that arrived while the active surface was being restored. The server
+/// discards input until that surface is active again, so it waits here in
+/// order. Mouse input is not kept: it was aimed at a screen not yet redrawn.
+#[derive(Default)]
+struct HeldInput {
+    endpoint: Option<Endpoint>,
+    messages: Vec<ClientMessage>,
+    bytes: usize,
+}
+
+impl HeldInput {
+    const MAX_MESSAGES: usize = 1024;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Whether `message` was kept for `destination` instead of being sent.
+    fn hold(
+        &mut self,
+        destination: &Endpoint,
+        message: &ClientMessage,
+        active: &Endpoint,
+        candidate: Option<&SurfaceCandidate>,
+    ) -> bool {
+        let bytes = match message {
+            ClientMessage::Key(_) => 0,
+            ClientMessage::Paste(text) => text.len(),
+            ClientMessage::ClipboardImage(png) => png.len(),
+            _ => return false,
+        };
+        if destination != active
+            || candidate.is_none_or(|pending| pending.endpoint != *active)
+            || self.messages.len() >= Self::MAX_MESSAGES
+            || self.bytes.saturating_add(bytes) > Self::MAX_BYTES
+        {
+            return false;
+        }
+        self.bytes += bytes;
+        self.endpoint = Some(active.clone());
+        self.messages.push(message.clone());
+        true
+    }
+
+    /// Send what was held once the surface takes input again. It is dropped if
+    /// another endpoint became active: it was not typed for that one.
+    fn deliver(
+        &mut self,
+        active: &Endpoint,
+        candidate: Option<&SurfaceCandidate>,
+        mut send: impl FnMut(&ClientMessage) -> Result<()>,
+    ) -> Result<()> {
+        if self.messages.is_empty() || candidate.is_some_and(|pending| pending.endpoint == *active)
+        {
+            return Ok(());
+        }
+        let held = std::mem::take(self);
+        if held.endpoint.as_ref() == Some(active) {
+            for message in &held.messages {
+                send(message)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -8830,6 +9089,13 @@ mod tests {
             candidate_shell_rect(&Endpoint::Local, None, Some(owner), Some(owner)),
             Some(owner)
         );
+        for endpoint in [&endpoint, &Endpoint::Local] {
+            assert_eq!(
+                candidate_shell_rect(endpoint, Some(None), Some(owner), Some(owner)),
+                None,
+                "a hidden sidebar must not be covered with another endpoint's dock"
+            );
+        }
         assert_eq!(active_shell_rect(None), None);
     }
 

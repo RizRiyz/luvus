@@ -527,6 +527,12 @@ pub trait VtEngine: Send {
         0
     }
 
+    /// Revision of the newest current report older than `clock`, which is on
+    /// the clock of process start times.
+    fn program_status_revision_before(&self, _clock: std::time::Duration) -> Option<u64> {
+        None
+    }
+
     /// Clear only transient reports belonging to the absent producer boundary.
     fn program_status_process_exited_through(&mut self, _boundary: u64) {}
 

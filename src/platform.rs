@@ -1256,6 +1256,90 @@ pub fn process_start_marker(_pid: u32) -> Option<String> {
     None
 }
 
+/// When `pid` started, on the clock [`process_clock`] reads.
+///
+/// Derived from [`process_start_marker`], so `None` covers an exited process
+/// and a platform without start times.
+pub(crate) fn process_started_at(pid: u32) -> Option<std::time::Duration> {
+    process_start_time(&process_start_marker(pid)?)
+}
+
+/// `starttime` counts clock ticks since boot, including time spent suspended.
+#[cfg(target_os = "linux")]
+fn process_start_time(marker: &str) -> Option<std::time::Duration> {
+    let ticks: u64 = marker.parse().ok()?;
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|rate| *rate > 0)?;
+    let nanos = (ticks % per_second) * 1_000_000_000 / per_second;
+    Some(std::time::Duration::new(
+        ticks / per_second,
+        u32::try_from(nanos).ok()?,
+    ))
+}
+
+/// Seconds and microseconds since the Unix epoch.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn process_start_time(marker: &str) -> Option<std::time::Duration> {
+    let (seconds, micros) = marker.split_once('.')?;
+    let micros: u32 = micros.parse().ok().filter(|micros| *micros < 1_000_000)?;
+    Some(std::time::Duration::new(
+        seconds.parse().ok()?,
+        micros * 1_000,
+    ))
+}
+
+/// A FILETIME: 100 ns intervals since 1601.
+#[cfg(windows)]
+fn process_start_time(marker: &str) -> Option<std::time::Duration> {
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    const UNIX_EPOCH_TICKS: u64 = 11_644_473_600 * TICKS_PER_SECOND;
+    let ticks = marker
+        .strip_prefix("windows:")?
+        .parse::<u64>()
+        .ok()?
+        .checked_sub(UNIX_EPOCH_TICKS)?;
+    Some(std::time::Duration::new(
+        ticks / TICKS_PER_SECOND,
+        u32::try_from(ticks % TICKS_PER_SECOND * 100).ok()?,
+    ))
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd",
+    windows
+)))]
+fn process_start_time(_marker: &str) -> Option<std::time::Duration> {
+    None
+}
+
+/// Now, on the clock the OS stamps process starts with. Linux uses boot time,
+/// which a wall clock change does not move.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_clock() -> Option<std::time::Duration> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    Some(std::time::Duration::new(
+        u64::try_from(now.tv_sec).ok()?,
+        u32::try_from(now.tv_nsec).ok()?,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_clock() -> Option<std::time::Duration> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+}
+
 #[cfg(target_os = "freebsd")]
 fn freebsd_processes() -> Option<Vec<(u32, u32)>> {
     use std::mem::size_of;
@@ -2682,5 +2766,36 @@ mod acl_tests {
         let reopened = std::fs::File::open(&path).unwrap();
         assert!(!opened_file_is_user_private(&reopened));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        windows
+    ))]
+    #[test]
+    fn process_starts_and_the_process_clock_agree() {
+        use std::time::Duration;
+        #[cfg(not(windows))]
+        let mut command = std::process::Command::new("sleep");
+        #[cfg(windows)]
+        let mut command = std::process::Command::new("ping");
+        #[cfg(not(windows))]
+        command.arg("30");
+        #[cfg(windows)]
+        command.args(["-n", "30", "127.0.0.1"]);
+        command.stdout(std::process::Stdio::null());
+        let before = super::process_clock().expect("process clock");
+        let mut child = command.spawn().expect("child");
+        let after = super::process_clock().expect("process clock");
+        let started = super::process_started_at(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let started = started.expect("start of a live process");
+        // Linux rounds the start down to a clock tick.
+        let tick = Duration::from_millis(20);
+        assert!(started + tick >= before, "{started:?} before {before:?}");
+        assert!(started <= after + tick, "{started:?} after {after:?}");
     }
 }
