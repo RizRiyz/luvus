@@ -1110,7 +1110,7 @@ impl App {
         }
     }
 
-    fn clear_retained_file_filter(&mut self) {
+    pub(super) fn clear_retained_file_filter(&mut self) {
         if self.file_tree.filter.is_none() {
             return;
         }
@@ -2185,6 +2185,25 @@ mod tests {
         visible.handle_file_tree_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(visible.file_tree.visible_rows()[0].expanded);
         assert_eq!(visible.file_tree.cursor, 0);
+
+        // The clear button does the same after a click in the results.
+        let mut clicked = App::new(80, 24, std::sync::mpsc::channel().0).unwrap();
+        let root = seed_keyboard_tree(&mut clicked);
+        let nested = root.join("src/main.rs");
+        retained_filter(&mut clicked, nested.clone());
+        clicked.file_located = Some(nested);
+        clicked.file_filter_clear_rect = Some(ratatui::layout::Rect::new(0, 0, 4, 1));
+        clicked.handle_event(AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Down(
+                ratatui::crossterm::event::MouseButton::Left,
+            ),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(clicked.file_tree.filter.is_none());
+        assert_eq!(clicked.file_located, Some(root.join("src")));
+        assert_eq!(clicked.selected_file_row(), Some(0));
     }
 
     #[test]

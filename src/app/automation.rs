@@ -1484,9 +1484,37 @@ impl App {
         true
     }
 
-    pub(super) fn forget_automation_worker(&mut self, pane: crate::ids::PaneId) -> bool {
+    pub(super) fn forget_automation_worker(&mut self, pane: crate::ids::PaneId) {
         self.automation_worker_ended.remove(&pane);
-        self.automation_worker_panes.remove(&pane)
+        self.automation_worker_panes.remove(&pane);
+        self.automation_reused_panes.remove(&pane);
+    }
+
+    /// Hand a finished worker pane to the agent started in it next. That agent
+    /// is resumable once it reports a session of its own: the run's session is
+    /// dropped here, and discovery cannot tell the two conversations apart.
+    /// Returns whether the pane was a worker.
+    pub(super) fn reuse_automation_worker(&mut self, pane: crate::ids::PaneId) -> bool {
+        let current = self
+            .status
+            .get(&pane)
+            .and_then(|status| status.agent_session.clone());
+        // Without an observed end the only session known here is the run's.
+        let run = match self.automation_worker_ended.remove(&pane) {
+            Some(run) => run,
+            None => current.clone(),
+        };
+        if !self.automation_worker_panes.remove(&pane) {
+            return false;
+        }
+        if run.is_some() && run == current {
+            if let Some(status) = self.status.get_mut(&pane) {
+                status.agent_session = None;
+                status.agent_absent_scans = 0;
+            }
+        }
+        self.automation_reused_panes.insert(pane, run);
+        true
     }
 
     /// Whether a scheduled run still owns this pane.
@@ -1518,10 +1546,15 @@ impl App {
             return false;
         }
         if self.manifests.agent_in_processes(commands).is_none() {
-            self.automation_worker_ended.insert(pane);
+            // The first scan still sees the run's session; later ones retire it.
+            let run = self
+                .status
+                .get(&pane)
+                .and_then(|status| status.agent_session.clone());
+            self.automation_worker_ended.entry(pane).or_insert(run);
             return false;
         }
-        self.automation_worker_ended.contains(&pane) && self.forget_automation_worker(pane)
+        self.automation_worker_ended.contains_key(&pane) && self.reuse_automation_worker(pane)
     }
 
     /// Mirror native agent attention transitions into the automation-owned

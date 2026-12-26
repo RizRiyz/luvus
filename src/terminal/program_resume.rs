@@ -786,6 +786,7 @@ impl ProgramResume {
 
     pub(crate) fn needs_liveness(&self) -> bool {
         self.foreground_root.is_some()
+            || self.restored_job.is_some()
             || (!self.frozen
                 && self.owners.values().any(|record| {
                     record

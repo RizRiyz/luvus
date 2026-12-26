@@ -1918,7 +1918,7 @@ pub struct Workspace {
 
 /// A native agent session reported by an integration hook (M6), used to resume
 /// the agent after a restart (e.g. `claude --resume <id>`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentSession {
     pub agent: String,
     pub session_id: String,
@@ -2709,7 +2709,11 @@ pub struct App {
     pub(crate) automation_worker_panes: HashSet<PaneId>,
     /// Scheduled worker panes seen without an agent after their run ended. The
     /// next agent there was started by the user and ends the worker mark.
-    automation_worker_ended: HashSet<PaneId>,
+    /// Holds the session that run had reported.
+    automation_worker_ended: HashMap<PaneId, Option<AgentSession>>,
+    /// Former worker panes whose agent the user started, with the run's
+    /// session. Only a session that agent reports itself is saved for them.
+    pub(crate) automation_reused_panes: HashMap<PaneId, Option<AgentSession>>,
     /// Start of the oldest process below a pane root, from the scan being
     /// applied. See [`crate::event::ProcScan::child_started`].
     proc_child_started: HashMap<u32, Option<Duration>>,
@@ -3675,7 +3679,8 @@ impl App {
             backend_labels: HashMap::new(),
             backend_non_restorable: HashSet::new(),
             automation_worker_panes: HashSet::new(),
-            automation_worker_ended: HashSet::new(),
+            automation_worker_ended: HashMap::new(),
+            automation_reused_panes: HashMap::new(),
             proc_child_started: HashMap::new(),
             resume_watches: HashSet::new(),
             resume_jobs: HashMap::new(),
@@ -4573,7 +4578,8 @@ impl App {
             backend_labels,
             backend_non_restorable: HashSet::new(),
             automation_worker_panes,
-            automation_worker_ended: HashSet::new(),
+            automation_worker_ended: HashMap::new(),
+            automation_reused_panes: HashMap::new(),
             proc_child_started: HashMap::new(),
             resume_watches,
             resume_jobs: HashMap::new(),
@@ -10036,9 +10042,6 @@ impl App {
         cmds: &[String],
         child_started: &HashMap<u32, Option<Duration>>,
     ) {
-        /// Reports reach Luvus slightly after the program writes them, while
-        /// an agent needs longer than this to start and send its first one.
-        const REPORT_DELAY: Duration = Duration::from_millis(20);
         let (Some(pane), Some(st)) = (self.panes.get(&id), self.status.get_mut(&id)) else {
             return;
         };
@@ -10066,7 +10069,7 @@ impl App {
                 return;
             }
         };
-        let Some(boundary) = pane.program_status_revision_before(started + REPORT_DELAY) else {
+        let Some(boundary) = pane.program_status_revision_before(started) else {
             return;
         };
         pane.program_status_process_exited_through(boundary);
@@ -13644,6 +13647,8 @@ mod tests {
         for (started, bound, kept) in [
             (Some(Some(clock + minute)), false, false),
             (Some(Some(clock + minute)), true, false),
+            // A program may report right after it starts.
+            (Some(Some(clock)), false, true),
             (Some(Some(clock.saturating_sub(minute))), false, true),
             (Some(None), false, true),
             (None, false, true),

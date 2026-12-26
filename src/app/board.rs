@@ -588,10 +588,17 @@ impl App {
         }
         // A scheduled run is headless. Its native session must not come back
         // as an interactive conversation when the server restarts.
-        // A manual worker may reuse a pane an earlier scheduled run left behind.
-        self.forget_automation_worker(pane);
-        if matches!(launch, Some(TaskAgentLaunch::Automation(_))) {
-            self.automation_worker_panes.insert(pane);
+        match launch {
+            Some(TaskAgentLaunch::Automation(_)) => {
+                self.forget_automation_worker(pane);
+                self.automation_worker_panes.insert(pane);
+            }
+            // A manual worker may reuse a pane an earlier scheduled run left.
+            Some(TaskAgentLaunch::Manual { .. }) => {
+                self.reuse_automation_worker(pane);
+            }
+            // Nothing was started, so the pane still shows that run.
+            None => {}
         }
         self.orch.save();
         self.emit_event(
@@ -6885,6 +6892,74 @@ mod tests {
             Some(("codex".into(), "interactive-run".into()))
         );
         assert_eq!(saved_session(&snap, worker), None);
+    }
+
+    #[test]
+    fn an_agent_in_a_reused_worker_pane_never_saves_the_scheduled_conversation() {
+        let _env = crate::persist::test_env("worker-reused-session");
+        for reports_first in [false, true] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            let worker = start_scheduled_worker(&mut app, "r1").pane;
+            let cwd = app.panes[&worker].cwd.clone();
+            let _codex = FakeCodexHome::new("reused", &cwd, &["worker-run"]);
+            let root = app.panes[&worker]
+                .child_pid
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let scan = |app: &mut App, commands: &[&str]| {
+                let commands = commands.iter().map(|command| command.to_string()).collect();
+                app.apply_proc_scan(Some(std::collections::HashMap::from([(root, commands)])));
+            };
+            scan(&mut app, &["zsh", "codex"]);
+            report_session(&mut app, worker, "codex", "worker-run");
+            for task in &mut app.orch.tasks {
+                task.status = crate::orch::TaskStatus::Done;
+            }
+            // One scan sees the shell, the next already the user's agent.
+            scan(&mut app, &["zsh"]);
+            if reports_first {
+                report_session(&mut app, worker, "codex", "user-run");
+            }
+            scan(&mut app, &["zsh", "codex"]);
+            assert!(!app.automation_worker_panes.contains(&worker));
+            if !reports_first {
+                // Neither the old report nor the run found on disk is its own.
+                let snap = crate::persist::snapshot(&app);
+                assert_eq!(saved_session(&snap, worker), None);
+                report_session(&mut app, worker, "codex", "user-run");
+            }
+            let snap = crate::persist::snapshot(&app);
+            assert_eq!(
+                saved_session(&snap, worker),
+                Some(("codex".into(), "user-run".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_only_restart_keeps_the_worker_mark() {
+        let _env = crate::persist::test_env("worker-shell-only-restart");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let started = start_scheduled_worker(&mut app, "r1");
+        report_session(&mut app, started.pane, "codex", "worker-run");
+        let task = app.orch.tasks.last().unwrap().id.clone();
+        app.release_task_to_queue(&task).unwrap();
+        let again = app
+            .task_start_impl_with_submit(
+                &task,
+                None,
+                None,
+                TaskWorkerMode::Workspace,
+                Some(started.workspace_id.clone()),
+                None,
+                |_pane, _line| panic!("a shell-only start submits nothing"),
+            )
+            .unwrap();
+        assert_eq!(again.pane, started.pane);
+        assert!(app.automation_worker_panes.contains(&started.pane));
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(saved_session(&snap, started.pane), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! appended to Workspaces, direct native-protocol SSH endpoints, and
 //! generation-fenced surface switching.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender as Sender};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,7 @@ use crate::ipc::protocol::{
     PROTOCOL_VERSION,
 };
 use crate::machine::catalog::MachineProfile;
-use crate::machine::link::{self, LinkControl, LinkEvent, LinkTask};
+use crate::machine::link::{self, InputQueueFull, LinkControl, LinkEvent, LinkTask};
 
 const LINK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const LINK_HEALTH_IDLE: Duration = Duration::from_secs(5);
@@ -831,7 +831,7 @@ fn run_inner(
             }
         }
         keep_running!(
-            held_input.deliver(&active, candidate.as_ref(), |message| {
+            held_input.deliver(&active, candidate.as_ref(), Instant::now(), |message| {
                 send_surface(&active, message, &machines, &writer)
             }),
             ()
@@ -847,6 +847,9 @@ fn run_inner(
             )?;
         }
         let timeout = next_deadline(&machines, candidate.as_ref())
+            .into_iter()
+            .chain(held_input.retry_at)
+            .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let event = match timeout {
             Some(timeout) => match events_rx.recv_timeout(timeout) {
@@ -991,13 +994,24 @@ fn run_inner(
                     continue;
                 }
                 let destination = phase_endpoint.as_ref().unwrap_or(&active);
-                if held_input.hold(destination, &message, &active, candidate.as_ref()) {
-                    continue;
-                }
-                if let Err(error) = send_surface(destination, &message, &machines, &writer) {
-                    if destination != &active {
+                let mut route =
+                    held_input.route(destination, &message, &active, candidate.as_ref());
+                let mut failed = None;
+                if route == InputRoute::Send {
+                    failed = send_surface(destination, &message, &machines, &writer).err();
+                    if failed.is_some() && destination != &active {
                         continue;
                     }
+                    if failed.as_ref().is_some_and(input_queue_is_full) {
+                        failed = None;
+                        route = held_input.keep(&message, &active);
+                    }
+                }
+                if route == InputRoute::Refused {
+                    dock.warning = Some("session is not keeping up; input was dropped".to_string());
+                    dock.dirty = true;
+                }
+                if let Some(error) = failed {
                     if matches!(active, Endpoint::Local) {
                         return Err(error);
                     }
@@ -4820,6 +4834,8 @@ fn request_user_switch(
     machines: &mut HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
 ) -> Result<bool> {
+    // The warning of an earlier failed switch does not outlive this one.
+    dock.keep_warning = false;
     if let Endpoint::Remote {
         machine_id,
         session,
@@ -4862,7 +4878,6 @@ fn request_user_switch(
         }
     }
     dock.warning = None;
-    dock.keep_warning = false;
     if dock.modal_restore.owns(candidate.as_ref(), active) {
         cancel_preparation(candidate, active, dock, |endpoint, interest| {
             send_interest(endpoint, interest, machines, local_writer)
@@ -5042,6 +5057,7 @@ fn send_surface(
             .map_err(|error| {
                 RemoteSendFailed {
                     endpoint: endpoint.clone(),
+                    queue_full: error.is::<InputQueueFull>(),
                     reason: error.to_string(),
                 }
                 .into()
@@ -5054,6 +5070,7 @@ fn send_surface(
 #[derive(Debug)]
 struct RemoteSendFailed {
     endpoint: Endpoint,
+    queue_full: bool,
     reason: String,
 }
 
@@ -5117,10 +5134,16 @@ fn restore_active_surface<B: ratatui::backend::Backend<Error = std::io::Error> +
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
     terminal: &ratatui::Terminal<B>,
 ) -> Result<()> {
-    if candidate.is_some() || dock.overlay_open() {
+    if candidate
+        .as_ref()
+        .is_some_and(|pending| pending.endpoint != *active)
+    {
         return Ok(());
     }
     dock.keep_warning = true;
+    if candidate.is_some() || dock.overlay_open() {
+        return Ok(());
+    }
     let size = terminal.size()?;
     let restored = request_modal_restore(
         dock,
@@ -5130,75 +5153,152 @@ fn restore_active_surface<B: ratatui::backend::Backend<Error = std::io::Error> +
         local_writer,
         (size.width, size.height),
     );
-    match restored {
-        Err(_) if !matches!(active, Endpoint::Local) => {
-            prepare_local_failover(candidate, local_writer, terminal)
-        }
-        restored => restored,
-    }
+    failover_unless_restoring(restored, active, candidate, local_writer, terminal)
 }
 
-/// Typing that arrived while the active surface was being restored. The server
-/// discards input until that surface is active again, so it waits here in
-/// order. Mouse input is not kept: it was aimed at a screen not yet redrawn.
+/// Without a candidate the preparation failed and was rolled back: no frame is
+/// coming, and ordinary ones stay blocked, so the screen would stay as it is.
+fn failover_unless_restoring<
+    B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write,
+>(
+    restored: Result<()>,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    terminal: &ratatui::Terminal<B>,
+) -> Result<()> {
+    if !matches!(active, Endpoint::Local) && (restored.is_err() || candidate.is_none()) {
+        return prepare_local_failover(candidate, local_writer, terminal);
+    }
+    restored
+}
+
+/// Input the active surface could not take yet, kept in order.
+///
+/// While that surface is being restored the server discards input, so typing
+/// waits here. Mouse input does not: it was aimed at a screen not yet redrawn.
+/// When SSH falls behind, everything waits, so nothing overtakes the typing
+/// before it.
 #[derive(Default)]
 struct HeldInput {
     endpoint: Option<Endpoint>,
-    messages: Vec<ClientMessage>,
+    messages: VecDeque<ClientMessage>,
     bytes: usize,
+    /// Set while the queue is full. Nothing announces that it has room again.
+    retry_at: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputRoute {
+    /// Nothing is waiting; send it now.
+    Send,
+    Held,
+    /// Too much is waiting already. Sending it now would put it out of order.
+    Refused,
 }
 
 impl HeldInput {
     const MAX_MESSAGES: usize = 1024;
     const MAX_BYTES: usize = 16 * 1024 * 1024;
+    const RETRY: Duration = Duration::from_millis(25);
 
-    /// Whether `message` was kept for `destination` instead of being sent.
-    fn hold(
+    fn route(
         &mut self,
         destination: &Endpoint,
         message: &ClientMessage,
         active: &Endpoint,
         candidate: Option<&SurfaceCandidate>,
-    ) -> bool {
-        let bytes = match message {
-            ClientMessage::Key(_) => 0,
-            ClientMessage::Paste(text) => text.len(),
-            ClientMessage::ClipboardImage(png) => png.len(),
-            _ => return false,
+    ) -> InputRoute {
+        let restoring = candidate.is_some_and(|pending| pending.endpoint == *active);
+        let waits = if restoring {
+            matches!(
+                message,
+                ClientMessage::Key(_) | ClientMessage::Paste(_) | ClientMessage::ClipboardImage(_)
+            )
+        } else {
+            !self.messages.is_empty() && self.endpoint.as_ref() == Some(active)
         };
-        if destination != active
-            || candidate.is_none_or(|pending| pending.endpoint != *active)
-            || self.messages.len() >= Self::MAX_MESSAGES
+        if destination != active || !waits {
+            return InputRoute::Send;
+        }
+        self.keep(message, active)
+    }
+
+    fn keep(&mut self, message: &ClientMessage, active: &Endpoint) -> InputRoute {
+        if self.endpoint.as_ref() != Some(active) {
+            // What still waits was typed for another endpoint.
+            *self = Self::default();
+        }
+        let is_hover = |message: &ClientMessage| matches!(message, ClientMessage::Mouse(mouse) if mouse.kind == MouseEventKind::Moved);
+        if is_hover(message) && self.messages.back().is_some_and(is_hover) {
+            // Only the last position counts, and hovering must not fill this.
+            self.messages.pop_back();
+        }
+        let bytes = Self::size(message);
+        if self.messages.len() >= Self::MAX_MESSAGES
             || self.bytes.saturating_add(bytes) > Self::MAX_BYTES
         {
-            return false;
+            return InputRoute::Refused;
         }
         self.bytes += bytes;
         self.endpoint = Some(active.clone());
-        self.messages.push(message.clone());
-        true
+        self.messages.push_back(message.clone());
+        InputRoute::Held
     }
 
-    /// Send what was held once the surface takes input again. It is dropped if
-    /// another endpoint became active: it was not typed for that one.
+    fn size(message: &ClientMessage) -> usize {
+        match message {
+            ClientMessage::Paste(text) => text.len(),
+            ClientMessage::ClipboardImage(png) => png.len(),
+            _ => 0,
+        }
+    }
+
+    /// Send what was held once the surface takes input again, and keep the
+    /// rest when the queue fills. It is dropped if another endpoint became
+    /// active: it was not typed for that one.
     fn deliver(
         &mut self,
         active: &Endpoint,
         candidate: Option<&SurfaceCandidate>,
+        now: Instant,
         mut send: impl FnMut(&ClientMessage) -> Result<()>,
     ) -> Result<()> {
-        if self.messages.is_empty() || candidate.is_some_and(|pending| pending.endpoint == *active)
-        {
+        if self.retry_at.is_some_and(|at| at > now) {
             return Ok(());
         }
-        let held = std::mem::take(self);
-        if held.endpoint.as_ref() == Some(active) {
-            for message in &held.messages {
-                send(message)?;
+        self.retry_at = None;
+        if candidate.is_some_and(|pending| pending.endpoint == *active) {
+            return Ok(());
+        }
+        if self.endpoint.as_ref() == Some(active) {
+            while let Some(message) = self.messages.front() {
+                match send(message) {
+                    Ok(()) => {
+                        self.bytes -= Self::size(message);
+                        self.messages.pop_front();
+                    }
+                    Err(error) if input_queue_is_full(&error) => {
+                        self.retry_at = Some(now + Self::RETRY);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        *self = Self::default();
+                        return Err(error);
+                    }
+                }
             }
         }
+        *self = Self::default();
         Ok(())
     }
+}
+
+/// The link is only behind. Input can wait for it.
+fn input_queue_is_full(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RemoteSendFailed>()
+        .is_some_and(|failed| failed.queue_full)
 }
 
 fn remote_probe_preface(

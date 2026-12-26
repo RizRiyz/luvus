@@ -202,6 +202,15 @@ impl ClientHarness {
             &self.terminal,
         )
     }
+    pub fn after_restore_request(&mut self, restored: Result<()>) -> Result<()> {
+        failover_unless_restoring(
+            restored,
+            &self.active,
+            &mut self.candidate,
+            &self.writer,
+            &self.terminal,
+        )
+    }
     pub fn wire(&mut self) -> ClientMessage {
         protocol::read_message(&mut self.peer).unwrap()
     }

@@ -3503,7 +3503,7 @@ impl App {
             return;
         }
         if self.file_filter_clear_rect.is_some_and(hit) {
-            self.file_tree.clear_filter();
+            self.clear_retained_file_filter();
             self.files_focused = true;
             return;
         }

@@ -370,24 +370,26 @@ fn typing_during_a_restore_arrives_in_order_once_the_surface_is_active() {
     assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
 
     let mut held = HeldInput::default();
-    let mut hold = |h: &ClientHarness, message: &ClientMessage| {
-        held.hold(&Endpoint::Local, message, &h.active, h.candidate.as_ref())
+    let mut route = |h: &ClientHarness, message: &ClientMessage| {
+        held.route(&Endpoint::Local, message, &h.active, h.candidate.as_ref())
     };
-    assert!(hold(&h, &typed('l')));
-    assert!(hold(&h, &ClientMessage::Paste("s -l".into())));
+    assert_eq!(route(&h, &typed('l')), InputRoute::Held);
+    let paste = ClientMessage::Paste("s -l".into());
+    assert_eq!(route(&h, &paste), InputRoute::Held);
     let click = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 1,
         row: 1,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(
-        !hold(&h, &click),
+    assert_eq!(
+        route(&h, &click),
+        InputRoute::Send,
         "a click aimed at the old screen is not kept"
     );
 
     let mut sent = Vec::new();
-    held.deliver(&h.active, h.candidate.as_ref(), |message| {
+    held.deliver(&h.active, h.candidate.as_ref(), Instant::now(), |message| {
         sent.push(message.clone());
         Ok(())
     })
@@ -402,7 +404,7 @@ fn typing_during_a_restore_arrives_in_order_once_the_surface_is_active() {
     )
     .unwrap();
     assert_activated(&mut h);
-    held.deliver(&h.active, h.candidate.as_ref(), |message| {
+    held.deliver(&h.active, h.candidate.as_ref(), Instant::now(), |message| {
         sent.push(message.clone());
         Ok(())
     })
@@ -412,13 +414,14 @@ fn typing_during_a_restore_arrives_in_order_once_the_surface_is_active() {
         [ClientMessage::Key(key), ClientMessage::Paste(text)]
             if key.code == KeyCode::Char('l') && text == "s -l"
     ));
-    assert!(
-        !held.hold(
+    assert_eq!(
+        held.route(
             &Endpoint::Local,
             &typed('x'),
             &h.active,
             h.candidate.as_ref()
         ),
+        InputRoute::Send,
         "typing goes straight through again"
     );
 }
@@ -440,14 +443,169 @@ fn held_typing_never_reaches_another_machine() {
     let mut held = HeldInput::default();
     // Switching away leaves the active surface taking input as usual.
     let candidate = preparing(box_b.clone());
-    assert!(!held.hold(&box_a, &typed('x'), &box_a, candidate.as_ref()));
+    let mut route = |to: &Endpoint, candidate: &Option<SurfaceCandidate>| {
+        held.route(to, &typed('x'), &box_a, candidate.as_ref())
+    };
+    assert_eq!(route(&box_a, &candidate), InputRoute::Send);
     let candidate = preparing(box_a.clone());
-    assert!(!held.hold(&box_b, &typed('x'), &box_a, candidate.as_ref()));
-    assert!(held.hold(&box_a, &typed('x'), &box_a, candidate.as_ref()));
+    assert_eq!(route(&box_b, &candidate), InputRoute::Send);
+    assert_eq!(route(&box_a, &candidate), InputRoute::Held);
     for active in [&box_b, &box_a] {
-        held.deliver(active, None, |_| panic!("typed for a machine that is gone"))
-            .unwrap();
+        held.deliver(active, None, Instant::now(), |_| {
+            panic!("typed for a machine that is gone")
+        })
+        .unwrap();
     }
+
+    // Nor does it join what is typed for the next one.
+    assert_eq!(held.keep(&typed('a'), &box_a), InputRoute::Held);
+    assert_eq!(held.keep(&typed('b'), &box_b), InputRoute::Held);
+    let mut sent = Vec::new();
+    held.deliver(&box_b, None, Instant::now(), |message| {
+        sent.push(message.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(sent.as_slice(), [ClientMessage::Key(key)] if key.code == KeyCode::Char('b')));
+}
+
+#[test]
+fn a_full_queue_delays_input_without_dropping_or_reordering_it() {
+    let active = remote("slow");
+    let full = || {
+        anyhow::Error::from(RemoteSendFailed {
+            endpoint: remote("slow"),
+            queue_full: true,
+            reason: "full".into(),
+        })
+    };
+    let mouse = |kind| {
+        ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut held = HeldInput::default();
+    assert_eq!(
+        held.route(&active, &typed('a'), &active, None),
+        InputRoute::Send
+    );
+    // The direct send met a full queue. Later input waits behind it, a click
+    // included: it could move the focus before the typing arrives.
+    assert_eq!(held.keep(&typed('a'), &active), InputRoute::Held);
+    for message in [
+        typed('b'),
+        mouse(MouseEventKind::Down(MouseButton::Left)),
+        mouse(MouseEventKind::Moved),
+        mouse(MouseEventKind::Moved),
+        typed('c'),
+    ] {
+        assert_eq!(
+            held.route(&active, &message, &active, None),
+            InputRoute::Held
+        );
+    }
+
+    let mut now = Instant::now();
+    let mut sent = Vec::new();
+    let mut attempts = 0;
+    while !held.messages.is_empty() {
+        // Room for two messages each time SSH catches up.
+        let mut room = 2;
+        held.deliver(&active, None, now, |message| {
+            attempts += 1;
+            if room == 0 {
+                return Err(full());
+            }
+            room -= 1;
+            sent.push(message.clone());
+            Ok(())
+        })
+        .unwrap();
+        if let Some(at) = held.retry_at {
+            assert!(at > now, "the client must sleep until the retry");
+            held.deliver(&active, None, now, |_| panic!("retried too early"))
+                .unwrap();
+            now = at;
+        }
+    }
+    assert_eq!(attempts, 7);
+    assert!(held.retry_at.is_none());
+    assert!(matches!(
+        sent.as_slice(),
+        [
+            ClientMessage::Key(a),
+            ClientMessage::Key(b),
+            ClientMessage::Mouse(_),
+            ClientMessage::Mouse(_),
+            ClientMessage::Key(c),
+        ] if [a.code, b.code, c.code] == ['a', 'b', 'c'].map(KeyCode::Char)
+    ));
+
+    // Beyond the limit, new input is refused rather than sent ahead.
+    for _ in 0..HeldInput::MAX_MESSAGES {
+        assert_eq!(held.keep(&typed('x'), &active), InputRoute::Held);
+    }
+    assert_eq!(
+        held.route(&active, &typed('y'), &active, None),
+        InputRoute::Refused
+    );
+    // A connection that is really gone still reaches the usual recovery.
+    let lost = held.deliver(&active, None, now, |_| {
+        Err(RemoteSendFailed {
+            endpoint: remote("slow"),
+            queue_full: false,
+            reason: "closed".into(),
+        }
+        .into())
+    });
+    assert!(lost.is_err() && held.messages.is_empty());
+}
+
+#[test]
+fn a_restore_that_did_not_start_returns_to_the_local_session() {
+    let _env = crate::persist::test_env("restore-not-started");
+    let mut h = ClientHarness::new();
+    h.after_restore_request(Ok(())).unwrap();
+    assert!(
+        h.candidate.is_none(),
+        "the local session is already on screen"
+    );
+
+    h.active = remote("box");
+    h.after_restore_request(Ok(())).unwrap();
+    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
+    assert!(matches!(
+        h.wire(),
+        ClientMessage::SurfaceInterest(SurfaceInterest::Prepared)
+    ));
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+}
+
+#[test]
+fn a_switch_that_fails_in_the_selector_still_says_why_after_it_closes() {
+    let _env = crate::persist::test_env("restore-warning-selector");
+    let mut h = ClientHarness::new();
+    h.open_selector();
+    h.paint_dock().unwrap();
+    let error = h.send_to(&remote("lost"), &typed('x')).unwrap_err();
+    h.recover(error).unwrap();
+    assert!(h.candidate.is_none(), "the open selector restores on close");
+    h.close_selector().unwrap();
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    h.surface(
+        Endpoint::Local,
+        ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert_activated(&mut h);
+    assert!(h.dock.warning.is_some());
 }
 
 #[test]

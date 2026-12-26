@@ -2092,6 +2092,37 @@ pub fn spawn_reaped(command: &mut std::process::Command) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        windows
+    ))]
+    #[test]
+    fn process_starts_and_the_process_clock_agree() {
+        use std::time::Duration;
+        #[cfg(not(windows))]
+        let mut command = std::process::Command::new("sleep");
+        #[cfg(windows)]
+        let mut command = std::process::Command::new("ping");
+        #[cfg(not(windows))]
+        command.arg("30");
+        #[cfg(windows)]
+        command.args(["-n", "30", "127.0.0.1"]);
+        command.stdout(std::process::Stdio::null());
+        let before = super::process_clock().expect("process clock");
+        let mut child = command.spawn().expect("child");
+        let after = super::process_clock().expect("process clock");
+        let started = super::process_started_at(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let started = started.expect("start of a live process");
+        // Linux rounds the start down to a clock tick.
+        let tick = Duration::from_millis(20);
+        assert!(started + tick >= before, "{started:?} before {before:?}");
+        assert!(started <= after + tick, "{started:?} after {after:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn open_file_target_raises_a_low_soft_limit_within_the_hard_limit() {
@@ -2766,36 +2797,5 @@ mod acl_tests {
         let reopened = std::fs::File::open(&path).unwrap();
         assert!(!opened_file_is_user_private(&reopened));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        windows
-    ))]
-    #[test]
-    fn process_starts_and_the_process_clock_agree() {
-        use std::time::Duration;
-        #[cfg(not(windows))]
-        let mut command = std::process::Command::new("sleep");
-        #[cfg(windows)]
-        let mut command = std::process::Command::new("ping");
-        #[cfg(not(windows))]
-        command.arg("30");
-        #[cfg(windows)]
-        command.args(["-n", "30", "127.0.0.1"]);
-        command.stdout(std::process::Stdio::null());
-        let before = super::process_clock().expect("process clock");
-        let mut child = command.spawn().expect("child");
-        let after = super::process_clock().expect("process clock");
-        let started = super::process_started_at(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-        let started = started.expect("start of a live process");
-        // Linux rounds the start down to a clock tick.
-        let tick = Duration::from_millis(20);
-        assert!(started + tick >= before, "{started:?} before {before:?}");
-        assert!(started <= after + tick, "{started:?} after {after:?}");
     }
 }

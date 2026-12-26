@@ -1758,4 +1758,21 @@ fn arguments_are_hidden_only_while_the_restored_job_runs() {
     );
     assert!(!state.hide_process_arguments());
     assert!(!state.watches_restored_job());
+
+    // A cleared hint leaves nothing else that asks for scans, and both misses
+    // must still be seen in a quiet pane.
+    let private = feed(NVIM, TIME).command().unwrap().to_private();
+    let mut state = ProgramResume::restore(Some(private));
+    state.track_foreground_marker(observed_dir().join("resume-cleared-hint.live"));
+    state.adopt_spawned_root(50, "shell-start", false);
+    state.owners.clear();
+    state.unfreeze();
+    assert!(state.command().is_none());
+    for _ in 0..2 {
+        assert!(state.needs_liveness());
+        assert!(state.foreground_watch().is_some());
+        state.note_foreground(false, now);
+    }
+    assert!(!state.needs_liveness());
+    assert!(!state.hide_process_arguments());
 }

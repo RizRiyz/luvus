@@ -46,6 +46,18 @@ pub(crate) struct LinkControl {
     queued_bytes: Arc<AtomicUsize>,
 }
 
+/// SSH has not taken the queued messages yet. The link may still be healthy.
+#[derive(Debug)]
+pub(crate) struct InputQueueFull;
+
+impl std::fmt::Display for InputQueueFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("remote input queue is full")
+    }
+}
+
+impl std::error::Error for InputQueueFull {}
+
 pub(crate) enum LinkEvent {
     Message {
         machine_id: String,
@@ -84,12 +96,22 @@ impl LinkControl {
                     .checked_add(length)
                     .filter(|total| *total <= INPUT_BYTE_BUDGET)
             })
-            .map_err(|_| anyhow!("remote input exceeds queue limit"))?;
-        if self.writer.try_send(Some(bytes)).is_err() {
+            .map_err(|_| {
+                if length > INPUT_BYTE_BUDGET {
+                    anyhow!("remote input exceeds queue limit")
+                } else {
+                    InputQueueFull.into()
+                }
+            })?;
+        self.writer.try_send(Some(bytes)).map_err(|error| {
             self.queued_bytes.fetch_sub(length, Ordering::AcqRel);
-            return Err(anyhow!("remote input queue unavailable"));
-        }
-        Ok(())
+            match error {
+                mpsc::TrySendError::Full(_) => InputQueueFull.into(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    anyhow!("remote input queue unavailable")
+                }
+            }
+        })
     }
 
     pub fn close(&self) {
@@ -505,7 +527,7 @@ mod tests {
         #[cfg(windows)]
         let child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
         // SSH has not taken anything yet.
-        let (writer, _unread) = mpsc::sync_channel(INPUT_QUEUE);
+        let (writer, unread) = mpsc::sync_channel(INPUT_QUEUE);
         let control = LinkControl {
             writer,
             child: Arc::new(Mutex::new(child)),
@@ -517,6 +539,17 @@ mod tests {
                 .send(&ClientMessage::HealthCheck { nonce: 1 })
                 .unwrap();
         }
+        // SSH being behind is told apart from a connection that is gone.
+        let error =
+            std::iter::repeat_with(|| control.send(&ClientMessage::HealthCheck { nonce: 1 }))
+                .find_map(Result::err)
+                .unwrap();
+        assert!(error.is::<InputQueueFull>());
+        drop(unread);
+        let error = control
+            .send(&ClientMessage::HealthCheck { nonce: 1 })
+            .unwrap_err();
+        assert!(!error.is::<InputQueueFull>());
         let _ = control.child.lock().unwrap().wait();
     }
 }
