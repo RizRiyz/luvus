@@ -187,6 +187,21 @@ impl ClientHarness {
             &self.writer,
         )
     }
+    pub fn send_to(&self, endpoint: &Endpoint, message: &ClientMessage) -> Result<()> {
+        send_surface(endpoint, message, &self.machines, &self.writer)
+    }
+    pub fn recover(&mut self, error: anyhow::Error) -> Result<()> {
+        recover_remote_send(
+            error,
+            &mut self.dock,
+            &self.active,
+            &mut self.candidate,
+            &mut self.pending,
+            &self.machines,
+            &self.writer,
+            &self.terminal,
+        )
+    }
     pub fn wire(&mut self) -> ClientMessage {
         protocol::read_message(&mut self.peer).unwrap()
     }

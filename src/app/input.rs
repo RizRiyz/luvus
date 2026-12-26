@@ -1236,6 +1236,7 @@ impl App {
             AppEvent::ProcScanned(found) => {
                 let scan_succeeded = found.commands.is_some();
                 self.apply_resume_liveness(found.resume, found.foreground);
+                self.proc_child_started = found.child_started;
                 let changed = self.apply_proc_scan(found.commands);
                 if scan_succeeded {
                     changed | self.reconcile_durable_active_targets(None)
@@ -1392,6 +1393,7 @@ impl App {
                     Some(entries) => self.file_tree.apply_dir(path.clone(), entries),
                     None => self.file_tree.apply_dir_failed(path.clone()),
                 }
+                self.follow_located_file();
                 self.finish_pending_files_api(&path);
                 true
             }
@@ -3209,21 +3211,35 @@ impl App {
                             let marker_style = self.config.layout.diff_marker_style;
                             v.ensure_horizontal_visible(rect.width, marker_style, is_split);
                         } else {
-                            let rows = if is_split {
-                                v.split_rows.len()
+                            // Scrolling down stops once the last row is in
+                            // view. Heights count wrapped rows and note cards,
+                            // so a long wrapped diff still reaches its end and
+                            // a short one stays put. An open note editor adds
+                            // rows these heights do not include.
+                            let marker_style = self.config.layout.diff_marker_style;
+                            let max_scroll = if scroll < 0 {
+                                0
+                            } else if v.note_draft.is_some() {
+                                usize::MAX
                             } else {
-                                v.stack_rows.len()
+                                let notes =
+                                    crate::ui::stack_note_index(v, &self.diff.notes, rect.width);
+                                let max = if is_split {
+                                    crate::ui::split_max_scroll
+                                } else {
+                                    crate::ui::stack_max_scroll
+                                };
+                                max(v, &notes, viewport, rect.width, marker_style)
                             };
                             if is_split {
                                 let current = v.split_row_for_stack(v.scroll);
                                 let split = if scroll < 0 {
                                     current.saturating_sub(3)
                                 } else {
-                                    current.saturating_add(3).min(
-                                        rows.saturating_sub(viewport)
-                                            .max(current.saturating_add(1))
-                                            .min(rows.saturating_sub(1)),
-                                    )
+                                    current
+                                        .saturating_add(3)
+                                        .min(max_scroll.max(current))
+                                        .min(v.split_rows.len().saturating_sub(1))
                                 };
                                 if let Some(stack) = v.stack_row_for_split(split) {
                                     v.scroll = stack;
@@ -3233,7 +3249,11 @@ impl App {
                                 v.scroll = v.scroll.saturating_sub(3);
                                 v.selected = v.scroll;
                             } else {
-                                v.scroll = v.scroll.saturating_add(3).min(rows.saturating_sub(1));
+                                v.scroll = v
+                                    .scroll
+                                    .saturating_add(3)
+                                    .min(max_scroll.max(v.scroll))
+                                    .min(v.stack_rows.len().saturating_sub(1));
                                 v.selected = v.scroll;
                             }
                         }

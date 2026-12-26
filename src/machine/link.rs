@@ -20,6 +20,9 @@ use crate::ipc::protocol::{self, ClientMessage, ServerMessage};
 use super::catalog::MachineProfile;
 
 const INPUT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+/// One switch sends up to nine small messages at once, and a second click can
+/// follow before SSH takes the first. `INPUT_BYTE_BUDGET` bounds the memory.
+const INPUT_QUEUE: usize = 64;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
@@ -151,7 +154,7 @@ fn start_child(
                 .expect("one SSH pipe was not captured"));
         }
     };
-    let (send, receive) = mpsc::sync_channel::<Option<Vec<u8>>>(8);
+    let (send, receive) = mpsc::sync_channel::<Option<Vec<u8>>>(INPUT_QUEUE);
     let control = LinkControl {
         writer: send,
         child: Arc::new(Mutex::new(child)),
@@ -493,5 +496,27 @@ mod tests {
             "remote-client-bridge".to_string(),
             "--existing-only".to_string()
         ]));
+    }
+
+    #[test]
+    fn two_quick_switches_fit_the_input_queue() {
+        #[cfg(not(windows))]
+        let child = Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        // SSH has not taken anything yet.
+        let (writer, _unread) = mpsc::sync_channel(INPUT_QUEUE);
+        let control = LinkControl {
+            writer,
+            child: Arc::new(Mutex::new(child)),
+            closed: Arc::new(AtomicBool::new(false)),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        for _ in 0..2 * 9 {
+            control
+                .send(&ClientMessage::HealthCheck { nonce: 1 })
+                .unwrap();
+        }
+        let _ = control.child.lock().unwrap().wait();
     }
 }

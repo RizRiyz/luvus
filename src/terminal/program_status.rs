@@ -85,6 +85,9 @@ pub struct ProgramStatusRecord {
     // Sequence identifies a result independently of LRU recency.
     result_sequence: u64,
     update_sequence: u64,
+    // On the clock of process start times. A report older than every process
+    // in the pane was sent by one that has exited.
+    reported_at: Option<std::time::Duration>,
     done_read: bool,
     left_behind: bool,
     shown_app: Option<String>,
@@ -128,6 +131,11 @@ impl ProgramStatusStore {
         self.records.values().any(|record| !record.left_behind)
     }
 
+    /// Record count and whether any of them still has authority.
+    pub(crate) fn current_shape(&self) -> (usize, bool) {
+        (self.records.len(), self.has_current_reports())
+    }
+
     /// Preserve read confirmation for the same result, not merely the same ID.
     pub(crate) fn preserve_done_reads(&mut self, previous: &Self) {
         for (id, record) in &mut self.records {
@@ -161,6 +169,16 @@ impl ProgramStatusStore {
 
     pub(crate) fn revision(&self) -> u64 {
         self.last_sequence
+    }
+
+    /// Revision of the newest current report that arrived before `clock`.
+    pub(crate) fn revision_before(&self, clock: std::time::Duration) -> Option<u64> {
+        self.records
+            .values()
+            .filter(|record| !record.left_behind)
+            .filter(|record| record.reported_at.is_some_and(|at| at < clock))
+            .map(|record| record.update_sequence)
+            .max()
     }
 
     /// Confirmed producer exit only ends reports at/before the first absent
@@ -298,6 +316,7 @@ impl ProgramStatusStore {
                 message: report.message,
                 result_sequence,
                 update_sequence: self.last_sequence,
+                reported_at: crate::platform::process_clock(),
                 done_read,
                 left_behind: false,
                 shown_app: None,
@@ -964,5 +983,19 @@ mod tests {
         assert!(parse_report(b"state=done:msg=YQ=").is_none());
         assert!(parse_report(b"state=done:msg===").is_none());
         assert!(parse_report(b"state=done:app=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none());
+    }
+
+    #[test]
+    fn reports_are_dated_so_an_older_sender_can_be_ruled_out() {
+        let mut store = ProgramStatusStore::default();
+        let Some(before) = crate::platform::process_clock() else {
+            return;
+        };
+        store.apply(parse_report(b"state=blocked:id=old").unwrap());
+        let later = before + std::time::Duration::from_secs(60);
+        assert_eq!(store.revision_before(before), None);
+        assert_eq!(store.revision_before(later), Some(1));
+        store.apply(parse_report(b"state=working:id=new").unwrap());
+        assert_eq!(store.revision_before(later), Some(2));
     }
 }

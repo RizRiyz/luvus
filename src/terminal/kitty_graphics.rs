@@ -815,8 +815,10 @@ impl PaneGraphics {
                 source_y: placement.source_y,
                 source_width: placement.source_width,
                 source_height: placement.source_height,
-                x_offset: placement.x_offset,
-                y_offset: placement.y_offset,
+                // An offset starts the image inside its first cell. A larger
+                // one would push it over the neighboring pane.
+                x_offset: placement.x_offset.min(cell_width_px.saturating_sub(1)),
+                y_offset: placement.y_offset.min(cell_height_px.saturating_sub(1)),
                 scroll_offset,
             });
         }

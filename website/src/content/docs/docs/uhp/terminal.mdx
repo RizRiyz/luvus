@@ -163,6 +163,11 @@ after it are kept, and results are retained. Retained results left behind by a
 prompt or confirmed producer exit remain queryable, but do not override a new
 agent's screen-derived state or `agent.send` prompt readiness unless fresh
 OSC 7501 reports arrive.
+When a scan finds
+a known agent below the pane's shell, `idle`, `working`, and `blocked` records
+older than every process below that shell are also removed: whatever sent them has
+exited, so a new agent does not start with the previous program's status. A
+wrapper or background job that is still running keeps its records.
 Status emitted by the shell itself
 with no child process is treated the same way. This needs a working process
 scan, so a pane whose root is not a shell (an SSH session, or a program launched

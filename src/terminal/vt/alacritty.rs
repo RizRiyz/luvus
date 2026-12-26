@@ -195,9 +195,11 @@ impl EventListener for EventProxy {
             }
             Event::ProgramStatusPromptStart => {
                 if let Ok(mut pending) = self.program_status.lock() {
-                    let count = pending.records.records().count();
+                    // Leaving a result behind keeps its record but ends its
+                    // authority, which the app must also hear about.
+                    let before = pending.records.current_shape();
                     pending.records.prompt_start();
-                    pending.changed |= count != pending.records.records().count();
+                    pending.changed |= before != pending.records.current_shape();
                     if pending.changed {
                         self.tx.notify_program_status();
                     }
@@ -205,9 +207,9 @@ impl EventListener for EventProxy {
             }
             Event::ProgramStatusCommandStart => {
                 if let Ok(mut pending) = self.program_status.lock() {
-                    let count = pending.records.records().count();
+                    let before = pending.records.current_shape();
                     pending.records.command_start();
-                    pending.changed |= count != pending.records.records().count();
+                    pending.changed |= before != pending.records.current_shape();
                     if pending.changed {
                         self.tx.notify_program_status();
                     }
@@ -1526,6 +1528,14 @@ impl VtEngine for AlacrittyEngine {
             .unwrap_or(0)
     }
 
+    fn program_status_revision_before(&self, clock: std::time::Duration) -> Option<u64> {
+        self.program_status
+            .lock()
+            .ok()?
+            .records
+            .revision_before(clock)
+    }
+
     fn program_status_process_exited_through(&mut self, boundary: u64) {
         if let Ok(mut pending) = self.program_status.lock() {
             pending.records.clear_transient_through(boundary);
@@ -2174,11 +2184,10 @@ impl AlacrittyEngine {
                 }
             }
         }
-        for (from, to) in remap {
-            self.term.replace_graphics_anchor(from, to);
-            if to != 0 && self.gc_active {
-                self.gc_live.insert(to);
-            }
+        self.term.replace_graphics_anchors(&remap);
+        if self.gc_active {
+            self.gc_live
+                .extend(remap.into_values().filter(|to| *to != 0));
         }
     }
 
@@ -5074,5 +5083,85 @@ mod tests {
         let after = engine.cursor();
         assert!(!after.appearance.explicit);
         assert_eq!(after.x, before.x);
+    }
+
+    #[test]
+    fn cursor_blink_modes_do_not_replace_the_terminals_own_cursor() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
+        let reported = |engine: &mut super::AlacrittyEngine| {
+            engine.advance(b"\x1b[?12$p");
+            rx.try_iter()
+                .filter_map(|action| match action {
+                    crate::terminal::pty::InputAction::Bytes(bytes) => Some(bytes),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        // `tput cnorm` ends with this reset on many terminals.
+        engine.advance(b"\x1b[?12l\x1b[?25h");
+        assert!(!engine.cursor().appearance.explicit);
+        assert_eq!(reported(&mut engine), b"\x1b[?12;2$y");
+        engine.advance(b"\x1b[?12h");
+        assert!(!engine.cursor().appearance.explicit);
+        assert_eq!(reported(&mut engine), b"\x1b[?12;1$y");
+
+        // A style the program did ask for still follows the blink mode.
+        engine.advance(b"\x1b[6 q\x1b[?12h");
+        let cursor = engine.cursor().appearance;
+        assert!(cursor.explicit && cursor.blinking);
+        assert_eq!(cursor.shape, super::CursorShape::Beam);
+        engine.advance(b"\x1b[?12l");
+        let cursor = engine.cursor().appearance;
+        assert!(cursor.explicit && !cursor.blinking);
+        engine.advance(b"\x1b[0 q");
+        assert!(!engine.cursor().appearance.explicit);
+    }
+
+    #[test]
+    fn a_prompt_that_only_leaves_a_result_behind_reaches_the_app() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
+        engine.advance(b"\x1b]7501;state=done\x07");
+        let store = engine.take_pending_program_status().unwrap();
+        assert!(store.has_current_reports());
+        engine.advance(b"\x1b]133;A\x07");
+        let store = engine
+            .take_pending_program_status()
+            .expect("losing authority is a change");
+        assert!(!store.is_empty() && !store.has_current_reports());
+        engine.advance(b"\x1b]133;A\x07");
+        assert!(engine.take_pending_program_status().is_none());
+    }
+
+    #[test]
+    fn kitty_offsets_stay_inside_the_first_cell() {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(24, 8, tx, 64 * 1024);
+        e.advance(&kitty_command("c=1,r=1,C=1,X=500,Y=400"));
+        let placed = e.kitty_visible_placements(10, 20);
+        assert_eq!((placed[0].x_offset, placed[0].y_offset), (9, 19));
+    }
+
+    #[test]
+    fn many_image_rows_reflow_to_real_anchors() {
+        use alacritty_terminal::grid::GRAPHICS_TEMP_ANCHOR;
+        let (tx, _rx) = channel();
+        let mut e = open_engine(24, 8, tx, 4 * 1024 * 1024);
+        for row in 0..600 {
+            e.advance(format!("{row:0>20}").as_bytes());
+            e.advance(&kitty_command("c=1,r=1,C=1"));
+            e.advance(b"wxyz\r\n");
+        }
+        for columns in [9, 24, 13] {
+            e.resize(columns, 8);
+            let mut anchors = 0;
+            e.term.for_each_graphics_anchor(|anchor| {
+                anchors += 1;
+                assert!(anchor < GRAPHICS_TEMP_ANCHOR, "{columns} columns: {anchor}");
+            });
+            assert!(anchors >= 600, "{columns} columns kept {anchors} anchors");
+        }
     }
 }

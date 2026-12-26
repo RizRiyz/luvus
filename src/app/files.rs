@@ -274,6 +274,82 @@ impl App {
             self.ensure_file_tree();
             let len = self.file_tree.visible_rows().len();
             self.file_tree.cursor = self.file_tree.cursor.min(len.saturating_sub(1));
+            // Focusing the dock is an explicit choice of the highlighted row,
+            // unless a search or filter still owns the selection.
+            if !self.follow_located_file()
+                && self.file_tree.filter.is_none()
+                && !self.file_search.active()
+            {
+                self.note_file_search_move();
+            }
+        }
+    }
+
+    /// Move the cursor to the row of the selected path after rows changed
+    /// around it. Returns whether that path is still listed.
+    pub(super) fn follow_located_file(&mut self) -> bool {
+        if self.file_tree.filter.is_some() {
+            return false;
+        }
+        let Some(path) = self.file_located.clone() else {
+            return false;
+        };
+        let Some(index) = self
+            .file_tree
+            .visible_rows()
+            .iter()
+            .position(|row| row.path == path)
+        else {
+            return false;
+        };
+        self.file_tree.cursor = index;
+        true
+    }
+
+    /// The row Enter and the action menu act on, for the highlight. A selected
+    /// file that disappeared leaves no highlighted replacement.
+    pub(crate) fn selected_file_row(&mut self) -> Option<usize> {
+        if !self.files_focused {
+            return None;
+        }
+        let cursor = self.file_tree.cursor;
+        let selected = match &self.file_tree.filter {
+            Some(filter) if filter.activation_blocked => return None,
+            Some(filter) => filter.selected_path.clone(),
+            None => self.file_located.clone(),
+        };
+        let Some(selected) = selected else {
+            return Some(cursor);
+        };
+        self.file_tree
+            .visible_rows()
+            .get(cursor)
+            .is_some_and(|row| row.path == selected)
+            .then_some(cursor)
+    }
+
+    /// Keep the selection on a file the user renamed or deleted here. A file
+    /// that vanished for any other reason stays selected, so its replacement
+    /// row is not acted on by accident.
+    pub(super) fn follow_file_mutation(
+        &mut self,
+        source: &std::path::Path,
+        destination: Option<&std::path::Path>,
+    ) {
+        for selected in [&mut self.file_located, &mut self.file_search_origin] {
+            let Some(rest) = selected
+                .as_deref()
+                .and_then(|path| path.strip_prefix(source).ok())
+            else {
+                continue;
+            };
+            *selected = destination.map(|destination| {
+                if rest.as_os_str().is_empty() {
+                    destination.to_path_buf()
+                } else {
+                    destination.join(rest)
+                }
+            });
         }
     }
 
@@ -284,6 +360,7 @@ impl App {
         let show = !self.file_tree.show_hidden;
         self.file_tree.show_hidden = show;
         self.file_tree.scroll = 0;
+        self.follow_located_file();
         self.config.layout.files_show_hidden = show;
         self.persist_config();
     }
@@ -308,6 +385,9 @@ impl App {
     /// `target` — the click behavior for a plain click, `Pane` for Shift+click.
     pub fn file_row_activate(&mut self, index: usize, target: OpenTarget) {
         self.file_tree.cursor = index;
+        // A click selects its row, so a later Enter or action menu must not
+        // return to the row the keyboard selected before it.
+        self.note_file_search_move();
         let Some(row) = self.file_tree.visible_rows().get(index).cloned() else {
             return;
         };
@@ -1947,6 +2027,90 @@ mod tests {
             loading: false,
         }];
         app.handle_file_tree_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn enter_and_the_action_menu_act_on_the_clicked_row() {
+        let _env = crate::persist::test_env("files-click-selection");
+        let mut app = App::new(80, 24, std::sync::mpsc::channel().0).unwrap();
+        let root = seed_keyboard_tree(&mut app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_file_tree_key(key(KeyCode::Down));
+        app.handle_file_tree_key(key(KeyCode::Down));
+        assert_eq!(app.file_located, Some(root.join("notes.txt")));
+
+        app.file_row_activate(0, OpenTarget::Preview);
+        assert_eq!(app.file_located, Some(root.join("src")));
+        assert_eq!(app.selected_file_row(), Some(0));
+        assert!(app.file_tree.visible_rows()[0].expanded);
+
+        app.handle_file_tree_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.file_menu.take().map(|menu| menu.path),
+            Some(root.join("src")),
+            "the menu must not target the row selected before the click"
+        );
+        app.handle_file_tree_key(key(KeyCode::Enter));
+        assert!(
+            !app.file_tree.visible_rows()[0].expanded,
+            "Enter toggles the clicked folder"
+        );
+        assert!(app.views.is_empty(), "no file was opened");
+    }
+
+    #[test]
+    fn the_selected_file_keeps_its_row_when_files_appear_above_it() {
+        let _env = crate::persist::test_env("files-refresh-selection");
+        let mut app = App::new(80, 24, std::sync::mpsc::channel().0).unwrap();
+        let root = seed_keyboard_tree(&mut app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_file_tree_key(key(KeyCode::Down));
+        app.handle_file_tree_key(key(KeyCode::Down));
+        let entry = |name: &str, is_dir| crate::files::Entry {
+            name: name.into(),
+            is_dir,
+        };
+        app.handle_event(AppEvent::DirRead {
+            path: root.clone(),
+            entries: Some(vec![
+                entry("src", true),
+                entry("README.md", false),
+                entry("added.txt", false),
+                entry("notes.txt", false),
+            ]),
+        });
+        let row = app.selected_file_row().expect("still selected");
+        assert_eq!(
+            app.file_tree.visible_rows()[row].path,
+            root.join("notes.txt")
+        );
+        app.handle_file_tree_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.file_menu.take().map(|menu| menu.path),
+            Some(root.join("notes.txt"))
+        );
+    }
+
+    #[test]
+    fn renaming_or_deleting_the_selected_file_moves_the_selection() {
+        let _env = crate::persist::test_env("files-mutation-selection");
+        let mut app = App::new(80, 24, std::sync::mpsc::channel().0).unwrap();
+        let root = seed_keyboard_tree(&mut app);
+        app.file_located = Some(root.join("src/main.rs"));
+        app.follow_file_mutation(&root.join("src"), Some(&root.join("lib")));
+        assert_eq!(
+            app.file_located,
+            Some(root.join("lib/main.rs")),
+            "a renamed folder carries the selection inside it"
+        );
+        app.follow_file_mutation(&root.join("other.txt"), None);
+        assert_eq!(app.file_located, Some(root.join("lib/main.rs")));
+        app.follow_file_mutation(&root.join("lib/main.rs"), None);
+        assert_eq!(app.file_located, None);
+        assert!(
+            app.selected_file_row().is_some(),
+            "the row under the cursor is selected after a deletion"
+        );
     }
 
     #[test]

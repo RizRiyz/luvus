@@ -363,7 +363,9 @@ impl App {
                 return false;
             };
             changed |= resume.tick(now);
-            resume.command().is_some() || resume.next_deadline().is_some()
+            resume.command().is_some()
+                || resume.next_deadline().is_some()
+                || resume.watches_restored_job()
         });
         if changed {
             self.session_dirty = true;

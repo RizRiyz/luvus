@@ -588,6 +588,8 @@ impl App {
         }
         // A scheduled run is headless. Its native session must not come back
         // as an interactive conversation when the server restarts.
+        // A manual worker may reuse a pane an earlier scheduled run left behind.
+        self.forget_automation_worker(pane);
         if matches!(launch, Some(TaskAgentLaunch::Automation(_))) {
             self.automation_worker_panes.insert(pane);
         }
@@ -6883,5 +6885,30 @@ mod tests {
             Some(("codex".into(), "interactive-run".into()))
         );
         assert_eq!(saved_session(&snap, worker), None);
+    }
+
+    #[test]
+    fn an_agent_started_after_the_scheduled_run_ends_the_worker_mark() {
+        let _env = crate::persist::test_env("worker-mark-ends");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let worker = start_scheduled_worker(&mut app, "r1").pane;
+        let shell = vec!["zsh".to_string()];
+        let agent = vec!["zsh".to_string(), "codex".to_string()];
+
+        // While the run owns the pane, its agent coming and going changes nothing.
+        for commands in [&agent, &shell, &agent] {
+            assert!(!app.note_automation_worker_processes(worker, commands));
+        }
+        for task in &mut app.orch.tasks {
+            task.status = crate::orch::TaskStatus::Done;
+        }
+        // The scheduled agent may still be open after its run.
+        assert!(!app.note_automation_worker_processes(worker, &agent));
+        assert!(!app.note_automation_worker_processes(worker, &shell));
+        assert!(app.automation_worker_panes.contains(&worker));
+        // The next agent was started by the user, so it can be resumed.
+        assert!(app.note_automation_worker_processes(worker, &agent));
+        assert!(!app.automation_worker_panes.contains(&worker));
     }
 }

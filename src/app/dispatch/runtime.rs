@@ -32,6 +32,29 @@ fn resume_liveness(
     (owners, foreground)
 }
 
+/// Start of the oldest process below each root, for deciding which reports a
+/// newly started agent can own. One unreadable process makes the answer
+/// unknown: it may be the program that sent them.
+fn oldest_child_starts(
+    parents: Option<&crate::platform::ProcessParents>,
+    roots: &[u32],
+) -> HashMap<u32, Option<Duration>> {
+    let Some(parents) = parents else {
+        return HashMap::new();
+    };
+    roots
+        .iter()
+        .map(|&root| {
+            let starts: Option<Vec<Duration>> = parents
+                .keys()
+                .filter(|pid| **pid != root && ancestry_reaches(parents, root, **pid) == Some(true))
+                .map(|pid| crate::platform::process_started_at(*pid))
+                .collect();
+            (root, starts.and_then(|starts| starts.into_iter().min()))
+        })
+        .collect()
+}
+
 fn owner_still_inside(
     parents: &std::collections::HashMap<u32, u32>,
     root: u32,
@@ -475,19 +498,39 @@ impl App {
                 (pid != 0).then_some(pid)
             })
             .collect();
+        let status_roots = self.program_status_roots();
         let tx = self.app_tx.clone();
         std::thread::spawn(move || {
-            let mut parents = (!owners.is_empty() || !foreground.is_empty())
-                .then(crate::platform::ProcessParents::new);
+            let mut parents =
+                (!owners.is_empty() || !foreground.is_empty() || !status_roots.is_empty())
+                    .then(crate::platform::ProcessParents::new);
             let found = crate::platform::descendant_commands(&pids, parents.as_mut());
             let (resume, foreground) =
                 resume_liveness(found.as_ref().and(parents.as_ref()), &owners, &foreground);
+            let child_started =
+                oldest_child_starts(found.as_ref().and(parents.as_ref()), &status_roots);
             let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
                 commands: found,
                 resume,
                 foreground,
+                child_started,
             }));
         });
+    }
+
+    /// Pane roots whose current reports may outlive the program that sent them.
+    fn program_status_roots(&self) -> Vec<u32> {
+        self.panes
+            .iter()
+            .filter(|(id, _)| {
+                self.status
+                    .get(id)
+                    .and_then(|status| status.program_status.as_ref())
+                    .is_some_and(|store| store.has_current_reports())
+            })
+            .map(|(_, pane)| pane.child_pid.load(std::sync::atomic::Ordering::SeqCst))
+            .filter(|pid| *pid != 0)
+            .collect()
     }
 
     pub(crate) fn request_proc_scan_if_stale(&mut self, id: PaneId) {
@@ -566,11 +609,12 @@ impl App {
             };
             let owners = self.resume_owners();
             let foreground = self.resume_foreground();
+            let status_roots = self.program_status_roots();
             let tx = self.app_tx.clone();
             std::thread::spawn(move || {
                 let pids: Vec<u32> = panes.iter().map(|(_, pid)| *pid).collect();
                 let mut parents = (include_processes
-                    && (!owners.is_empty() || !foreground.is_empty()))
+                    && (!owners.is_empty() || !foreground.is_empty() || !status_roots.is_empty()))
                 .then(crate::platform::ProcessParents::new);
                 let (evidence, processes) = crate::platform::scan_pane_runtime_scoped(
                     &pids,
@@ -596,10 +640,15 @@ impl App {
                         &owners,
                         &foreground,
                     );
+                    let child_started = oldest_child_starts(
+                        processes.as_ref().and(parents.as_ref()),
+                        &status_roots,
+                    );
                     let _ = tx.send(AppEvent::ProcScanned(crate::event::ProcScan {
                         commands: processes,
                         resume,
                         foreground,
+                        child_started,
                     }));
                 }
             });

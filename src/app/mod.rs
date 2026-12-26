@@ -2707,6 +2707,12 @@ pub struct App {
     /// Panes started as scheduled automation workers. They restore as plain
     /// shells: the headless run's native session is never saved for resume.
     pub(crate) automation_worker_panes: HashSet<PaneId>,
+    /// Scheduled worker panes seen without an agent after their run ended. The
+    /// next agent there was started by the user and ends the worker mark.
+    automation_worker_ended: HashSet<PaneId>,
+    /// Start of the oldest process below a pane root, from the scan being
+    /// applied. See [`crate::event::ProcScan::child_started`].
+    proc_child_started: HashMap<u32, Option<Duration>>,
     resume_watches: HashSet<PaneId>,
     resume_jobs: HashMap<PaneId, ResumeJob>,
     resume_saves: Vec<ResumeSave>,
@@ -3669,6 +3675,8 @@ impl App {
             backend_labels: HashMap::new(),
             backend_non_restorable: HashSet::new(),
             automation_worker_panes: HashSet::new(),
+            automation_worker_ended: HashSet::new(),
+            proc_child_started: HashMap::new(),
             resume_watches: HashSet::new(),
             resume_jobs: HashMap::new(),
             resume_saves: Vec::new(),
@@ -4565,6 +4573,8 @@ impl App {
             backend_labels,
             backend_non_restorable: HashSet::new(),
             automation_worker_panes,
+            automation_worker_ended: HashSet::new(),
+            proc_child_started: HashMap::new(),
             resume_watches,
             resume_jobs: HashMap::new(),
             resume_saves: Vec::new(),
@@ -5290,7 +5300,7 @@ impl App {
                     let program = include_program_reporters && self.is_status_reporter_pane(pane);
                     if visible && (recognized || program) {
                         live.push(pane);
-                    } else if recognized && status.state == State::Blocked {
+                    } else if (recognized || program) && status.state == State::Blocked {
                         blocked_elsewhere.push(pane);
                     }
                 }
@@ -9890,6 +9900,7 @@ impl App {
             self.proc_scan_failure_retries = 0;
         }
         let mut lifecycle_changed = false;
+        let child_started = std::mem::take(&mut self.proc_child_started);
         for (id, cmds) in &next {
             // A successful Unix scan includes at least the pane's shell. Empty
             // means the process table could not see this root, so it is not
@@ -9897,6 +9908,8 @@ impl App {
             if cmds.is_empty() {
                 continue;
             }
+            self.drop_reports_older_than_agent(*id, cmds, &child_started);
+            lifecycle_changed |= self.note_automation_worker_processes(*id, cmds);
             let base = self
                 .panes
                 .get(id)
@@ -10011,6 +10024,56 @@ impl App {
             self.session_dirty = true;
         }
         lifecycle_changed
+    }
+
+    /// An agent started from a shell cannot own a report that was already there
+    /// before it, and neither can anything else still running in the pane when
+    /// every process is newer than the report. The program that sent it exited
+    /// without clearing it, so it must not decide the agent's state.
+    fn drop_reports_older_than_agent(
+        &mut self,
+        id: PaneId,
+        cmds: &[String],
+        child_started: &HashMap<u32, Option<Duration>>,
+    ) {
+        /// Reports reach Luvus slightly after the program writes them, while
+        /// an agent needs longer than this to start and send its first one.
+        const REPORT_DELAY: Duration = Duration::from_millis(20);
+        let (Some(pane), Some(st)) = (self.panes.get(&id), self.status.get_mut(&id)) else {
+            return;
+        };
+        if !st
+            .program_status
+            .as_ref()
+            .is_some_and(|store| store.has_current_reports())
+            || !detect::is_shell_command(&cmds[0])
+            || self.manifests.agent_in_processes(cmds).is_none()
+        {
+            return;
+        }
+        let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        if root == 0 {
+            return;
+        }
+        let started = match child_started.get(&root) {
+            Some(Some(started)) => *started,
+            Some(None) => return,
+            None => {
+                // This scan began before the report was known. Ask for one
+                // that also reads start times.
+                self.proc_scan_requested = true;
+                self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+                return;
+            }
+        };
+        let Some(boundary) = pane.program_status_revision_before(started + REPORT_DELAY) else {
+            return;
+        };
+        pane.program_status_process_exited_through(boundary);
+        if let Some(store) = pane.take_pending_program_status() {
+            st.sync_program_status(store, &self.manifests);
+        }
+        self.detection_dirty.insert(id);
     }
 
     /// Fold a finished session scan into the sidebar list. Returns whether the
@@ -10813,7 +10876,7 @@ impl App {
         self.backend_terminal_index.retain(|_, pane| *pane != id);
         self.backend_labels.remove(&id);
         self.backend_non_restorable.remove(&id);
-        self.automation_worker_panes.remove(&id);
+        self.forget_automation_worker(id);
         self.resume_jobs.remove(&id);
         self.resume_watches.remove(&id);
         self.pending_native_resume.remove(&id);
@@ -13565,6 +13628,104 @@ mod tests {
         app.apply_proc_scan(Some(HashMap::from([(root, vec!["codex".into()])])));
         assert!(app.status[&pane].program_status.is_none());
         assert!(engine.lock().unwrap().program_status_state().is_none());
+    }
+
+    #[test]
+    fn a_new_agent_does_not_inherit_the_status_of_an_exited_program() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+        let _env = crate::persist::test_env("osc7501-inherited-status");
+        let Some(clock) = crate::platform::process_clock() else {
+            return;
+        };
+        let minute = Duration::from_secs(60);
+        // When the oldest process below the shell started, and whether the
+        // report made in between survives.
+        for (started, bound, kept) in [
+            (Some(Some(clock + minute)), false, false),
+            (Some(Some(clock + minute)), true, false),
+            (Some(Some(clock.saturating_sub(minute))), false, true),
+            (Some(None), false, true),
+            (None, false, true),
+        ] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            let pane = app.layout().focus;
+            let root = app.panes[&pane]
+                .child_pid
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let engine = create_engine(
+                VtEngineKind::Alacritty,
+                80,
+                24,
+                tx,
+                1024 * 1024,
+                PaneAppearance::default(),
+            );
+            app.panes
+                .get_mut(&pane)
+                .unwrap()
+                .replace_engine_for_test(engine.clone());
+            engine
+                .lock()
+                .unwrap()
+                .advance(b"\x1b]7501;state=blocked\x07");
+            app.handle_event(AppEvent::PtyData(pane));
+            if bound {
+                // A session hook can name the agent before the next scan.
+                app.status.get_mut(&pane).unwrap().program_status_agent = Some("claude".into());
+            }
+            app.proc_scan_requested = false;
+            app.proc_child_started = started.map(|at| (root, at)).into_iter().collect();
+            let running = vec!["zsh".to_string(), "claude".to_string()];
+            app.apply_proc_scan(Some(HashMap::from([(root, running.clone())])));
+            let current = |app: &App| {
+                app.status[&pane]
+                    .program_status
+                    .as_ref()
+                    .is_some_and(|store| store.has_current_reports())
+            };
+            assert_eq!(current(&app), kept, "{started:?} bound={bound}");
+            assert_eq!(
+                app.proc_scan_requested,
+                started.is_none(),
+                "only a scan without start times is repeated"
+            );
+            if kept {
+                continue;
+            }
+            // The agent's own report still counts.
+            engine
+                .lock()
+                .unwrap()
+                .advance(b"\x1b]7501;state=working\x07");
+            app.handle_event(AppEvent::PtyData(pane));
+            app.proc_child_started = HashMap::from([(root, Some(clock.saturating_sub(minute)))]);
+            app.apply_proc_scan(Some(HashMap::from([(root, running)])));
+            assert!(current(&app));
+        }
+    }
+
+    #[test]
+    fn a_blocked_program_in_another_workspace_is_listed_for_the_keyboard() {
+        let _env = crate::persist::test_env("agents-elsewhere-program");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let reporter = app.layout().focus;
+        let mut store = crate::terminal::program_status::ProgramStatusStore::default();
+        store.apply(
+            crate::terminal::program_status::parse_report(b"state=blocked:app=terraform").unwrap(),
+        );
+        let status = app.status.get_mut(&reporter).unwrap();
+        status.program_status = Some(store);
+        status.state = State::Blocked;
+        assert!(app.is_status_reporter_pane(reporter));
+        assert!(app.create_workspace_at(std::env::temp_dir()));
+        app.agents_this_workspace = true;
+        assert!(app
+            .agent_dock_targets()
+            .contains(&AgentDockTarget::Elsewhere(reporter)));
     }
 
     #[test]
