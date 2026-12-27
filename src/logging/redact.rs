@@ -309,8 +309,6 @@ pub(crate) enum FieldKey {
     InputKind,
     KeyDown,
     RepeatCount,
-    VirtualKey,
-    ScanCode,
     Utf16Class,
     ControlState,
     Bytes,
@@ -352,8 +350,6 @@ impl FieldKey {
             Self::InputKind => "input_kind",
             Self::KeyDown => "key_down",
             Self::RepeatCount => "repeat_count",
-            Self::VirtualKey => "virtual_key",
-            Self::ScanCode => "scan_code",
             Self::Utf16Class => "utf16_class",
             Self::ControlState => "control_state",
             Self::Bytes => "bytes",
@@ -397,8 +393,6 @@ pub enum Field {
     InputKind(SafeId),
     KeyDown(bool),
     RepeatCount(u64),
-    VirtualKey(u64),
-    ScanCode(u64),
     Utf16Class(u64),
     ControlState(u64),
     Bytes(u64),
@@ -440,8 +434,6 @@ impl Field {
             Self::InputKind(_) => FieldKey::InputKind,
             Self::KeyDown(_) => FieldKey::KeyDown,
             Self::RepeatCount(_) => FieldKey::RepeatCount,
-            Self::VirtualKey(_) => FieldKey::VirtualKey,
-            Self::ScanCode(_) => FieldKey::ScanCode,
             Self::Utf16Class(_) => FieldKey::Utf16Class,
             Self::ControlState(_) => FieldKey::ControlState,
             Self::Bytes(_) => FieldKey::Bytes,
@@ -476,8 +468,6 @@ impl Field {
             | Self::DurationMs(value)
             | Self::Dropped(value)
             | Self::RepeatCount(value)
-            | Self::VirtualKey(value)
-            | Self::ScanCode(value)
             | Self::Utf16Class(value)
             | Self::ControlState(value)
             | Self::Bytes(value) => value.into(),
@@ -716,12 +706,7 @@ impl EventKind {
             E::ClientMachineCatalog => matches!(key, F::Outcome | F::ErrorCode),
             E::ClientInputRecord => matches!(
                 key,
-                F::KeyDown
-                    | F::RepeatCount
-                    | F::VirtualKey
-                    | F::ScanCode
-                    | F::Utf16Class
-                    | F::ControlState
+                F::KeyDown | F::RepeatCount | F::Utf16Class | F::ControlState
             ),
             E::ClientInputDecoded => matches!(key, F::InputKind | F::Bytes),
             E::LogWriteRecovered => matches!(key, F::ErrorCode | F::Dropped),

@@ -189,9 +189,9 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
     app.file_tree.scroll = app.file_tree.scroll.min(max_scroll);
     let scroll = app.file_tree.scroll;
     let hover = app.hover;
-    let keyboard_cursor = app.files_focused.then_some(app.file_tree.cursor);
     // Native views and Luvus-launched editors carry an exact file identity.
     // Never infer a file from terminal text or perform filesystem work here.
+    let selected_row = app.selected_file_row();
     let active_path = app
         .workspaces
         .get(app.active_ws)
@@ -213,7 +213,7 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
         let hovered = hover.is_some_and(|(hc, hr)| {
             hc >= rect.x && hc < rect.right() && hr >= rect.y && hr < rect.bottom()
         });
-        let selected = keyboard_cursor == Some(i);
+        let selected = selected_row == Some(i);
         let active = !row.is_dir && active_path == Some(row.path.as_path());
 
         // Indentation, then a marker column: a dir gets its expand chevron, a

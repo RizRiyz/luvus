@@ -591,6 +591,7 @@ impl App {
                 session_id,
             });
             status.force_detect = true;
+            self.note_automation_run_session(id);
 
             if let Some(mut report) = usage {
                 if !self.config.mission_pricing.is_empty() {

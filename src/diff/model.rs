@@ -590,11 +590,13 @@ impl DiffState {
             self.activation_blocked = false;
         } else if old_selected.is_some() {
             // The file left the projection. Keep the numeric cursor for display
-            // but do not remember the row that now occupies it.
+            // but do not remember the row that now occupies it. An empty list has
+            // no such row, so the next file to arrive is an ordinary first row.
             self.selected_key = None;
-            self.activation_blocked = true;
+            self.activation_blocked = !self.rows.is_empty();
             self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         } else {
+            self.activation_blocked &= !self.rows.is_empty();
             self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
             if matches!(self.rows.get(self.cursor), Some(DiffListRow::Group(_))) {
                 self.move_cursor(1);

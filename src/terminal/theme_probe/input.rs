@@ -77,7 +77,7 @@ fn encode_press(key: &ratatui::crossterm::event::KeyEvent) -> EncodedPress {
     encoded
 }
 
-/// A matched color reply continues only through `rgb:` / `#` syntax or BEL/ST.
+/// A matched color reply continues only through `rgb:` / `rgba:` / `#` syntax or BEL/ST.
 fn reply_event_continues(body: &[u8], bytes: &[u8], mut escape: bool) -> bool {
     let mut trial = body.to_vec();
     for byte in bytes {
@@ -117,19 +117,20 @@ fn color_body_prefix(body: &[u8]) -> bool {
         .iter()
         .map(|byte| byte.to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let head = b"rgb:";
-    if lower.len() <= head.len() {
-        return head.starts_with(&lower);
-    }
-    lower.starts_with(head)
-        && lower[head.len()..]
-            .iter()
-            .all(|byte| byte.is_ascii_hexdigit() || *byte == b'/')
-        && lower[head.len()..]
-            .iter()
-            .filter(|byte| **byte == b'/')
-            .count()
-            <= 2
+    // Some terminals add an alpha component: `rgba:rr/gg/bb/aa`.
+    [(b"rgb:".as_slice(), 2), (b"rgba:".as_slice(), 3)]
+        .into_iter()
+        .any(|(head, separators)| {
+            if lower.len() <= head.len() {
+                return head.starts_with(&lower);
+            }
+            lower.strip_prefix(head).is_some_and(|value| {
+                value
+                    .iter()
+                    .all(|byte| byte.is_ascii_hexdigit() || *byte == b'/')
+                    && value.iter().filter(|byte| **byte == b'/').count() <= separators
+            })
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -779,6 +780,11 @@ mod tests {
         assert_eq!(
             filter_bytes(b"a\x1b]10;rgb:3c3c/3838/3636\x1b\\\x1b]11;rgb:fb/f1/c7\x07\x1b]4;1;rgb:cc/24/1d\x1b\\z"),
             super::super::decode_pending_input(b"az")
+        );
+        assert_eq!(
+            filter_bytes(b"a\x1b]11;rgba:1e1e/2020/3030/ffff\x1b\\z"),
+            super::super::decode_pending_input(b"az"),
+            "an alpha component is part of the reply, not typing"
         );
         for bytes in [
             b"\x1b]x".as_slice(),

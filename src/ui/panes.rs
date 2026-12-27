@@ -769,6 +769,8 @@ fn draw_one_pane(
                 ))),
                 badge,
             );
+            // Host images are drawn above the cells and would hide the badge.
+            f.cover_graphics(badge);
             // The badge replaces terminal cells, so those cells must not keep
             // the hidden OSC 8 target emitted by the PTY underneath it.
             clip_rendered_hyperlinks(context.rendered_hyperlinks, id, badge);

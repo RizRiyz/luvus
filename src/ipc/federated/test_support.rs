@@ -65,6 +65,7 @@ impl Backend for Output {
 
 pub(super) struct ClientHarness {
     pub dock: DockState,
+    pub held: HeldInput,
     pub active: Endpoint,
     pub candidate: Option<SurfaceCandidate>,
     pub machines: HashMap<String, MachineRuntime>,
@@ -89,6 +90,7 @@ impl ClientHarness {
         let (events, rx) = mpsc::sync_channel(8);
         Self {
             dock: DockState::default(),
+            held: HeldInput::default(),
             active: Endpoint::Local,
             candidate: None,
             machines: HashMap::new(),
@@ -134,6 +136,7 @@ impl ClientHarness {
         handle_dock_input(
             message,
             &mut self.dock,
+            &mut self.held,
             &self.active,
             &mut self.candidate,
             &mut self.pending,
@@ -141,6 +144,14 @@ impl ClientHarness {
             &self.writer,
             &mut self.terminal,
             &self.events,
+        )
+    }
+    pub fn deliver_held(&mut self) -> Result<bool> {
+        self.held.deliver(
+            &self.active,
+            self.candidate.as_ref(),
+            Instant::now(),
+            |message| send_surface(&self.active, message, &self.machines, &self.writer),
         )
     }
     pub fn open_selector(&mut self) {
@@ -186,6 +197,83 @@ impl ClientHarness {
             &self.machines,
             &self.writer,
         )
+    }
+    pub fn send_to(&self, endpoint: &Endpoint, message: &ClientMessage) -> Result<()> {
+        send_surface(endpoint, message, &self.machines, &self.writer)
+    }
+    pub fn recover(&mut self, error: anyhow::Error) -> Result<()> {
+        recover_remote_send(
+            error,
+            &mut self.dock,
+            &self.active,
+            &mut self.candidate,
+            &mut self.pending,
+            &self.machines,
+            &self.writer,
+            &self.terminal,
+        )
+    }
+    pub fn after_restore_request(&mut self, restored: Result<()>) -> Result<()> {
+        failover_unless_restoring(
+            restored,
+            &self.active,
+            &mut self.candidate,
+            &self.writer,
+            &self.terminal,
+        )
+    }
+    pub fn resume(&mut self, now: Instant) -> Result<()> {
+        resume_active_surface(
+            &mut self.dock,
+            &self.active,
+            &mut self.candidate,
+            &self.machines,
+            &self.writer,
+            &self.terminal,
+            now,
+        )
+    }
+    /// The main loop's attempt to open a machine that was still connecting.
+    pub fn open_pending(&mut self, endpoint: Endpoint) -> Result<()> {
+        self.pending = Some(endpoint);
+        try_open_pending_endpoint(
+            &mut self.pending,
+            &mut self.dock,
+            &mut self.held,
+            &self.active,
+            &mut self.candidate,
+            &mut self.machines,
+            &self.writer,
+        )
+    }
+    pub fn waits_to_open(&self) -> bool {
+        self.pending.is_some()
+    }
+    /// The SSH link of `machine_id` ended.
+    pub fn disconnect(&mut self, machine_id: &str) {
+        let runtime = &self.machines[machine_id].runtime;
+        let event = LinkEvent::Disconnected {
+            machine_id: machine_id.into(),
+            session: "default".into(),
+            generation: runtime.generation,
+            reason: "closed".into(),
+        };
+        let exit = handle_link_event(
+            event,
+            &mut self.machines,
+            &mut self.active,
+            &mut self.candidate,
+            &self.writer,
+            &mut self.terminal,
+            true,
+            true,
+            &mut self.dock,
+            &mut self.cursor,
+            &mut self.style,
+            &mut self.visible,
+            &Arc::new(Mutex::new(None)),
+        );
+        assert!(exit.unwrap().is_none(), "unexpected client exit");
     }
     pub fn wire(&mut self) -> ClientMessage {
         protocol::read_message(&mut self.peer).unwrap()

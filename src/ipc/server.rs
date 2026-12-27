@@ -1770,6 +1770,7 @@ fn render_client(
 
     let unsupported_image_notes = app.config.kitty_graphics
         && !client.graphics_usable()
+        && !app.workspaces.is_empty()
         && app.layout().leaves().iter().any(|id| {
             app.panes
                 .get(id)
@@ -2137,6 +2138,11 @@ fn render_client(
     };
 
     let Some(message) = message else {
+        // Nothing is left to send, for example because the image whose upload
+        // was pending is gone. Keeping it pending would redraw forever.
+        client.graphics = staged_cache;
+        client.graphics_pending = remainder;
+        client.graphics_partial = remainder;
         UNCHANGED_PROJECTIONS.fetch_add(1, Ordering::Relaxed);
         return RenderClientOutcome::default();
     };
@@ -3267,6 +3273,41 @@ mod tests {
         super::sync_graphics_probe(&handshake, false, &clients);
         super::sync_graphics_probe(&handshake, true, &clients);
         assert_eq!((probes(&first_rx), probes(&second_rx)), (1, 1));
+    }
+
+    #[test]
+    fn images_without_a_workspace_render_for_a_client_that_cannot_show_them() {
+        let _env = crate::persist::test_env("images-no-workspace");
+        let (tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.config.kitty_graphics = true;
+        app.workspaces.clear();
+        app.active_ws = 0;
+        let (mut client, _rx) = display_client(80, 24, 1);
+        client.graphics_supported = false;
+        assert!(
+            super::render_client(&mut app, &mut client, true, false, false, &HashMap::new())
+                .enqueued
+        );
+    }
+
+    #[test]
+    fn a_pending_image_that_is_gone_does_not_redraw_forever() {
+        let _env = crate::persist::test_env("images-pending-gone");
+        let (tx, _app_rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.config.kitty_graphics = true;
+        let (mut client, _rx) = display_client(80, 24, 1);
+        client.graphics_supported = true;
+        super::render_client(&mut app, &mut client, true, false, false, &HashMap::new());
+        client.sender.frame_pending.store(false, Ordering::Release);
+        client.graphics_pending = true;
+        client.graphics_partial = true;
+        for _ in 0..2 {
+            super::render_client(&mut app, &mut client, true, false, false, &HashMap::new());
+            client.sender.frame_pending.store(false, Ordering::Release);
+        }
+        assert!(!client.graphics_pending && !client.graphics_partial);
     }
 
     #[test]

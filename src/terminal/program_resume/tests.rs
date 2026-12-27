@@ -1735,3 +1735,44 @@ fn launcher_quoting_survives_double_backslashes_in_every_posix_shell() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), path, "{shell}");
     }
 }
+
+#[test]
+fn arguments_are_hidden_only_while_the_restored_job_runs() {
+    let private = feed(NVIM, TIME).command().unwrap().to_private();
+    let marker = observed_dir().join("resume-hidden-arguments.live");
+    let mut state = ProgramResume::restore(Some(private));
+    state.track_foreground_marker(marker.clone());
+    state.adopt_spawned_root(50, "shell-start", false);
+    let now = std::time::Instant::now();
+    state.note_foreground(false, now);
+    assert!(state.hide_process_arguments(), "one miss proves nothing");
+    state.note_foreground(true, now);
+    state.note_foreground(false, now);
+    assert!(
+        state.hide_process_arguments(),
+        "a live job resets the count"
+    );
+    assert!(
+        state.note_foreground(false, now),
+        "the change must be saved"
+    );
+    assert!(!state.hide_process_arguments());
+    assert!(!state.watches_restored_job());
+
+    // A cleared hint leaves nothing else that asks for scans, and both misses
+    // must still be seen in a quiet pane.
+    let private = feed(NVIM, TIME).command().unwrap().to_private();
+    let mut state = ProgramResume::restore(Some(private));
+    state.track_foreground_marker(observed_dir().join("resume-cleared-hint.live"));
+    state.adopt_spawned_root(50, "shell-start", false);
+    state.owners.clear();
+    state.unfreeze();
+    assert!(state.command().is_none());
+    for _ in 0..2 {
+        assert!(state.needs_liveness());
+        assert!(state.foreground_watch().is_some());
+        state.note_foreground(false, now);
+    }
+    assert!(!state.needs_liveness());
+    assert!(!state.hide_process_arguments());
+}

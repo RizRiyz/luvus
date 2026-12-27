@@ -195,7 +195,26 @@ impl App {
     /// make a later j/k selection jump back when a refresh completes.
     fn sync_diff_list_selection(&mut self) {
         self.diff.selected_key = self.diff.selected_file().map(|file| file.key.clone());
-        self.diff.activation_blocked = self.diff.selected_key.is_none();
+        // The block protects a file that disappeared under the cursor. After an
+        // explicit focus or move, no selection only means the list has no file
+        // yet, and the first one to arrive is a normal selection.
+        self.diff.activation_blocked = false;
+    }
+
+    /// Rebuild the rows after the user changed what the list shows. Losing the
+    /// selected file to a filter is the user's own change, so continue at the
+    /// first match. A background refresh keeps the selection blocked instead.
+    fn rebuild_diff_rows_after_filter(&mut self) {
+        self.diff.rebuild_rows();
+        if self.diff.activation_blocked {
+            self.diff.cursor = 0;
+            self.diff.scroll_detached = false;
+            if self.diff.selected_file().is_none() {
+                self.diff.move_cursor(1);
+            }
+            self.diff.ensure_cursor_visible();
+            self.sync_diff_list_selection();
+        }
     }
 
     pub fn refresh_diff_status(&mut self, force: bool) {
@@ -222,6 +241,7 @@ impl App {
             self.diff.snapshot = None;
             self.diff.rows.clear();
             self.diff.selected_key = None;
+            self.diff.activation_blocked = false;
             self.diff.cursor = 0;
             self.diff.scroll = 0;
             self.diff.error = None;
@@ -633,7 +653,7 @@ impl App {
             match super::dock_filter::edit_query(&mut self.diff.list_query, &key) {
                 super::dock_filter::QueryEdit::Updated
                 | super::dock_filter::QueryEdit::Canceled
-                | super::dock_filter::QueryEdit::Committed => self.diff.rebuild_rows(),
+                | super::dock_filter::QueryEdit::Committed => self.rebuild_diff_rows_after_filter(),
                 super::dock_filter::QueryEdit::Ignored => {}
             }
             return true;
@@ -669,7 +689,7 @@ impl App {
                     self.diff.list_search_miss = false;
                 } else if self.diff.list_query.active() {
                     self.diff.list_query.clear_committed();
-                    self.diff.rebuild_rows();
+                    self.rebuild_diff_rows_after_filter();
                 } else {
                     self.files_focused = false;
                 }
@@ -686,7 +706,7 @@ impl App {
             }
             KeyCode::Char('f') => {
                 self.diff.filter = self.diff.filter.cycle();
-                self.diff.rebuild_rows();
+                self.rebuild_diff_rows_after_filter();
             }
             KeyCode::Char('r') => {
                 if !self.workspaces.is_empty() {
@@ -2307,7 +2327,7 @@ impl App {
             Deferred::Viewed => self.toggle_active_diff_viewed(),
             Deferred::Filter => {
                 self.diff.filter = self.diff.filter.cycle();
-                self.diff.rebuild_rows();
+                self.rebuild_diff_rows_after_filter();
             }
             Deferred::SelectNote => self.toggle_current_diff_note_selection(id),
             Deferred::EditNote => self.edit_current_diff_note(id),
@@ -3073,6 +3093,148 @@ mod tests {
             .views
             .values()
             .any(|view| matches!(view, ViewKind::Diff(diff) if diff.key == key)));
+    }
+
+    #[test]
+    fn the_first_file_opens_when_the_list_loads_after_it_was_focused() {
+        let _env = crate::persist::test_env("diff-first-enter");
+        for keys in [&[KeyCode::Enter][..], &[KeyCode::Char('k'), KeyCode::Enter]] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(100, 30, tx).unwrap();
+            app.focus_diff_list();
+            assert!(app.diff.selected_file().is_none(), "nothing is loaded yet");
+            let first = install_snapshot(&mut app);
+            add_snapshot_file(&mut app, "src/second.rs");
+            for code in keys {
+                app.handle_diff_list_key(KeyEvent::new(*code, KeyModifiers::NONE));
+            }
+            assert!(
+                app.views
+                    .values()
+                    .any(|view| matches!(view, ViewKind::Diff(view) if view.key == first)),
+                "{keys:?} must open the first file"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_diff_filter_moves_to_a_file_it_still_shows() {
+        let _env = crate::persist::test_env("diff-filter-selection");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        install_snapshot(&mut app);
+        let second = add_snapshot_file(&mut app, "src/second.rs");
+        app.focus_diff_list();
+        let file = &mut app.diff.snapshot.as_mut().unwrap().files[0];
+        file.viewed_fingerprint = Some(file.fingerprint.clone());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_diff_list_key(key(KeyCode::Char('f')));
+        assert_eq!(app.diff.selected_key.as_ref(), Some(&second));
+        app.handle_diff_list_key(key(KeyCode::Enter));
+        assert!(app
+            .views
+            .values()
+            .any(|view| matches!(view, ViewKind::Diff(view) if view.key == second)));
+    }
+
+    #[test]
+    fn a_diff_that_fits_does_not_scroll_with_the_wheel() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _env = crate::persist::test_env("diff-wheel-short");
+        for (preference, lines) in [
+            (crate::diff::DiffLayoutPreference::Stack, 5),
+            (crate::diff::DiffLayoutPreference::Split, 5),
+            (crate::diff::DiffLayoutPreference::Stack, 60),
+            (crate::diff::DiffLayoutPreference::Split, 60),
+        ] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(120, 24, tx).unwrap();
+            let key = install_snapshot(&mut app);
+            app.open_diff_view(key.clone(), OpenTarget::Pane);
+            let id = app.layout().focus;
+            let token = match app.views.get_mut(&id) {
+                Some(ViewKind::Diff(view)) => {
+                    view.preference = preference;
+                    view.request_token
+                }
+                _ => panic!("diff view"),
+            };
+            let diff = std::sync::Arc::new(FileDiff {
+                key,
+                additions: 0,
+                deletions: 0,
+                omitted_lines: 0,
+                binary: false,
+                status: DiffFileStatus::Modified,
+                truncated: false,
+                presentation: None,
+                hunks: vec![DiffHunk {
+                    id: "h".into(),
+                    old_start: 1,
+                    new_start: 1,
+                    header: "@@ -1 +1 @@".into(),
+                    lines: (1..=lines)
+                        .map(|line| DiffLine {
+                            kind: DiffLineKind::Context,
+                            old_line: Some(line),
+                            new_line: Some(line),
+                            text: format!("context {line}").into(),
+                        })
+                        .collect(),
+                }],
+            });
+            app.apply_diff_loaded(
+                id,
+                token,
+                Ok(crate::diff::LoadedDiff::prepare(diff, Vec::new())),
+            );
+            let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            let mut draw = |app: &mut App| {
+                terminal
+                    .draw(|frame| crate::ui::render(frame, app))
+                    .unwrap();
+            };
+            draw(&mut app);
+            let rect = app
+                .pane_content_rects
+                .iter()
+                .find(|(pane, _)| *pane == id)
+                .unwrap()
+                .1;
+            for _ in 0..40 {
+                app.handle_event(AppEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: rect.x + 1,
+                    row: rect.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                }));
+                draw(&mut app);
+            }
+            let Some(ViewKind::Diff(view)) = app.views.get(&id) else {
+                panic!("diff view");
+            };
+            let last = view.stack_rows.len() - 1;
+            let shown = app
+                .diff_source_rects
+                .iter()
+                .filter(|(pane, ..)| *pane == id)
+                .count();
+            assert!(
+                app.diff_source_rects
+                    .iter()
+                    .any(|(pane, row, _, _)| *pane == id && *row == last),
+                "{preference:?} {lines}: the last row is in view"
+            );
+            if lines == 5 {
+                assert_eq!(view.scroll, 0, "{preference:?}: everything already fits");
+            } else {
+                assert!(view.scroll > 0);
+                assert!(
+                    shown + 3 >= usize::from(rect.height),
+                    "{preference:?}: the viewport stays full, {shown} rows shown"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4520,8 +4682,11 @@ mod tests {
             _ => unreachable!(),
         };
         let last = view.stack_rows.len() - 1;
-        assert_eq!(view.scroll, last);
-        assert_eq!(view.selected, last);
+        assert!(
+            view.scroll > 0 && view.scroll < last,
+            "scrolling stops with a full viewport, not with one row left: {}",
+            view.scroll
+        );
         assert_eq!(view.stack_rows[last].kind, DiffLineKind::NoNewline);
         let before = view.scroll;
         for _ in 0..3 {

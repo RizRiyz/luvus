@@ -1092,3 +1092,26 @@ fn input_bytes(action: crate::terminal::pty::InputAction) -> Vec<u8> {
         crate::terminal::pty::InputAction::Submit { .. } => Vec::new(),
     }
 }
+
+#[test]
+fn long_placeholder_runs_are_scanned_once() {
+    // Quadratic scanning took minutes for this much output.
+    let row = "\u{10EEEE}\u{0305}\u{030D}".repeat(100_000);
+    let mut parser = GraphicsParser::default();
+    let plain = plain_events(&parser.drain(format!("{row}é").as_bytes()));
+    assert_eq!(plain.len(), 100_000 + "é".len());
+    assert!(plain.ends_with("é".as_bytes()));
+}
+
+#[test]
+fn a_header_with_thousands_of_keys_is_dropped() {
+    let commands = |header: &str| {
+        GraphicsParser::default()
+            .drain(format!("\x1b_G{header};AAAA\x1b\\after").as_bytes())
+            .into_iter()
+            .filter(|event| matches!(event, StreamEvent::Command(_)))
+            .count()
+    };
+    assert_eq!(commands("a=T,f=32,s=1,v=1,i=9"), 1);
+    assert_eq!(commands(&"a=T,".repeat(100_000)), 0);
+}

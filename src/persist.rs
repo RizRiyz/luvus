@@ -632,8 +632,9 @@ struct SessionEvidence {
     /// The live terminal title of each unbound agent pane. An agent that
     /// names its conversation there can be resolved per pane.
     titles: HashMap<PaneId, String>,
-    /// Scheduled automation workers. They still count in their discovery
-    /// group, so a pane beside them stays ambiguous, but never take a session.
+    /// Scheduled automation workers, and panes one of them left behind. They
+    /// still count in their discovery group, so a pane beside them stays
+    /// ambiguous, but never take a session from it.
     workers: HashSet<PaneId>,
 }
 
@@ -673,6 +674,12 @@ fn capture_session_evidence(app: &App) -> SessionEvidence {
                 out.insert(*id, None);
             }
         }
+    }
+
+    // A finished run stays claimed after its pane was reused, unless a pane
+    // reported it above because the user resumed it on purpose.
+    for run in app.automation_reused_panes.values().flatten() {
+        claimed.insert((run.agent.clone(), run.session_id.clone()));
     }
 
     // Pass 2: group unbound panes before looking at native session stores. A
@@ -718,7 +725,12 @@ fn capture_session_evidence(app: &App) -> SessionEvidence {
         claimed,
         unbound,
         titles,
-        workers: app.automation_worker_panes.clone(),
+        workers: app
+            .automation_worker_panes
+            .iter()
+            .chain(app.automation_reused_panes.keys())
+            .copied()
+            .collect(),
     }
 }
 

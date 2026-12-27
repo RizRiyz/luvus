@@ -420,8 +420,10 @@ fn draw_split(
         };
         let old_width = half;
         let new_width = area.width.saturating_sub(half + 1);
-        let mut old_fragments = split_side_fragments(row.old.as_ref(), view, options, old_width);
-        let mut new_fragments = split_side_fragments(row.new.as_ref(), view, options, new_width);
+        let mut old_fragments =
+            split_side_fragments(row.old.as_ref(), view, options.marker_style, old_width);
+        let mut new_fragments =
+            split_side_fragments(row.new.as_ref(), view, options.marker_style, new_width);
         let (old_stack_index, new_stack_index) = view
             .split_indices
             .get(split_index)
@@ -981,13 +983,13 @@ fn draw_split_side(
 fn split_side_fragments<'a>(
     line: Option<&'a DiffLine>,
     view: &DiffView,
-    options: DiffRenderOptions,
+    marker_style: DiffMarkerStyle,
     width: u16,
 ) -> Option<WrappedText<'a>> {
     let line = line?;
     let number_width = if view.show_line_numbers { 6 } else { 0 };
-    let bar_width = usize::from(options.marker_style.shows_bars());
-    let symbol_width = usize::from(options.marker_style.shows_symbols()) * 2;
+    let bar_width = usize::from(marker_style.shows_bars());
+    let symbol_width = usize::from(marker_style.shows_symbols()) * 2;
     let gutter_width = number_width + bar_width + symbol_width;
     let text_width = width.saturating_sub(gutter_width as u16).max(1);
     Some(wrapped_text(&line.text, text_width))
@@ -1340,6 +1342,72 @@ pub(crate) fn stack_jump_scroll(
     } else {
         bottom_aligned_scroll(selected, viewport, &mut height)
     }
+}
+
+/// Furthest Stack scroll that still fills the viewport, counting wrapped rows
+/// and note cards. A diff that fits does not scroll.
+pub(crate) fn stack_max_scroll(
+    view: &DiffView,
+    note_rows: &std::collections::HashMap<(DiffSide, u32), usize>,
+    viewport: usize,
+    width: u16,
+    marker_style: DiffMarkerStyle,
+) -> usize {
+    let Some(last) = view.stack_rows.len().checked_sub(1) else {
+        return 0;
+    };
+    bottom_aligned_scroll(last, viewport, &mut |index| {
+        let notes = view
+            .stack_rows
+            .get(index)
+            .and_then(line_anchor)
+            .and_then(|anchor| note_rows.get(&anchor).copied())
+            .unwrap_or(0);
+        stack_source_rows(view, index, width, marker_style).saturating_add(notes)
+    })
+}
+
+/// Split counterpart of [`stack_max_scroll`], in Split rows. Each row is as
+/// tall as its longer side plus the note cards of both sides.
+pub(crate) fn split_max_scroll(
+    view: &DiffView,
+    note_rows: &std::collections::HashMap<(DiffSide, u32), usize>,
+    viewport: usize,
+    width: u16,
+    marker_style: DiffMarkerStyle,
+) -> usize {
+    let Some(last) = view.split_rows.len().checked_sub(1) else {
+        return 0;
+    };
+    let half = width.saturating_sub(1) / 2;
+    let sides = [half, width.saturating_sub(half + 1)];
+    bottom_aligned_scroll(last, viewport, &mut |index| {
+        let Some(row) = view.split_rows.get(index) else {
+            return 1;
+        };
+        let source = [row.old.as_ref(), row.new.as_ref()]
+            .into_iter()
+            .zip(sides)
+            .filter_map(|(line, side)| split_side_fragments(line, view, marker_style, side))
+            .map(Iterator::count)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let notes = |side, number: Option<u32>| {
+            number
+                .and_then(|number| note_rows.get(&(side, number)).copied())
+                .unwrap_or(0)
+        };
+        source
+            .saturating_add(notes(
+                DiffSide::Old,
+                row.old.as_ref().and_then(|line| line.old_line),
+            ))
+            .saturating_add(notes(
+                DiffSide::New,
+                row.new.as_ref().and_then(|line| line.new_line),
+            ))
+    })
 }
 
 fn bottom_aligned_scroll(

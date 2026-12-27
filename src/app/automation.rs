@@ -1484,6 +1484,115 @@ impl App {
         true
     }
 
+    pub(super) fn forget_automation_worker(&mut self, pane: crate::ids::PaneId) {
+        self.automation_worker_ended.remove(&pane);
+        self.automation_worker_panes.remove(&pane);
+        self.automation_reused_panes.remove(&pane);
+        self.automation_run_sessions.remove(&pane);
+    }
+
+    /// Hand a finished worker pane to the agent started in it next. That agent
+    /// is resumable once it reports a session of its own: the run's session is
+    /// dropped here, and discovery cannot tell the two conversations apart.
+    /// Returns whether the pane was a worker.
+    pub(super) fn reuse_automation_worker(&mut self, pane: crate::ids::PaneId) -> bool {
+        let current = self.reported_session(pane);
+        // Without an observed end the only session known here is the run's.
+        let run = match self.automation_worker_ended.remove(&pane) {
+            Some(run) => run,
+            None => current.clone(),
+        };
+        self.automation_run_sessions.remove(&pane);
+        if !self.automation_worker_panes.remove(&pane) {
+            return false;
+        }
+        if run.is_some() && run == current {
+            if let Some(status) = self.status.get_mut(&pane) {
+                status.agent_session = None;
+                status.agent_absent_scans = 0;
+            }
+        }
+        self.automation_reused_panes.insert(pane, run);
+        true
+    }
+
+    /// Whether a scheduled run still owns this pane.
+    pub(super) fn automation_run_active(&self, pane: crate::ids::PaneId) -> bool {
+        self.orch.tasks.iter().any(|task| {
+            task.assignee == Some(pane.0)
+                && task.automation.is_some()
+                && matches!(
+                    task.status,
+                    TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Blocked
+                )
+        })
+    }
+
+    /// Remember which session each worker pane had as a process scan starts. By
+    /// the time a slow scan reports only a shell, the next agent may already
+    /// have reported its own.
+    pub(super) fn note_automation_scan_start(&mut self) {
+        self.automation_scan_sessions = self
+            .automation_worker_panes
+            .iter()
+            .map(|pane| (*pane, self.reported_session(*pane)))
+            .collect();
+    }
+
+    /// Remember the session a scheduled run reports. A run can report it and end
+    /// while one process scan is under way, which that scan's start cannot show.
+    pub(super) fn note_automation_run_session(&mut self, pane: crate::ids::PaneId) {
+        if !self.automation_worker_panes.contains(&pane) || !self.automation_run_active(pane) {
+            return;
+        }
+        if let Some(session) = self.reported_session(pane) {
+            self.automation_run_sessions.insert(pane, session);
+        }
+    }
+
+    fn reported_session(&self, pane: crate::ids::PaneId) -> Option<crate::app::AgentSession> {
+        self.status
+            .get(&pane)
+            .and_then(|status| status.agent_session.clone())
+    }
+
+    /// End the worker mark once the user starts an agent in a pane whose
+    /// scheduled run is over. The mark stays while the pane is only a shell:
+    /// its screen still shows the run, which must not be resumed. Returns
+    /// whether the mark was removed.
+    pub(super) fn note_automation_worker_processes(
+        &mut self,
+        pane: crate::ids::PaneId,
+        commands: &[String],
+    ) -> bool {
+        if !self.automation_worker_panes.contains(&pane) {
+            return false;
+        }
+        if self.automation_run_active(pane) {
+            self.automation_worker_ended.remove(&pane);
+            return false;
+        }
+        if self.manifests.agent_in_processes(commands).is_none() {
+            // The first scan still sees the run's session; later ones retire it.
+            if !self.automation_worker_ended.contains_key(&pane) {
+                let current = self.reported_session(pane);
+                let run = self.automation_run_sessions.get(&pane).cloned();
+                let run = if run.is_some() && run == current {
+                    run
+                } else {
+                    match self.automation_scan_sessions.get(&pane) {
+                        Some(at_start) => at_start.clone(),
+                        None => current,
+                    }
+                    .or(run)
+                };
+                self.automation_worker_ended.insert(pane, run);
+            }
+            return false;
+        }
+        self.automation_worker_ended.contains_key(&pane) && self.reuse_automation_worker(pane)
+    }
+
     /// Mirror native agent attention transitions into the automation-owned
     /// ORCH task. This consumes the existing detector event; it adds no timer,
     /// watcher, or process scan. A worker that resumes after attention is

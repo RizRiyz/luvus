@@ -1057,6 +1057,13 @@ impl Pane {
             .unwrap_or(0)
     }
 
+    pub(crate) fn program_status_revision_before(&self, clock: std::time::Duration) -> Option<u64> {
+        self.engine
+            .lock()
+            .ok()?
+            .program_status_revision_before(clock)
+    }
+
     pub(crate) fn program_status_process_exited_through(&self, boundary: u64) {
         if let Ok(mut engine) = self.engine.lock() {
             engine.program_status_process_exited_through(boundary);

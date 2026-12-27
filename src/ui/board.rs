@@ -1691,7 +1691,7 @@ fn input_tail(value: &str, width: usize) -> String {
 
 /// Split text into explicit display-width rows so scrolling and the visible
 /// insertion cursor agree without relying on unstable widget measurements.
-fn wrap_display_lines(value: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_display_lines(value: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for logical in value.split('\n') {
         if logical.is_empty() {

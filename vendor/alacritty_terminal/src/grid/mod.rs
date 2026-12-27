@@ -194,16 +194,17 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         std::mem::take(&mut self.graphics_reflow)
     }
 
-    pub fn replace_graphics_anchor(&mut self, from: u64, to: u64) {
-        if from == 0 {
-            return;
-        }
+    /// Rename row anchors in one pass, however many of them changed.
+    pub fn replace_graphics_anchors(&mut self, remap: &std::collections::HashMap<u64, u64>) {
         let start = self.topmost_line().0;
         let end = self.bottommost_line().0;
         for line in start..=end {
-            let row = &mut self[Line(line)];
-            if row.graphics_anchor() == from {
-                row.set_graphics_anchor(to);
+            let anchor = self[Line(line)].graphics_anchor();
+            if anchor == 0 {
+                continue;
+            }
+            if let Some(&to) = remap.get(&anchor) {
+                self[Line(line)].set_graphics_anchor(to);
             }
         }
     }

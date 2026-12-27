@@ -79,6 +79,14 @@ impl App {
                 app.file_mutation_inflight = false;
                 match result {
                     Ok(message) => {
+                        match &operation {
+                            FileMutation::Rename {
+                                source,
+                                destination,
+                            } => app.follow_file_mutation(source, Some(destination)),
+                            FileMutation::Delete(path) => app.follow_file_mutation(path, None),
+                            FileMutation::CreateFile(_) | FileMutation::CreateFolder(_) => {}
+                        }
                         // The tree can retain its old root after a workspace
                         // switch or failed replacement-shell startup. Refresh
                         // only while its owning workspace is still active.

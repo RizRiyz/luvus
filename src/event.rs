@@ -35,6 +35,9 @@ pub struct ProcScan {
     /// Restored foreground jobs. `true` means the shell still has a live
     /// descendant; there is no reporting pid to key.
     pub foreground: Vec<(crate::ids::PaneId, bool)>,
+    /// For pane roots with current OSC 7501 reports: when the oldest process
+    /// below the root started. `None` when that could not be read.
+    pub child_started: std::collections::HashMap<u32, Option<std::time::Duration>>,
 }
 
 impl ProcScan {
@@ -44,6 +47,7 @@ impl ProcScan {
             commands,
             resume: Vec::new(),
             foreground: Vec::new(),
+            child_started: std::collections::HashMap::new(),
         }
     }
 }

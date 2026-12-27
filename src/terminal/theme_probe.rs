@@ -648,13 +648,20 @@ fn parse_osc_responses(data: &[u8]) -> Option<TerminalColors> {
 
 #[cfg(any(unix, test))]
 pub(crate) fn parse_rgb_value(value: &str) -> Option<[u8; 3]> {
-    let value = value.strip_prefix("rgb:")?;
+    // An alpha component, as in `rgba:rr/gg/bb/aa`, does not change the color.
+    let (value, components) = match value.strip_prefix("rgba:") {
+        Some(value) => (value, 4),
+        None => (value.strip_prefix("rgb:")?, 3),
+    };
     let value = value.split(['\x07', '\\']).next()?;
+    if value.split('/').count() != components {
+        return None;
+    }
     let mut parts = value.split('/');
     let mut component = || parse_component(parts.next()?);
     let rgb = [component()?, component()?, component()?];
-    if parts.next().is_some() {
-        return None;
+    if components == 4 {
+        component()?;
     }
     Some(rgb)
 }
@@ -1235,6 +1242,13 @@ mod tests {
         assert_eq!(colors.fg, [0xe7, 0xe7, 0xed]);
         assert_eq!(colors.bg, [0x1e, 0x20, 0x30]);
         assert_eq!(colors.palette[4], [0x8a, 0xad, 0xf4]);
+        assert_eq!(
+            super::parse_rgb_value("rgba:1e1e/2020/3030/ffff"),
+            Some([0x1e, 0x20, 0x30])
+        );
+        for bad in ["rgba:1e/20/30", "rgb:1e/20/30/ff", "rgba:1e/20/30/zz"] {
+            assert_eq!(super::parse_rgb_value(bad), None, "{bad}");
+        }
     }
 
     #[test]

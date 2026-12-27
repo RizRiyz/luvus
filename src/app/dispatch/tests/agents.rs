@@ -1341,6 +1341,26 @@ fn atomic_agent_prompt_rejects_an_overlapping_wait_before_queueing() {
 }
 
 #[test]
+fn starting_an_agent_in_a_finished_worker_pane_makes_it_resumable() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    let pane = app.layout().focus;
+    app.automation_worker_panes.insert(pane);
+    let (reply, _response) = std::sync::mpsc::channel();
+    app.start_agent_launch(
+        "start-1".into(),
+        json!({
+            "name":"reviewer", "kind":"codex", "pane":pane.0.to_string(),
+            "args":[], "timeout_s":10,
+        }),
+        reply,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(app.agent_names.get("reviewer"), Some(&pane));
+    assert!(!app.automation_worker_panes.contains(&pane));
+}
+
+#[test]
 fn server_owned_agent_start_reserves_name_and_waits_for_detection() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
