@@ -125,10 +125,10 @@ Pick whichever channel you prefer:
 ## Verify a download
 
 `install.sh` and `install.ps1` check every archive against the release's
-SHA-256 checksum and stop without installing anything if they differ. New releases
-also carry a signed GitHub build attestation, so with the
-[GitHub CLI](https://cli.github.com/) you can confirm a file you downloaded was
-built by this repository's release workflow:
+SHA-256 checksum and stop without installing anything if they differ. Releases
+from v0.15.0 on also carry a signed GitHub build attestation, which earlier ones
+do not have. With the [GitHub CLI](https://cli.github.com/) you can confirm a file
+you downloaded was built by this repository's release workflow:
 
 ```sh
 gh attestation verify luvus-<tag>-<target>.tar.gz --repo RizRiyz/luvus \
