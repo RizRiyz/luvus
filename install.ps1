@@ -36,20 +36,32 @@ if ($env:LUVUS_VERSION) {
 }
 if (-not $tag) { Fail "could not find the latest release (set LUVUS_VERSION to a tag like v0.1.0)" }
 
-$asset = "$Bin-$tag-$target.zip"
-$url   = "https://github.com/$Repo/releases/download/$tag/$asset"
+$asset  = "$Bin-$tag-$target.zip"
+$url    = "https://github.com/$Repo/releases/download/$tag/$asset"
+$sumUrl = "https://github.com/$Repo/releases/download/$tag/$Bin-$tag-$target.sha256"
 Write-Host "Installing $Bin $tag ($target)..."
 
-# ── download + extract ──
+# ── download, verify, extract ──
 $tmp = Join-Path $env:TEMP ("luvus-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 try {
   $zip = Join-Path $tmp $asset
+  $sumFile = Join-Path $tmp 'checksum'
   try {
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
   } catch {
     Fail "download failed: $url"
   }
+  try {
+    Invoke-WebRequest -Uri $sumUrl -OutFile $sumFile -UseBasicParsing
+  } catch {
+    Fail "checksum download failed: $sumUrl"
+  }
+  # Quoted, because reading an empty file gives $null.
+  $expected = ("$(Get-Content -Raw -Path $sumFile)".Trim() -split '\s+')[0].ToLowerInvariant()
+  if ($expected -notmatch '^[0-9a-f]{64}$') { Fail "release checksum is not a SHA-256 digest: $sumUrl" }
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+  if ($actual -ne $expected) { Fail "checksum mismatch for $asset (expected $expected, got $actual)" }
   Expand-Archive -Path $zip -DestinationPath $tmp -Force
   $exe = Join-Path $tmp "$Bin.exe"
   if (-not (Test-Path $exe)) { Fail "archive did not contain $Bin.exe" }

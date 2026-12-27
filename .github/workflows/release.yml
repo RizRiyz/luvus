@@ -219,6 +219,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Signed build provenance for every published file (`gh attestation verify`).
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -264,6 +267,14 @@ jobs:
           fi
 
           (cd dist && sha256sum --check -- *.sha256)
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
       - name: Generate release notes
         run: bash scripts/changelog.sh "$GITHUB_REF_NAME" > notes.md
       - name: Create or update draft
