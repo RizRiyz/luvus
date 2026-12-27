@@ -10,6 +10,7 @@ use ratatui::crossterm::event::{
 };
 
 use super::{DecodedEvents, HostInputDecoder};
+use crate::logging::Field;
 
 pub(super) const LEFT_ALT_PRESSED: u32 = 0x0002;
 pub(super) const RIGHT_ALT_PRESSED: u32 = 0x0001;
@@ -36,6 +37,31 @@ pub(super) struct ConsoleKeyRecord {
     pub scan_code: u16,
     pub utf16: u16,
     pub control_state: u32,
+}
+
+impl ConsoleKeyRecord {
+    /// What the opt-in input trace may log about a key. The virtual key and
+    /// scan code are left out: like the character, they say which key it was.
+    pub(super) fn trace_fields(self) -> [Field; 4] {
+        [
+            Field::KeyDown(self.key_down),
+            Field::RepeatCount(u64::from(self.repeat_count)),
+            Field::Utf16Class(u64::from(utf16_class(self.utf16))),
+            Field::ControlState(u64::from(self.control_state)),
+        ]
+    }
+}
+
+/// Classifies a UTF-16 unit without retaining the character itself.
+///
+/// 0 = none, 1 = control, 2 = printable, 3 = surrogate half.
+fn utf16_class(unit: u16) -> u8 {
+    match unit {
+        0 => 0,
+        0x01..=0x1f | 0x7f => 1,
+        0xd800..=0xdfff => 3,
+        _ => 2,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -744,6 +770,27 @@ mod tests {
         let mut events = Vec::new();
         output.for_each(|event| events.push(event));
         events
+    }
+
+    #[test]
+    fn the_input_trace_does_not_say_which_key_was_typed() {
+        let trace = |ch: char, scan_code| {
+            ConsoleKeyRecord {
+                key_down: true,
+                repeat_count: 1,
+                virtual_key: ch.to_ascii_uppercase() as u16,
+                scan_code,
+                utf16: ch as u16,
+                control_state: 0,
+            }
+            .trace_fields()
+        };
+        assert_eq!(trace('a', 0x1e), trace('s', 0x1f));
+        assert_eq!(trace('a', 0x1e), trace('9', 0x0a));
+        assert_eq!(utf16_class(0), 0);
+        assert_eq!(utf16_class(b'\n' as u16), 1);
+        assert_eq!(utf16_class(b'a' as u16), 2);
+        assert_eq!(utf16_class(0xd83d), 3);
     }
 
     #[test]
