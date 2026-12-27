@@ -275,10 +275,13 @@ jobs:
           function Invoke-WebRequest {
             param($Uri, $OutFile, [switch]$UseBasicParsing)
             Microsoft.PowerShell.Utility\Invoke-WebRequest @PSBoundParameters
-            if ($Uri -like '*.sha256') { Set-Content -Path $OutFile -Value ('0' * 64) }
+            if ($Uri -like '*.sha256') { [IO.File]::WriteAllText($OutFile, $bad) }
           }
-          .\install.ps1
-          if ($LASTEXITCODE -ne 1 -or (Test-Path $exe)) { throw "a wrong checksum was accepted" }
+          foreach ($bad in ('0' * 64), '') {
+            $global:LASTEXITCODE = 0
+            .\install.ps1
+            if ($LASTEXITCODE -ne 1 -or (Test-Path $exe)) { throw "accepted the checksum '$bad'" }
+          }
           exit 0
 
   # Known-vulnerability scan of the dependency tree (RustSec advisory DB).

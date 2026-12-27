@@ -57,7 +57,8 @@ try {
   } catch {
     Fail "checksum download failed: $sumUrl"
   }
-  $expected = ((Get-Content -Raw -Path $sumFile).Trim() -split '\s+')[0].ToLowerInvariant()
+  # Quoted, because reading an empty file gives $null.
+  $expected = ("$(Get-Content -Raw -Path $sumFile)".Trim() -split '\s+')[0].ToLowerInvariant()
   if ($expected -notmatch '^[0-9a-f]{64}$') { Fail "release checksum is not a SHA-256 digest: $sumUrl" }
   $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
   if ($actual -ne $expected) { Fail "checksum mismatch for $asset (expected $expected, got $actual)" }

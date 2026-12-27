@@ -131,7 +131,8 @@ also carry a signed GitHub build attestation, so with the
 built by this repository's release workflow:
 
 ```sh
-gh attestation verify luvus-<tag>-<target>.tar.gz --repo RizRiyz/luvus
+gh attestation verify luvus-<tag>-<target>.tar.gz --repo RizRiyz/luvus \
+  --signer-workflow RizRiyz/luvus/.github/workflows/release.yml
 ```
 
 ## Check your setup
