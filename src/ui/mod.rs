@@ -2881,6 +2881,20 @@ mod dock_projection_tests {
         let _env = crate::persist::test_env("machine-native-workspaces");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(120, 40, tx).unwrap();
+        // The pane's shell can print its banner between the two renders. Use a
+        // screen that shell does not write to.
+        let (response, _response_rx) = std::sync::mpsc::channel();
+        let focus = app.layout().focus;
+        let pane = app.panes.get_mut(&focus).expect("a pane");
+        let (cols, lines) = pane.size();
+        pane.engine = crate::terminal::vt::create_engine(
+            crate::terminal::vt::VtEngineKind::Alacritty,
+            cols,
+            lines,
+            response,
+            4 * 1024 * 1024,
+            crate::terminal::appearance::PaneAppearance::default(),
+        );
         let area = Rect::new(0, 0, 120, 40);
         let mut before = Buffer::empty(area);
         render_projection(&mut RenderTarget::new(&mut before, area), &mut app);

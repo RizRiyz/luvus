@@ -561,9 +561,10 @@ Three consecutive handshake timeouts also enter Attention and stop automatic
 attempts. Use the machine's **Connect** action for an explicit foreground retry;
 a successful connection resets the retry budget.
 
-When Luvus returns you to the local session, cannot finish a switch, or has to
-drop input because a session is not keeping up, the reason appears in red at the
-bottom of the Workspaces list for a few seconds. A very short list omits it.
+When a connection problem returns you to the local session or stops a switch, or
+Luvus has to drop input because a session is not keeping up, the reason appears
+in red at the bottom of the Workspaces list for a few seconds. A very short list
+omits it.
 Inspect the failure with:
 
 ```sh

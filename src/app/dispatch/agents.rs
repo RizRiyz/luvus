@@ -545,6 +545,7 @@ impl App {
                     .unwrap_or_default();
                 (changed, cwd, project, branch)
             };
+            self.note_automation_run_session(id);
             self.emit_event(
                 "agent.authority_reported",
                 json!({"pane":id.0.to_string(), "source":source, "agent":agent, "status":state_str(state), "sequence":sequence, "ttl_s":ttl_s}),

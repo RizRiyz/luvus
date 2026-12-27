@@ -1488,6 +1488,7 @@ impl App {
         self.automation_worker_ended.remove(&pane);
         self.automation_worker_panes.remove(&pane);
         self.automation_reused_panes.remove(&pane);
+        self.automation_run_sessions.remove(&pane);
     }
 
     /// Hand a finished worker pane to the agent started in it next. That agent
@@ -1501,6 +1502,7 @@ impl App {
             Some(run) => run,
             None => current.clone(),
         };
+        self.automation_run_sessions.remove(&pane);
         if !self.automation_worker_panes.remove(&pane) {
             return false;
         }
@@ -1537,6 +1539,17 @@ impl App {
             .collect();
     }
 
+    /// Remember the session a scheduled run reports. A run can report it and end
+    /// while one process scan is under way, which that scan's start cannot show.
+    pub(super) fn note_automation_run_session(&mut self, pane: crate::ids::PaneId) {
+        if !self.automation_worker_panes.contains(&pane) || !self.automation_run_active(pane) {
+            return;
+        }
+        if let Some(session) = self.reported_session(pane) {
+            self.automation_run_sessions.insert(pane, session);
+        }
+    }
+
     fn reported_session(&self, pane: crate::ids::PaneId) -> Option<crate::app::AgentSession> {
         self.status
             .get(&pane)
@@ -1561,11 +1574,20 @@ impl App {
         }
         if self.manifests.agent_in_processes(commands).is_none() {
             // The first scan still sees the run's session; later ones retire it.
-            let run = match self.automation_scan_sessions.get(&pane) {
-                Some(at_start) => at_start.clone(),
-                None => self.reported_session(pane),
-            };
-            self.automation_worker_ended.entry(pane).or_insert(run);
+            if !self.automation_worker_ended.contains_key(&pane) {
+                let current = self.reported_session(pane);
+                let run = self.automation_run_sessions.get(&pane).cloned();
+                let run = if run.is_some() && run == current {
+                    run
+                } else {
+                    match self.automation_scan_sessions.get(&pane) {
+                        Some(at_start) => at_start.clone(),
+                        None => current,
+                    }
+                    .or(run)
+                };
+                self.automation_worker_ended.insert(pane, run);
+            }
             return false;
         }
         self.automation_worker_ended.contains_key(&pane) && self.reuse_automation_worker(pane)

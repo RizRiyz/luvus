@@ -6945,6 +6945,42 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_reports_and_ends_during_one_scan_is_not_saved_for_the_next_agent() {
+        let _env = crate::persist::test_env("worker-report-in-scan");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let worker = start_scheduled_worker(&mut app, "r1").pane;
+        let root = app.panes[&worker]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let scan = |app: &mut App, commands: &[&str]| {
+            let commands = commands.iter().map(|command| command.to_string()).collect();
+            app.apply_proc_scan(Some(std::collections::HashMap::from([(root, commands)])));
+        };
+        scan(&mut app, &["zsh", "codex"]);
+        // The next scan starts before the run names its session, and sees only
+        // the shell because the run ends in the meantime.
+        app.note_automation_scan_start();
+        report_session(&mut app, worker, "codex", "worker-run");
+        for task in &mut app.orch.tasks {
+            task.status = crate::orch::TaskStatus::Done;
+        }
+        scan(&mut app, &["zsh"]);
+        // The user starts the same agent there.
+        scan(&mut app, &["zsh", "codex"]);
+        assert!(!app.automation_worker_panes.contains(&worker));
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(saved_session(&snap, worker), None);
+
+        report_session(&mut app, worker, "codex", "user-run");
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(
+            saved_session(&snap, worker),
+            Some(("codex".into(), "user-run".into()))
+        );
+    }
+
+    #[test]
     fn a_shell_only_restart_keeps_the_worker_mark() {
         let _env = crate::persist::test_env("worker-shell-only-restart");
         let (tx, _rx) = std::sync::mpsc::channel();

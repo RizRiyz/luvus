@@ -222,6 +222,43 @@ impl ClientHarness {
             &self.terminal,
         )
     }
+    pub fn resume(&mut self, now: Instant) -> Result<()> {
+        resume_active_surface(
+            &mut self.dock,
+            &self.active,
+            &mut self.candidate,
+            &self.machines,
+            &self.writer,
+            &self.terminal,
+            now,
+        )
+    }
+    /// The SSH link of `machine_id` ended.
+    pub fn disconnect(&mut self, machine_id: &str) {
+        let runtime = &self.machines[machine_id].runtime;
+        let event = LinkEvent::Disconnected {
+            machine_id: machine_id.into(),
+            session: "default".into(),
+            generation: runtime.generation,
+            reason: "closed".into(),
+        };
+        let exit = handle_link_event(
+            event,
+            &mut self.machines,
+            &mut self.active,
+            &mut self.candidate,
+            &self.writer,
+            &mut self.terminal,
+            true,
+            true,
+            &mut self.dock,
+            &mut self.cursor,
+            &mut self.style,
+            &mut self.visible,
+            &Arc::new(Mutex::new(None)),
+        );
+        assert!(exit.unwrap().is_none(), "unexpected client exit");
+    }
     pub fn wire(&mut self) -> ClientMessage {
         protocol::read_message(&mut self.peer).unwrap()
     }

@@ -2713,6 +2713,8 @@ pub struct App {
     automation_worker_ended: HashMap<PaneId, Option<AgentSession>>,
     /// Sessions of the worker panes when the running process scan started.
     automation_scan_sessions: HashMap<PaneId, Option<AgentSession>>,
+    /// The session each scheduled run last reported while it was running.
+    automation_run_sessions: HashMap<PaneId, AgentSession>,
     /// Former worker panes whose agent the user started, with the run's
     /// session. Only a session that agent reports itself is saved for them.
     pub(crate) automation_reused_panes: HashMap<PaneId, Option<AgentSession>>,
@@ -3683,6 +3685,7 @@ impl App {
             automation_worker_panes: HashSet::new(),
             automation_worker_ended: HashMap::new(),
             automation_scan_sessions: HashMap::new(),
+            automation_run_sessions: HashMap::new(),
             automation_reused_panes: HashMap::new(),
             proc_child_started: HashMap::new(),
             resume_watches: HashSet::new(),
@@ -4583,6 +4586,7 @@ impl App {
             automation_worker_panes,
             automation_worker_ended: HashMap::new(),
             automation_scan_sessions: HashMap::new(),
+            automation_run_sessions: HashMap::new(),
             automation_reused_panes: HashMap::new(),
             proc_child_started: HashMap::new(),
             resume_watches,

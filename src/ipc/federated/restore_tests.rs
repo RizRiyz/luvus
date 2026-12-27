@@ -905,3 +905,140 @@ fn a_warning_is_readable_in_the_dock_for_a_while() {
     expire_warning(&mut h.dock, Instant::now() + WARNING_VISIBLE);
     assert!(!painted(&mut h).contains("connection lost"));
 }
+
+fn pending(endpoint: Endpoint) -> SurfaceCandidate {
+    SurfaceCandidate {
+        ticket: 1,
+        endpoint,
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: None,
+        deadline: Instant::now() + SURFACE_PREPARE_TIMEOUT,
+    }
+}
+
+#[test]
+fn a_click_that_ends_a_switch_repaints_the_session_it_stays_on() {
+    let _env = crate::persist::test_env("click-ends-switch");
+    let mut h = ClientHarness::new();
+    let slow = remote("slow");
+    let (control, unread) = crate::machine::link::LinkControl::unread(1);
+    let mut machine = machine("slow");
+    machine.runtime.state = MachineState::Online;
+    machine.runtime.workspaces = vec![workspace("next")];
+    machine.runtime.control = Some(control);
+    h.machines.insert("slow".into(), machine);
+    h.active = slow.clone();
+    let taken = || {
+        let bytes = unread.try_recv().unwrap().unwrap();
+        protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
+    };
+
+    // Choosing another session interrupted this one's repaint, with typing held.
+    h.dock.modal_restore.cancel(true);
+    h.held.keep(&typed('a'), &slow);
+    h.candidate = Some(pending(Endpoint::Local));
+    click_workspace(&mut h, DockHit::RemoteWorkspace(slow.clone(), 0));
+    assert!(h.candidate.is_none() && h.dock.modal_restore.blocked());
+
+    // The queue takes one message at a time. A full one delays the repaint and
+    // must not send the user back to the local session.
+    h.deliver_held().unwrap();
+    h.resume(Instant::now()).unwrap();
+    assert!(h.candidate.is_none(), "no room to ask yet");
+    assert!(matches!(taken(), ClientMessage::Key(_)));
+    h.held.retry_at = None;
+    h.deliver_held().unwrap();
+    h.resume(Instant::now() + HeldInput::RETRY).unwrap();
+    assert!(h.candidate.is_none(), "still no room to ask");
+    assert!(matches!(taken(), ClientMessage::ShellWorkspaceFocus { .. }));
+    h.resume(Instant::now()).unwrap();
+    assert!(h.candidate.is_none(), "it does not retry in a tight loop");
+    h.resume(Instant::now() + HeldInput::RETRY).unwrap();
+    assert!(matches!(taken(), ClientMessage::PrepareSurface { .. }));
+    assert_eq!(h.candidate.as_ref().unwrap().endpoint, slow);
+    assert!(!h.dock.modal_restore.blocked());
+    assert!(h.dock.restore_at.is_none() && h.dock.warning.is_none());
+}
+
+#[test]
+fn a_lost_connection_says_so_and_leaves_no_frozen_screen() {
+    let _env = crate::persist::test_env("disconnect-warning");
+    let mut h = ClientHarness::new();
+    let slow = remote("slow");
+    h.machines.insert("slow".into(), machine("slow"));
+
+    // It was only the target of a switch: repaint where the user stays.
+    h.dock.modal_restore.cancel(true);
+    h.candidate = Some(pending(slow.clone()));
+    h.disconnect("slow");
+    let lost_target = "machine connection lost while switching";
+    assert_eq!(h.dock.warning.as_deref(), Some(lost_target));
+    h.resume(Instant::now()).unwrap();
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+    h.surface(
+        Endpoint::Local,
+        ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert_activated(&mut h);
+    assert!(!h.dock.modal_restore.blocked());
+    assert_eq!(h.dock.warning.as_deref(), Some(lost_target));
+
+    // It was on screen: say why the local session comes back.
+    h.dock.warning = None;
+    h.active = slow.clone();
+    h.disconnect("slow");
+    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
+    let lost = "active machine connection lost";
+    assert_eq!(h.dock.warning.as_deref(), Some(lost));
+    assert!(h.dock.keep_warning, "the local frame must not hide it");
+
+    // A machine that already said why it stopped keeps that reason.
+    warn(&mut h.dock, "remote session stopped");
+    h.disconnect("slow");
+    assert_eq!(h.dock.warning.as_deref(), Some("remote session stopped"));
+}
+
+#[test]
+fn the_wheel_reaches_the_last_workspace_beside_a_warning() {
+    let _env = crate::persist::test_env("warning-wheel");
+    let mut h = ClientHarness::new();
+    h.machines.insert("box".into(), machine("box"));
+    h.dock.local_workspaces = (0..40)
+        .map(|index| protocol::ShellWorkspace {
+            index,
+            ..workspace(&format!("w{index}"))
+        })
+        .collect();
+    let last = |h: &mut ClientHarness| {
+        for _ in 0..40 {
+            h.dock.rect = Some(dock_rect());
+            let wheel = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 8,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(h.input(&wheel).unwrap());
+            h.paint_dock().unwrap();
+        }
+        let rows = visible_dock_rows(&h.machines, &h.active, &h.dock);
+        dock_max_scroll(&rows, h.dock.list_height, false) == h.dock.scroll
+    };
+    h.dock.rect = Some(dock_rect());
+    h.paint_dock().unwrap();
+    assert!(last(&mut h));
+    let (scroll, height) = (h.dock.scroll, h.dock.list_height);
+    warn(&mut h.dock, "session is not keeping up; input was dropped");
+    assert!(
+        last(&mut h),
+        "the rows the warning covers can be scrolled to"
+    );
+    assert!(h.dock.list_height < height && h.dock.scroll > scroll);
+}

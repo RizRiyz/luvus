@@ -259,8 +259,13 @@ mod test_support;
 struct DockState {
     host_placements: graphics::HostPlacements,
     modal_restore: ModalRestore,
+    /// When to ask for the active surface again: a switch away from it was
+    /// dropped, or its session had no room for the request.
+    restore_at: Option<Instant>,
     local_session: String,
     scroll: usize,
+    /// Rows the workspace list had when last painted.
+    list_height: u16,
     rect: Option<ShellDockRect>,
     workspace_width: Option<u16>,
     sidebars: Option<protocol::ShellSidebars>,
@@ -346,8 +351,10 @@ impl Default for DockState {
         Self {
             host_placements: graphics::HostPlacements::default(),
             modal_restore: ModalRestore::default(),
+            restore_at: None,
             local_session: crate::session::display_name(),
             scroll: 0,
+            list_height: 0,
             rect: None,
             workspace_width: None,
             sidebars: None,
@@ -841,6 +848,18 @@ fn run_inner(
             }),
             ()
         );
+        keep_running!(
+            resume_active_surface(
+                &mut dock,
+                &active,
+                &mut candidate,
+                &machines,
+                &writer,
+                terminal,
+                Instant::now(),
+            ),
+            ()
+        );
         expire_warning(&mut dock, Instant::now());
         if dock.dirty {
             paint_dock(
@@ -855,6 +874,7 @@ fn run_inner(
         let timeout = next_deadline(&machines, candidate.as_ref())
             .into_iter()
             .chain(held_input.retry_at)
+            .chain(dock.restore_at)
             .chain(warning_deadline(&dock))
             .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
@@ -1601,13 +1621,13 @@ fn transition_disconnected_endpoint(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_link_event(
+fn handle_link_event<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
     event: LinkEvent,
     machines: &mut HashMap<String, MachineRuntime>,
     active: &mut Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
-    terminal: &mut DefaultTerminal,
+    terminal: &mut ratatui::Terminal<B>,
     truecolor: bool,
     host_terminal_shares_local_filesystem: bool,
     dock: &mut DockState,
@@ -1704,8 +1724,20 @@ fn handle_link_event(
                 .is_some_and(|pending| same_selection(&pending.endpoint, &disconnected))
             {
                 *candidate = None;
+                if !same_selection(active, &disconnected) {
+                    dock.restore_at = Some(Instant::now());
+                    dock.warning = Some("machine connection lost while switching".to_string());
+                    set_machine_form_error(dock, "Remote session connection lost.");
+                }
             }
             if same_selection(active, &disconnected) {
+                // Already on the way to the local session: the reason is known.
+                if candidate
+                    .as_ref()
+                    .is_none_or(|pending| pending.endpoint != Endpoint::Local)
+                {
+                    warn(dock, "active machine connection lost");
+                }
                 prepare_local_failover(candidate, local_writer, terminal)?;
             }
             dock.dirty = true;
@@ -1844,6 +1876,7 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                     }
                     if is_candidate {
                         *candidate = None;
+                        dock.restore_at = Some(Instant::now());
                         set_machine_form_error(dock, &error);
                         dock.warning = Some(error);
                         dock.dirty = true;
@@ -1945,6 +1978,7 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                     }
                     if is_candidate {
                         *candidate = None;
+                        dock.restore_at = Some(Instant::now());
                         set_machine_form_error(dock, "Remote session negotiation failed.");
                         dock.warning = Some("remote session negotiation failed".to_string());
                     }
@@ -2203,6 +2237,7 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                         host_colors,
                     )?;
                     dock.modal_restore.complete();
+                    dock.restore_at = None;
                     dock.sidebar_sync = None;
                     dock.pending_rect = None;
                     dock.selector_open = false;
@@ -2700,6 +2735,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                         }
                         if candidate.as_ref().is_some_and(|surface| matches!(&surface.endpoint, Endpoint::Remote { machine_id, .. } if machine_id == &id)) {
                             *candidate = None;
+                            dock.restore_at = Some(Instant::now());
                         }
                         if matches!(active, Endpoint::Remote { machine_id, .. } if machine_id == &id)
                         {
@@ -3391,7 +3427,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
         )
     {
         let rows = visible_dock_rows(machines, active, dock);
-        let max = dock_max_scroll(&rows, rect.height.saturating_sub(1), rect.show_paths);
+        let max = dock_max_scroll(&rows, dock.list_height, rect.show_paths);
         dock.scroll = if mouse.kind == MouseEventKind::ScrollUp {
             dock.scroll.saturating_sub(3)
         } else {
@@ -3574,7 +3610,8 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                     local_writer,
                 )? {
                     // This session is on screen already and shows the workspace
-                    // once it takes the click. Only a switch away has to stop.
+                    // once it takes the click. Only a switch away has to stop,
+                    // which may have interrupted this session's own repaint.
                     if candidate
                         .as_ref()
                         .is_some_and(|pending| pending.endpoint != *active)
@@ -3582,6 +3619,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                         cancel_preparation(candidate, active, dock, |endpoint, interest| {
                             send_interest(endpoint, interest, machines, local_writer)
                         })?;
+                        dock.restore_at = Some(Instant::now());
                     }
                     return Ok(true);
                 }
@@ -4594,6 +4632,7 @@ fn refresh_catalog(
             matches!(&candidate.endpoint, Endpoint::Remote { machine_id, .. } if machine_id == id)
         }) {
             candidate.take();
+            dock.restore_at = Some(Instant::now());
         }
         if let Some(mut runtime) = machines.remove(id) {
             stop_link(&mut runtime.runtime);
@@ -4817,6 +4856,7 @@ fn modal_restore_with_send(
     mut send: impl FnMut(&ClientMessage) -> Result<()>,
 ) -> Result<()> {
     let previous = candidate.take();
+    let first = previous.is_none();
     let ticket = next_connection_generation();
     *candidate = Some(SurfaceCandidate {
         ticket,
@@ -4829,6 +4869,14 @@ fn modal_restore_with_send(
     });
     dock.modal_restore.begin(ticket, (cols, rows));
     let sent = send(&ClientMessage::PrepareSurface { ticket, cols, rows });
+    if first && sent.as_ref().is_err_and(input_queue_is_full) {
+        // The session never heard of this restore, so it still takes input.
+        // It is only behind: keep it, and ask again when there is room.
+        *candidate = None;
+        dock.modal_restore.cancel(true);
+        dock.restore_at = Some(Instant::now() + HeldInput::RETRY);
+        return Ok(());
+    }
     if sent.is_err() {
         dock.warning = Some("surface restoration failed".into());
         // Best effort is insufficient for restoring input: propagate a second
@@ -5198,7 +5246,27 @@ fn restore_active_surface<B: ratatui::backend::Backend<Error = std::io::Error> +
         local_writer,
         (size.width, size.height),
     );
+    if dock.restore_at.is_some() {
+        return restored;
+    }
     failover_unless_restoring(restored, active, candidate, local_writer, terminal)
+}
+
+/// Repaint the active surface when [`DockState::restore_at`] is due.
+fn resume_active_surface<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
+    dock: &mut DockState,
+    active: &Endpoint,
+    candidate: &mut Option<SurfaceCandidate>,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+    terminal: &ratatui::Terminal<B>,
+    now: Instant,
+) -> Result<()> {
+    if dock.restore_at.is_none_or(|at| at > now) {
+        return Ok(());
+    }
+    dock.restore_at = None;
+    restore_active_surface(dock, active, candidate, machines, local_writer, terminal)
 }
 
 /// Without a candidate the preparation failed and was rolled back: no frame is
@@ -5721,6 +5789,7 @@ fn paint_dock_content<B: ratatui::backend::Backend<Error = std::io::Error> + std
         );
     }
     let list_height = list_bottom.saturating_sub(used);
+    dock.list_height = list_height;
     let rows = visible_dock_rows(machines, active, dock);
     if dock.navigation.is_some() {
         remember_dock_selection(dock, &rows);
