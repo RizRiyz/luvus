@@ -809,10 +809,19 @@ fn run_inner(
                 ()
             );
         }
+        if keep_running!(
+            held_input.deliver(&active, candidate.as_ref(), Instant::now(), |message| {
+                send_surface(&active, message, &machines, &writer)
+            }),
+            false
+        ) {
+            warn_typing_dropped(&mut dock);
+        }
         keep_running!(
             try_open_pending_endpoint(
                 &mut pending_endpoint,
                 &mut dock,
+                &mut held_input,
                 &active,
                 &mut candidate,
                 &mut machines,
@@ -843,12 +852,6 @@ fn run_inner(
                 }
             }
         }
-        keep_running!(
-            held_input.deliver(&active, candidate.as_ref(), Instant::now(), |message| {
-                send_surface(&active, message, &machines, &writer)
-            }),
-            ()
-        );
         keep_running!(
             resume_active_surface(
                 &mut dock,
@@ -4687,6 +4690,7 @@ fn refresh_catalog(
 fn try_open_pending_endpoint(
     pending: &mut Option<Endpoint>,
     dock: &mut DockState,
+    held: &mut HeldInput,
     active: &Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     machines: &mut HashMap<String, MachineRuntime>,
@@ -4711,7 +4715,16 @@ fn try_open_pending_endpoint(
     };
     match &runtime.state {
         MachineState::Online => {
-            end_active_restore(candidate, active, dock, machines, local_writer)?;
+            // Nobody asked for the switch at this moment, and it would drop what
+            // was typed for the active surface. Let that out first.
+            if !end_active_restore(candidate, active, dock, machines, local_writer)? {
+                held.retry_at = Some(Instant::now() + HeldInput::RETRY);
+                return Ok(());
+            }
+            if held.waits_for(active) {
+                held.retry_at.get_or_insert_with(Instant::now);
+                return Ok(());
+            }
             request_switch(
                 endpoint.clone(),
                 candidate,
@@ -4974,6 +4987,7 @@ fn request_user_switch(
         }
     }
     dock.warning = None;
+    // The user chose to leave, so a session that is behind does not delay it.
     end_active_restore(candidate, active, dock, machines, local_writer)?;
     request_switch(
         endpoint,
@@ -4989,19 +5003,23 @@ fn request_user_switch(
 
 /// A switch replaces the active surface's own restore. Give that surface its
 /// input back first: typing still goes there until the switch completes.
+/// Returns false, with the restore still going, while SSH has no room for that.
 fn end_active_restore(
     candidate: &mut Option<SurfaceCandidate>,
     active: &Endpoint,
     dock: &mut DockState,
     machines: &HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
-) -> Result<()> {
+) -> Result<bool> {
     if dock.modal_restore.owns(candidate.as_ref(), active) {
-        cancel_preparation(candidate, active, dock, |endpoint, interest| {
-            send_interest(endpoint, interest, machines, local_writer)
-        })?;
+        match send_interest(active, SurfaceInterest::Active, machines, local_writer) {
+            Err(error) if input_queue_is_full(&error) => return Ok(false),
+            sent => sent?,
+        }
+        *candidate = None;
+        dock.modal_restore.cancel(true);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn request_switch(
@@ -5206,7 +5224,11 @@ fn recover_remote_send<B: ratatui::backend::Backend<Error = std::io::Error> + st
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
     terminal: &ratatui::Terminal<B>,
 ) -> Result<()> {
-    let failed = error.downcast::<RemoteSendFailed>()?.endpoint;
+    let RemoteSendFailed {
+        endpoint: failed,
+        queue_full,
+        ..
+    } = error.downcast()?;
     if pending_endpoint
         .as_ref()
         .is_some_and(|pending| same_selection(pending, &failed))
@@ -5217,11 +5239,29 @@ fn recover_remote_send<B: ratatui::backend::Backend<Error = std::io::Error> + st
     dock.pending_local_session_click = None;
     dock.dirty = true;
     if same_selection(&failed, active) {
-        warn(dock, "active machine connection lost");
+        warn(
+            dock,
+            if queue_full {
+                "active machine is not responding"
+            } else {
+                "active machine connection lost"
+            },
+        );
         return prepare_local_failover(candidate, local_writer, terminal);
     }
-    dock.warning = Some("machine connection lost while switching".to_string());
-    set_machine_form_error(dock, "Remote session connection lost.");
+    let (warning, form_error) = if queue_full {
+        (
+            "machine is not responding; switch stopped",
+            "Remote session is not responding.",
+        )
+    } else {
+        (
+            "machine connection lost while switching",
+            "Remote session connection lost.",
+        )
+    };
+    dock.warning = Some(warning.to_string());
+    set_machine_form_error(dock, form_error);
     if candidate
         .as_ref()
         .is_some_and(|pending| same_selection(&pending.endpoint, &failed))
@@ -5340,10 +5380,7 @@ impl HeldInput {
     ) -> InputRoute {
         let restoring = candidate.is_some_and(|pending| pending.endpoint == *active);
         let waits = if restoring {
-            matches!(
-                message,
-                ClientMessage::Key(_) | ClientMessage::Paste(_) | ClientMessage::ClipboardImage(_)
-            )
+            Self::is_typing(message)
         } else {
             self.waits_for(active)
         };
@@ -5351,6 +5388,13 @@ impl HeldInput {
             return InputRoute::Send;
         }
         self.keep(message, active)
+    }
+
+    fn is_typing(message: &ClientMessage) -> bool {
+        matches!(
+            message,
+            ClientMessage::Key(_) | ClientMessage::Paste(_) | ClientMessage::ClipboardImage(_)
+        )
     }
 
     fn waits_for(&self, active: &Endpoint) -> bool {
@@ -5411,20 +5455,20 @@ impl HeldInput {
 
     /// Send what was held once the surface takes input again, and keep the
     /// rest when the queue fills. It is dropped if another endpoint became
-    /// active: it was not typed for that one.
+    /// active: it was not typed for that one. Returns whether that cost typing.
     fn deliver(
         &mut self,
         active: &Endpoint,
         candidate: Option<&SurfaceCandidate>,
         now: Instant,
         mut send: impl FnMut(&ClientMessage) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.retry_at.is_some_and(|at| at > now) {
-            return Ok(());
+            return Ok(false);
         }
         self.retry_at = None;
         if candidate.is_some_and(|pending| pending.endpoint == *active) {
-            return Ok(());
+            return Ok(false);
         }
         if self.endpoint.as_ref() == Some(active) {
             while let Some(message) = self.messages.front() {
@@ -5435,7 +5479,7 @@ impl HeldInput {
                     }
                     Err(error) if input_queue_is_full(&error) => {
                         self.retry_at = Some(now + Self::RETRY);
-                        return Ok(());
+                        return Ok(false);
                     }
                     Err(error) => {
                         *self = Self::default();
@@ -5444,8 +5488,9 @@ impl HeldInput {
                 }
             }
         }
+        let dropped = self.messages.iter().any(Self::is_typing);
         *self = Self::default();
-        Ok(())
+        Ok(dropped)
     }
 }
 
@@ -5473,6 +5518,16 @@ fn warn_input_refused(dock: &mut DockState) {
     // It happened again: show it again, even if the text is the same.
     dock.warning_shown = None;
     warn(dock, "session is not keeping up; input was dropped");
+}
+
+/// The session it was for left the screen first. Keep the reason, if it is there.
+fn warn_typing_dropped(dock: &mut DockState) {
+    let dropped = "unsent typing was dropped";
+    let warning = match dock.warning.take() {
+        Some(reason) => format!("{reason}; {dropped}"),
+        None => dropped.to_string(),
+    };
+    warn(dock, &warning);
 }
 
 /// Say why the screen is about to change, or why input had no effect.

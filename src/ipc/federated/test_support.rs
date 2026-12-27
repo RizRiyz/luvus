@@ -146,7 +146,7 @@ impl ClientHarness {
             &self.events,
         )
     }
-    pub fn deliver_held(&mut self) -> Result<()> {
+    pub fn deliver_held(&mut self) -> Result<bool> {
         self.held.deliver(
             &self.active,
             self.candidate.as_ref(),
@@ -239,11 +239,15 @@ impl ClientHarness {
         try_open_pending_endpoint(
             &mut self.pending,
             &mut self.dock,
+            &mut self.held,
             &self.active,
             &mut self.candidate,
             &mut self.machines,
             &self.writer,
         )
+    }
+    pub fn waits_to_open(&self) -> bool {
+        self.pending.is_some()
     }
     /// The SSH link of `machine_id` ended.
     pub fn disconnect(&mut self, machine_id: &str) {

@@ -788,7 +788,7 @@ fn a_dock_click_on_a_slow_machine_stays_behind_the_typing_before_it() {
     let _env = crate::persist::test_env("slow-click-order");
     let mut h = ClientHarness::new();
     let slow = remote("slow");
-    let (control, unread) = crate::machine::link::LinkControl::unread(1);
+    let (control, unread) = crate::machine::link::LinkControl::unread(1, 0);
     let mut machine = machine("slow");
     machine.runtime.state = MachineState::Online;
     machine.runtime.workspaces = vec![workspace("next")];
@@ -923,7 +923,7 @@ fn a_click_that_ends_a_switch_repaints_the_session_it_stays_on() {
     let _env = crate::persist::test_env("click-ends-switch");
     let mut h = ClientHarness::new();
     let slow = remote("slow");
-    let (control, unread) = crate::machine::link::LinkControl::unread(1);
+    let (control, unread) = crate::machine::link::LinkControl::unread(1, 0);
     let mut machine = machine("slow");
     machine.runtime.state = MachineState::Online;
     machine.runtime.workspaces = vec![workspace("next")];
@@ -1043,36 +1043,178 @@ fn the_wheel_reaches_the_last_workspace_beside_a_warning() {
     assert!(h.dock.list_height < height && h.dock.scroll > scroll);
 }
 
+/// An online machine on a link with this much room, and its SSH side.
+fn online(
+    h: &mut ClientHarness,
+    id: &str,
+    input: usize,
+    control: usize,
+) -> crate::machine::link::Unread {
+    let (control, unread) = crate::machine::link::LinkControl::unread(input, control);
+    let mut machine = machine(id);
+    machine.runtime.state = MachineState::Online;
+    machine.runtime.control = Some(control);
+    h.machines.insert(id.into(), machine);
+    unread
+}
+
+fn take(unread: &crate::machine::link::Unread) -> ClientMessage {
+    let bytes = unread.try_recv().unwrap().unwrap();
+    protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
+}
+
 #[test]
 fn a_machine_that_comes_online_does_not_cost_the_typing_before_the_switch() {
     let _env = crate::persist::test_env("pending-switch-typing");
     let mut h = ClientHarness::new();
-    let mut online = |id: &str| {
-        let (control, unread) = crate::machine::link::LinkControl::unread(32);
-        let mut machine = machine(id);
-        machine.runtime.state = MachineState::Online;
-        machine.runtime.control = Some(control);
-        h.machines.insert(id.into(), machine);
-        unread
-    };
-    let (here, _there) = (online("here"), online("there"));
+    let here = online(&mut h, "here", 2, 8);
+    let there = online(&mut h, "there", 2, 8);
     h.active = remote("here");
-    let taken = || {
-        let bytes = here.try_recv().unwrap().unwrap();
-        protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
-    };
     h.restore((80, 24)).unwrap();
-    h.held.keep(&typed('a'), &remote("here"));
-    assert!(matches!(taken(), ClientMessage::PrepareSurface { .. }));
+    assert!(matches!(take(&here), ClientMessage::PrepareSurface { .. }));
+    for ch in ['a', 'b', 'c'] {
+        h.held.keep(&typed(ch), &remote("here"));
+    }
 
-    // A test host may have no terminal to size the target with. Either way this
-    // session must take input again before the switch.
-    let _ = h.open_pending(remote("there"));
-    h.deliver_held().unwrap();
+    // SSH is behind too: mouse movement filled what input may use. The session
+    // still hears that it takes input again, and stays on screen.
+    let mouse = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    for _ in 0..2 {
+        h.send_to(&remote("here"), &mouse).unwrap();
+    }
+    h.open_pending(remote("there")).unwrap();
+    assert!(h.candidate.is_none() && h.dock.warning.is_none());
+
+    // The switch waits until every key is on its way, and nothing sleeps
+    // through that.
+    let mut sent = Vec::new();
+    while !h.held.messages.is_empty() {
+        assert!(h.held.retry_at.is_some() && h.waits_to_open());
+        assert!(there.try_recv().is_err(), "the switch must not start yet");
+        while let Ok(bytes) = here.try_recv() {
+            sent.push(
+                protocol::read_message::<_, ClientMessage>(&mut bytes.unwrap().as_slice()).unwrap(),
+            );
+        }
+        h.held.retry_at = None;
+        assert!(!h.deliver_held().unwrap());
+        if !h.held.messages.is_empty() {
+            h.open_pending(remote("there")).unwrap();
+        }
+    }
+    while let Ok(bytes) = here.try_recv() {
+        sent.push(
+            protocol::read_message::<_, ClientMessage>(&mut bytes.unwrap().as_slice()).unwrap(),
+        );
+    }
     assert!(matches!(
-        taken(),
+        sent.as_slice(),
+        [
+            ClientMessage::Mouse(_),
+            ClientMessage::Mouse(_),
+            ClientMessage::SurfaceInterest(SurfaceInterest::Active),
+            ClientMessage::Key(a),
+            ClientMessage::Key(b),
+            ClientMessage::Key(c),
+        ] if [a.code, b.code, c.code] == ['a', 'b', 'c'].map(KeyCode::Char)
+    ));
+
+    // A test host may have no terminal to size the target with. Either way the
+    // machine now hears about the switch.
+    let _ = h.open_pending(remote("there"));
+    assert!(h.held.retry_at.is_none(), "nothing holds the switch back");
+    assert!(crossterm::terminal::size().is_err() || there.try_recv().is_ok());
+}
+
+#[test]
+fn a_restore_is_kept_until_the_session_can_be_told_it_ended() {
+    let _env = crate::persist::test_env("restore-kept");
+    let mut h = ClientHarness::new();
+    let here = online(&mut h, "here", 1, 0);
+    let there = online(&mut h, "there", 1, 8);
+    h.active = remote("here");
+    // The request to restore takes all the room there is.
+    h.restore((80, 24)).unwrap();
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    h.held.keep(&typed('a'), &remote("here"));
+
+    h.open_pending(remote("there")).unwrap();
+    assert_eq!(h.candidate.as_ref().unwrap().ticket, ticket);
+    assert!(h.dock.warning.is_none(), "it is behind, not disconnected");
+    assert!(h.held.retry_at.is_some_and(|at| at > Instant::now()));
+    assert!(matches!(take(&here), ClientMessage::PrepareSurface { .. }));
+
+    h.open_pending(remote("there")).unwrap();
+    assert!(h.candidate.is_none() && h.waits_to_open());
+    assert!(matches!(
+        take(&here),
         ClientMessage::SurfaceInterest(SurfaceInterest::Active)
     ));
-    assert!(matches!(taken(), ClientMessage::Key(_)));
-    assert!(here.try_recv().is_err(), "nothing suspends it meanwhile");
+    h.held.retry_at = None;
+    assert!(!h.deliver_held().unwrap());
+    assert!(matches!(take(&here), ClientMessage::Key(_)));
+    assert!(there.try_recv().is_err());
+}
+
+#[test]
+fn a_finished_switch_completes_on_a_machine_whose_input_queue_is_full() {
+    let _env = crate::persist::test_env("full-queue-commit");
+    let mut h = ClientHarness::new();
+    let slow = remote("slow");
+    let ssh = online(&mut h, "slow", 1, 8);
+    h.candidate = Some(pending(slow.clone()));
+    h.send_to(&slow, &typed('x')).unwrap();
+    h.surface(
+        slow.clone(),
+        ServerMessage::PreparedFrame {
+            ticket: 1,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert_eq!(h.active, slow);
+    assert!(h.candidate.is_none() && h.dock.warning.is_none());
+    assert!(matches!(take(&ssh), ClientMessage::Key(_)));
+    let activated = std::iter::from_fn(|| ssh.try_recv().ok()).any(|bytes| {
+        matches!(
+            protocol::read_message::<_, ClientMessage>(&mut bytes.unwrap().as_slice()).unwrap(),
+            ClientMessage::SurfaceInterest(SurfaceInterest::Active)
+        )
+    });
+    assert!(activated, "the machine must take input");
+}
+
+#[test]
+fn typing_that_cannot_be_sent_any_more_is_not_lost_silently() {
+    let _env = crate::persist::test_env("dropped-typing");
+    let mut h = ClientHarness::new();
+    let slow = remote("slow");
+    let mouse = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    // The local session is on screen by now.
+    h.held.keep(&mouse, &slow);
+    assert!(
+        !h.deliver_held().unwrap(),
+        "movement is not worth a warning"
+    );
+    h.held.keep(&typed('a'), &slow);
+    assert!(h.deliver_held().unwrap());
+    assert!(!h.deliver_held().unwrap(), "it is reported once");
+
+    let dropped = "unsent typing was dropped";
+    warn_typing_dropped(&mut h.dock);
+    assert_eq!(h.dock.warning.as_deref(), Some(dropped));
+    h.dock.warning = Some("active machine connection lost".into());
+    warn_typing_dropped(&mut h.dock);
+    let both = format!("active machine connection lost; {dropped}");
+    assert_eq!(h.dock.warning.as_deref(), Some(both.as_str()));
 }

@@ -7,7 +7,7 @@
 use std::io::BufReader;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,9 +20,12 @@ use crate::ipc::protocol::{self, ClientMessage, ServerMessage};
 use super::catalog::MachineProfile;
 
 const INPUT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
-/// One switch sends up to nine small messages at once, and a second click can
-/// follow before SSH takes the first. `INPUT_BYTE_BUDGET` bounds the memory.
 const INPUT_QUEUE: usize = 64;
+/// Room that input cannot take. The client can hold input and send it later,
+/// but a session that misses a switch, repaint, or health message looks lost.
+/// One switch sends up to nine of these at once.
+const CONTROL_QUEUE: usize = 64;
+const CONTROL_BYTE_BUDGET: usize = 1024 * 1024;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
@@ -43,7 +46,38 @@ pub(crate) struct LinkControl {
     writer: SyncSender<Option<Vec<u8>>>,
     child: Arc<Mutex<Child>>,
     closed: Arc<AtomicBool>,
-    queued_bytes: Arc<AtomicUsize>,
+    queued: Arc<Mutex<Queued>>,
+    input_queue: usize,
+    control_queue: usize,
+}
+
+/// What SSH has not taken yet.
+#[derive(Default)]
+struct Queued {
+    messages: usize,
+    bytes: usize,
+}
+
+impl Queued {
+    fn taken(queued: &Mutex<Self>, bytes: usize) {
+        let mut queued = queued.lock().unwrap_or_else(|error| error.into_inner());
+        queued.messages -= 1;
+        queued.bytes -= bytes;
+    }
+}
+
+/// Input, and dock clicks that must stay in order with it.
+fn is_input(message: &ClientMessage) -> bool {
+    matches!(
+        message,
+        ClientMessage::Key(_)
+            | ClientMessage::Mouse(_)
+            | ClientMessage::Paste(_)
+            | ClientMessage::ClipboardImage(_)
+            | ClientMessage::ShellWorkspaceFocus { .. }
+            | ClientMessage::ShellWorkspaceMenu { .. }
+            | ClientMessage::OpenWorkspacePicker
+    )
 }
 
 /// SSH has not taken the queued messages yet. The link may still be healthy.
@@ -78,22 +112,44 @@ pub(crate) struct LinkTask {
     pub reader: JoinHandle<()>,
 }
 
+/// The SSH side of a link in tests: it takes a message only when asked.
+#[cfg(test)]
+pub(crate) struct Unread {
+    receive: mpsc::Receiver<Option<Vec<u8>>>,
+    queued: Arc<Mutex<Queued>>,
+}
+
+#[cfg(test)]
+impl Unread {
+    pub(crate) fn try_recv(&self) -> Result<Option<Vec<u8>>, mpsc::TryRecvError> {
+        let message = self.receive.try_recv()?;
+        if let Some(bytes) = &message {
+            Queued::taken(&self.queued, bytes.len());
+        }
+        Ok(message)
+    }
+}
+
 #[cfg(test)]
 impl LinkControl {
-    /// A link whose queue nothing reads, as when SSH takes no input.
-    pub(crate) fn unread(queue: usize) -> (Self, mpsc::Receiver<Option<Vec<u8>>>) {
+    /// A link with room for this much input, and this many messages beyond it
+    /// that are not input.
+    pub(crate) fn unread(input_queue: usize, control_queue: usize) -> (Self, Unread) {
         #[cfg(not(windows))]
         let child = Command::new("true").spawn().unwrap();
         #[cfg(windows)]
         let child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
-        let (writer, unread) = mpsc::sync_channel(queue);
+        let (writer, receive) = mpsc::sync_channel(input_queue + control_queue);
+        let queued = Arc::<Mutex<Queued>>::default();
         let control = Self {
             writer,
             child: Arc::new(Mutex::new(child)),
             closed: Arc::new(AtomicBool::new(false)),
-            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            queued: Arc::clone(&queued),
+            input_queue,
+            control_queue,
         };
-        (control, unread)
+        (control, Unread { receive, queued })
     }
 }
 
@@ -105,25 +161,30 @@ impl LinkControl {
         let mut bytes = Vec::new();
         protocol::write_message(&mut bytes, message)?;
         let length = bytes.len();
-        #[allow(
-            deprecated,
-            reason = "AtomicUsize::try_update requires Rust 1.95; keep the Rust 1.88 MSRV"
-        )]
-        self.queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                queued
-                    .checked_add(length)
-                    .filter(|total| *total <= INPUT_BYTE_BUDGET)
-            })
-            .map_err(|_| {
-                if length > INPUT_BYTE_BUDGET {
-                    anyhow!("remote input exceeds queue limit")
-                } else {
-                    InputQueueFull.into()
-                }
-            })?;
+        let (messages, budget) = if is_input(message) {
+            (self.input_queue, INPUT_BYTE_BUDGET)
+        } else {
+            (
+                self.input_queue + self.control_queue,
+                INPUT_BYTE_BUDGET + CONTROL_BYTE_BUDGET,
+            )
+        };
+        if length > budget {
+            return Err(anyhow!("remote input exceeds queue limit"));
+        }
+        {
+            let mut queued = self
+                .queued
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if queued.messages >= messages || queued.bytes + length > budget {
+                return Err(InputQueueFull.into());
+            }
+            queued.messages += 1;
+            queued.bytes += length;
+        }
         self.writer.try_send(Some(bytes)).map_err(|error| {
-            self.queued_bytes.fetch_sub(length, Ordering::AcqRel);
+            Queued::taken(&self.queued, length);
             match error {
                 mpsc::TrySendError::Full(_) => InputQueueFull.into(),
                 mpsc::TrySendError::Disconnected(_) => {
@@ -195,12 +256,14 @@ fn start_child(
                 .expect("one SSH pipe was not captured"));
         }
     };
-    let (send, receive) = mpsc::sync_channel::<Option<Vec<u8>>>(INPUT_QUEUE);
+    let (send, receive) = mpsc::sync_channel::<Option<Vec<u8>>>(INPUT_QUEUE + CONTROL_QUEUE);
     let control = LinkControl {
         writer: send,
         child: Arc::new(Mutex::new(child)),
         closed: Arc::new(AtomicBool::new(false)),
-        queued_bytes: Arc::new(AtomicUsize::new(0)),
+        queued: Arc::default(),
+        input_queue: INPUT_QUEUE,
+        control_queue: CONTROL_QUEUE,
     };
     let writer_control = control.clone();
     let input_writer = thread::Builder::new()
@@ -212,9 +275,7 @@ fn start_child(
                 match receive.recv() {
                     Ok(Some(bytes)) => {
                         let written = stdin.write_all(&bytes).and_then(|()| stdin.flush());
-                        writer_control
-                            .queued_bytes
-                            .fetch_sub(bytes.len(), Ordering::AcqRel);
+                        Queued::taken(&writer_control.queued, bytes.len());
                         if written.is_err() {
                             break;
                         }
@@ -540,9 +601,15 @@ mod tests {
     }
 
     #[test]
-    fn two_quick_switches_fit_the_input_queue() {
+    fn two_quick_switches_fit_behind_a_full_input_queue() {
         // SSH has not taken anything yet.
-        let (control, unread) = LinkControl::unread(INPUT_QUEUE);
+        let (control, unread) = LinkControl::unread(INPUT_QUEUE, CONTROL_QUEUE);
+        let typed = ClientMessage::Paste("x".into());
+        for _ in 0..INPUT_QUEUE {
+            control.send(&typed).unwrap();
+        }
+        let error = control.send(&typed).unwrap_err();
+        assert!(error.is::<InputQueueFull>());
         for _ in 0..2 * 9 {
             control
                 .send(&ClientMessage::HealthCheck { nonce: 1 })
@@ -554,6 +621,11 @@ mod tests {
                 .find_map(Result::err)
                 .unwrap();
         assert!(error.is::<InputQueueFull>());
+        // Input gets room again only once SSH takes some of it.
+        unread.try_recv().unwrap();
+        assert!(control.send(&typed).is_err());
+        while unread.try_recv().is_ok() {}
+        control.send(&typed).unwrap();
         drop(unread);
         let error = control
             .send(&ClientMessage::HealthCheck { nonce: 1 })
