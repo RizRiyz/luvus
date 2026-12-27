@@ -21,10 +21,10 @@ jobs:
     name: npm audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.18.0
           cache: npm
@@ -40,14 +40,15 @@ jobs:
     name: fmt · clippy · test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.18.0
           cache: npm
@@ -109,9 +110,11 @@ jobs:
     env:
       SQLITE3_LIB_DIR: /usr/lib
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked
       - name: Validate detached server lifecycle
         run: |
@@ -135,9 +138,11 @@ jobs:
     env:
       SQLITE3_LIB_DIR: /usr/lib
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --release --locked
       - name: Package measured binary
         run: COPYFILE_DISABLE=1 tar -C target/release -czf target/luvus-size.tar.gz luvus
@@ -156,9 +161,10 @@ jobs:
     env:
       SQLITE3_LIB_DIR: /usr/lib
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-apple-darwin
       - run: cargo build --release --locked --target x86_64-apple-darwin
       - name: Package measured binary
@@ -180,9 +186,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - id: package
-        uses: taiki-e/upload-rust-binary-action@v1
+        uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
         with:
           bin: luvus
           target: x86_64-pc-windows-msvc
@@ -204,11 +210,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --package luvus --check
       - run: cargo clippy --all-targets -- -D warnings
       - name: Test Windows protocol boundaries
@@ -252,13 +259,37 @@ jobs:
           .\examples\uhp\terminal\live_conformance.ps1 `
             -Luvus .\target\debug\luvus.exe
 
+      # Windows PowerShell 5.1 is what a stock Windows install runs this with.
+      - name: Validate the installer
+        shell: powershell
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $env:LUVUS_VERSION = 'v0.14.3'
+          $env:LUVUS_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'luvus-install'
+          $exe = Join-Path $env:LUVUS_INSTALL_DIR 'luvus.exe'
+          .\install.ps1
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "the installed binary does not run" }
+          Remove-Item $exe
+          # A download that does not match its checksum must not be installed.
+          function Invoke-WebRequest {
+            param($Uri, $OutFile, [switch]$UseBasicParsing)
+            Microsoft.PowerShell.Utility\Invoke-WebRequest @PSBoundParameters
+            if ($Uri -like '*.sha256') { Set-Content -Path $OutFile -Value ('0' * 64) }
+          }
+          .\install.ps1
+          if ($LASTEXITCODE -ne 1 -or (Test-Path $exe)) { throw "a wrong checksum was accepted" }
+          exit 0
+
   # Known-vulnerability scan of the dependency tree (RustSec advisory DB).
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-audit
       - run: cargo audit
 
   # Validate the Nix flake (packaging for NixOS / `nix run`). Evaluates every
@@ -275,8 +306,8 @@ jobs:
       matrix:
         os: [ ubuntu-latest, macos-latest ]
     steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v30
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes

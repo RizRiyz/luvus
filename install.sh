@@ -15,6 +15,15 @@ BIN="luvus"
 err() { printf 'error: %s\n' "$1" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Lowercase hex SHA-256 of a file, from whichever tool the OS ships.
+sha256_of() {
+  if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
+  elif have shasum; then shasum -a 256 "$1" | cut -d' ' -f1
+  elif have sha256; then sha256 -q "$1"
+  elif have openssl; then openssl dgst -sha256 "$1" | sed 's/^.*= *//'
+  else return 1; fi
+}
+
 # ── pick a downloader ──
 if have curl; then DL="curl -fsSL"; DLO="curl -fsSL -o"
 elif have wget; then DL="wget -qO-"; DLO="wget -qO"
@@ -55,12 +64,22 @@ fi
 
 asset="$BIN-$tag-$target.tar.gz"
 url="https://github.com/$REPO/releases/download/$tag/$asset"
+sum_url="https://github.com/$REPO/releases/download/$tag/$BIN-$tag-$target.sha256"
 printf 'Installing %s %s (%s)…\n' "$BIN" "$tag" "$target"
 
-# ── download + extract ──
+# ── download, verify, extract ──
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 $DLO "$tmp/$asset" "$url" || err "download failed: $url"
+$DLO "$tmp/checksum" "$sum_url" || err "checksum download failed: $sum_url"
+read -r expected _ < "$tmp/checksum" || true
+expected=$(printf '%s' "${expected:-}" | tr 'A-F' 'a-f')
+case "$expected" in
+  *[!0-9a-f]*|'') err "release checksum is not a SHA-256 digest: $sum_url" ;;
+esac
+[ "${#expected}" -eq 64 ] || err "release checksum is not a SHA-256 digest: $sum_url"
+actual=$(sha256_of "$tmp/$asset") || err "need sha256sum, shasum, sha256, or openssl to verify the download"
+[ "$actual" = "$expected" ] || err "checksum mismatch for $asset (expected $expected, got $actual)"
 tar -xzf "$tmp/$asset" -C "$tmp" || err "extract failed"
 [ -f "$tmp/$BIN" ] || err "archive did not contain '$BIN'"
 chmod +x "$tmp/$BIN"
