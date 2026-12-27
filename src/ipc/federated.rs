@@ -813,6 +813,7 @@ fn run_inner(
             try_open_pending_endpoint(
                 &mut pending_endpoint,
                 &mut dock,
+                &active,
                 &mut candidate,
                 &mut machines,
                 &writer,
@@ -4686,6 +4687,7 @@ fn refresh_catalog(
 fn try_open_pending_endpoint(
     pending: &mut Option<Endpoint>,
     dock: &mut DockState,
+    active: &Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     machines: &mut HashMap<String, MachineRuntime>,
     local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
@@ -4709,6 +4711,7 @@ fn try_open_pending_endpoint(
     };
     match &runtime.state {
         MachineState::Online => {
+            end_active_restore(candidate, active, dock, machines, local_writer)?;
             request_switch(
                 endpoint.clone(),
                 candidate,
@@ -4971,11 +4974,7 @@ fn request_user_switch(
         }
     }
     dock.warning = None;
-    if dock.modal_restore.owns(candidate.as_ref(), active) {
-        cancel_preparation(candidate, active, dock, |endpoint, interest| {
-            send_interest(endpoint, interest, machines, local_writer)
-        })?;
-    }
+    end_active_restore(candidate, active, dock, machines, local_writer)?;
     request_switch(
         endpoint,
         candidate,
@@ -4986,6 +4985,23 @@ fn request_user_switch(
         &dock.host_colors,
     )?;
     Ok(true)
+}
+
+/// A switch replaces the active surface's own restore. Give that surface its
+/// input back first: typing still goes there until the switch completes.
+fn end_active_restore(
+    candidate: &mut Option<SurfaceCandidate>,
+    active: &Endpoint,
+    dock: &mut DockState,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+) -> Result<()> {
+    if dock.modal_restore.owns(candidate.as_ref(), active) {
+        cancel_preparation(candidate, active, dock, |endpoint, interest| {
+            send_interest(endpoint, interest, machines, local_writer)
+        })?;
+    }
+    Ok(())
 }
 
 fn request_switch(

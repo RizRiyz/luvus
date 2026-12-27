@@ -233,6 +233,18 @@ impl ClientHarness {
             now,
         )
     }
+    /// The main loop's attempt to open a machine that was still connecting.
+    pub fn open_pending(&mut self, endpoint: Endpoint) -> Result<()> {
+        self.pending = Some(endpoint);
+        try_open_pending_endpoint(
+            &mut self.pending,
+            &mut self.dock,
+            &self.active,
+            &mut self.candidate,
+            &mut self.machines,
+            &self.writer,
+        )
+    }
     /// The SSH link of `machine_id` ended.
     pub fn disconnect(&mut self, machine_id: &str) {
         let runtime = &self.machines[machine_id].runtime;

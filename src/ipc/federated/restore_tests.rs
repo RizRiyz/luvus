@@ -1042,3 +1042,37 @@ fn the_wheel_reaches_the_last_workspace_beside_a_warning() {
     );
     assert!(h.dock.list_height < height && h.dock.scroll > scroll);
 }
+
+#[test]
+fn a_machine_that_comes_online_does_not_cost_the_typing_before_the_switch() {
+    let _env = crate::persist::test_env("pending-switch-typing");
+    let mut h = ClientHarness::new();
+    let mut online = |id: &str| {
+        let (control, unread) = crate::machine::link::LinkControl::unread(32);
+        let mut machine = machine(id);
+        machine.runtime.state = MachineState::Online;
+        machine.runtime.control = Some(control);
+        h.machines.insert(id.into(), machine);
+        unread
+    };
+    let (here, _there) = (online("here"), online("there"));
+    h.active = remote("here");
+    let taken = || {
+        let bytes = here.try_recv().unwrap().unwrap();
+        protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
+    };
+    h.restore((80, 24)).unwrap();
+    h.held.keep(&typed('a'), &remote("here"));
+    assert!(matches!(taken(), ClientMessage::PrepareSurface { .. }));
+
+    // A test host may have no terminal to size the target with. Either way this
+    // session must take input again before the switch.
+    let _ = h.open_pending(remote("there"));
+    h.deliver_held().unwrap();
+    assert!(matches!(
+        taken(),
+        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
+    ));
+    assert!(matches!(taken(), ClientMessage::Key(_)));
+    assert!(here.try_recv().is_err(), "nothing suspends it meanwhile");
+}
