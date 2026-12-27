@@ -19,6 +19,8 @@ pub struct FileFilter {
     pub rows: Vec<VisibleRow>,
     pub generation: u64,
     pub saved_position: (usize, usize),
+    /// The row selected before the filter. The tree can change underneath it.
+    pub saved_path: Option<PathBuf>,
     pub selected_path: Option<PathBuf>,
     pub activation_blocked: bool,
     pending: Arc<Mutex<Option<(u64, String)>>>,
@@ -93,6 +95,7 @@ impl FileFilter {
             rows: Vec::new(),
             generation: 0,
             saved_position: position,
+            saved_path: None,
             selected_path: None,
             activation_blocked: true,
             pending,

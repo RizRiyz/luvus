@@ -278,8 +278,10 @@ struct DockState {
     refresh_catalog: bool,
     catalog_revision: u64,
     warning: Option<String>,
-    /// The next repaint restores the active surface after a failed switch.
+    /// The next screen change follows from the warning, so it must not clear it.
     keep_warning: bool,
+    /// The warning last painted in the dock, and until when. `None`: over.
+    warning_shown: Option<(String, Option<Instant>)>,
     heading: &'static str,
     close_label: &'static str,
     clear_label: &'static str,
@@ -367,6 +369,7 @@ impl Default for DockState {
             catalog_revision: 0,
             warning: None,
             keep_warning: false,
+            warning_shown: None,
             heading: crate::i18n::EN.machines,
             close_label: crate::i18n::EN.act_close,
             clear_label: crate::i18n::EN.dock_clear,
@@ -739,8 +742,7 @@ fn run_inner(
             .any(|endpoint| same_selection(endpoint, &active))
         {
             prepare_local_failover(&mut candidate, &writer, terminal)?;
-            dock.warning = Some("active machine connection timed out".to_string());
-            dock.dirty = true;
+            warn(&mut dock, "active machine connection timed out");
         } else if candidate.as_ref().is_some_and(|candidate| {
             unhealthy
                 .iter()
@@ -815,17 +817,20 @@ fn run_inner(
             if let Some((endpoint, workspace_id, col, row)) = dock.pending_workspace_menu.take() {
                 if endpoint == active {
                     keep_running!(
-                        send_surface(
+                        send_dock_action(
                             &endpoint,
                             &ClientMessage::ShellWorkspaceMenu {
                                 workspace_id,
                                 col,
                                 row,
                             },
+                            &mut held_input,
+                            &mut dock,
+                            &active,
                             &machines,
                             &writer,
                         ),
-                        ()
+                        true
                     );
                 }
             }
@@ -836,6 +841,7 @@ fn run_inner(
             }),
             ()
         );
+        expire_warning(&mut dock, Instant::now());
         if dock.dirty {
             paint_dock(
                 terminal,
@@ -849,6 +855,7 @@ fn run_inner(
         let timeout = next_deadline(&machines, candidate.as_ref())
             .into_iter()
             .chain(held_input.retry_at)
+            .chain(warning_deadline(&dock))
             .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let event = match timeout {
@@ -943,6 +950,7 @@ fn run_inner(
                             handle_dock_input(
                                 &message,
                                 &mut dock,
+                                &mut held_input,
                                 &active,
                                 &mut candidate,
                                 &mut pending_endpoint,
@@ -963,6 +971,7 @@ fn run_inner(
                         handle_dock_input(
                             &message,
                             &mut dock,
+                            &mut held_input,
                             &active,
                             &mut candidate,
                             &mut pending_endpoint,
@@ -1008,15 +1017,13 @@ fn run_inner(
                     }
                 }
                 if route == InputRoute::Refused {
-                    dock.warning = Some("session is not keeping up; input was dropped".to_string());
-                    dock.dirty = true;
+                    warn_input_refused(&mut dock);
                 }
                 if let Some(error) = failed {
                     if matches!(active, Endpoint::Local) {
                         return Err(error);
                     }
-                    dock.warning = Some("active machine connection lost".to_string());
-                    dock.dirty = true;
+                    warn(&mut dock, "active machine connection lost");
                     request_switch(
                         Endpoint::Local,
                         &mut candidate,
@@ -2353,8 +2360,7 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                 // surface immediately; the ensuing link disconnect schedules
                 // the ordinary bounded reconnect for this endpoint.
                 prepare_local_failover(candidate, local_writer, terminal)?;
-                dock.warning = Some("remote session stopped".to_string());
-                dock.dirty = true;
+                warn(dock, "remote session stopped");
             }
         },
         _ => {}
@@ -2538,6 +2544,7 @@ fn dock_query_consumes(key: &KeyEvent) -> bool {
 fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std::io::Write>(
     message: &ClientMessage,
     dock: &mut DockState,
+    held: &mut HeldInput,
     active: &Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     pending_endpoint: &mut Option<Endpoint>,
@@ -2818,7 +2825,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
         match message {
             ClientMessage::Key(key) => match key.code {
                 KeyCode::Esc if !machine_form_submitting(dock) => {
-                    cancel_machine_form(dock, active, candidate, machines, local_writer)?
+                    cancel_machine_form(dock, held, active, candidate, machines, local_writer)?
                 }
                 KeyCode::Tab | KeyCode::BackTab if !machine_form_submitting(dock) => {
                     switch_to_workspace_tab(dock, active, candidate, machines, local_writer)?;
@@ -2911,11 +2918,11 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                         }
                     }
                     Some(MachineFormHit::Cancel) if !machine_form_submitting(dock) => {
-                        cancel_machine_form(dock, active, candidate, machines, local_writer)?;
+                        cancel_machine_form(dock, held, active, candidate, machines, local_writer)?;
                     }
                     Some(_) => {}
                     None if !machine_form_submitting(dock) => {
-                        cancel_machine_form(dock, active, candidate, machines, local_writer)?
+                        cancel_machine_form(dock, held, active, candidate, machines, local_writer)?
                     }
                     None => {}
                 }
@@ -3263,12 +3270,12 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                 let row = area.y;
                 if key.code == KeyCode::Enter {
                     dock.navigation = None;
-                    send_surface(
+                    send_dock_action(
                         active,
-                        &ClientMessage::Key(ratatui::crossterm::event::KeyEvent::new(
-                            KeyCode::Esc,
-                            KeyModifiers::NONE,
-                        )),
+                        &ClientMessage::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                        held,
+                        dock,
+                        active,
                         machines,
                         local_writer,
                     )?;
@@ -3281,6 +3288,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                         modifiers: KeyModifiers::NONE,
                     }),
                     dock,
+                    held,
                     active,
                     candidate,
                     pending_endpoint,
@@ -3320,13 +3328,17 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                             rows.iter().any(|ws| ws.id == workspace_id && ws.selected)
                         })
                     {
-                        send_surface(
+                        let menu = ClientMessage::ShellWorkspaceMenu {
+                            workspace_id,
+                            col: area.x + 2,
+                            row: area.y,
+                        };
+                        send_dock_action(
                             active,
-                            &ClientMessage::ShellWorkspaceMenu {
-                                workspace_id,
-                                col: area.x + 2,
-                                row: area.y,
-                            },
+                            &menu,
+                            held,
+                            dock,
+                            active,
                             machines,
                             local_writer,
                         )?;
@@ -3417,9 +3429,12 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
             // keyboard-list ownership before it changes workspace or endpoint.
             // Without this, the old row kept its full selection background
             // while a remote workspace was already active.
-            send_surface(
+            send_dock_action(
                 active,
                 &ClientMessage::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                held,
+                dock,
+                active,
                 machines,
                 local_writer,
             )?;
@@ -3444,13 +3459,16 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                 return Ok(true);
             }
             if endpoint == *active {
-                send_surface(
+                send_dock_action(
                     &endpoint,
                     &ClientMessage::ShellWorkspaceMenu {
                         workspace_id,
                         col: mouse.column,
                         row: mouse.row,
                     },
+                    held,
+                    dock,
+                    active,
                     machines,
                     local_writer,
                 )?;
@@ -3516,9 +3534,12 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
             .as_ref()
             .is_some_and(|(hit, _)| matches!(hit, DockHit::AddWorkspace))
         {
-            send_surface(
+            send_dock_action(
                 active,
                 &ClientMessage::OpenWorkspacePicker,
+                held,
+                dock,
+                active,
                 machines,
                 local_writer,
             )?;
@@ -3543,12 +3564,27 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                 ) else {
                     return Ok(true);
                 };
-                send_surface(
+                if !send_dock_action(
                     endpoint,
                     &ClientMessage::ShellWorkspaceFocus { workspace_id },
+                    held,
+                    dock,
+                    active,
                     machines,
                     local_writer,
-                )?;
+                )? {
+                    // This session is on screen already and shows the workspace
+                    // once it takes the click. Only a switch away has to stop.
+                    if candidate
+                        .as_ref()
+                        .is_some_and(|pending| pending.endpoint != *active)
+                    {
+                        cancel_preparation(candidate, active, dock, |endpoint, interest| {
+                            send_interest(endpoint, interest, machines, local_writer)
+                        })?;
+                    }
+                    return Ok(true);
+                }
                 request_user_switch(
                     endpoint.clone(),
                     dock,
@@ -3571,9 +3607,14 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
             else {
                 return Ok(true);
             };
-            send_local(
-                local_writer,
+            send_dock_action(
+                &Endpoint::Local,
                 &ClientMessage::ShellWorkspaceFocus { workspace_id },
+                held,
+                dock,
+                active,
+                machines,
+                local_writer,
             )?;
             if !matches!(active, Endpoint::Local) {
                 request_user_switch(
@@ -3995,6 +4036,7 @@ fn switch_to_workspace_tab(
 
 fn cancel_machine_form(
     dock: &mut DockState,
+    held: &mut HeldInput,
     active: &Endpoint,
     candidate: &mut Option<SurfaceCandidate>,
     machines: &HashMap<String, MachineRuntime>,
@@ -4003,9 +4045,12 @@ fn cancel_machine_form(
     // The selected server still owns the native picker underneath this form.
     // Close that layer first so cancelling dismisses the complete creation
     // surface instead of revealing a stale picker on the next full frame.
-    send_surface(
+    send_dock_action(
         active,
         &ClientMessage::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        held,
+        dock,
+        active,
         machines,
         writer,
     )?;
@@ -4689,7 +4734,7 @@ fn close_selector(
             if matches!(active, Endpoint::Local) {
                 return Err(error);
             }
-            dock.warning = Some("active machine connection lost".to_string());
+            warn(dock, "active machine connection lost");
             request_switch(
                 Endpoint::Local,
                 candidate,
@@ -5108,7 +5153,7 @@ fn recover_remote_send<B: ratatui::backend::Backend<Error = std::io::Error> + st
     dock.pending_local_session_click = None;
     dock.dirty = true;
     if same_selection(&failed, active) {
-        dock.warning = Some("active machine connection lost".to_string());
+        warn(dock, "active machine connection lost");
         return prepare_local_failover(candidate, local_writer, terminal);
     }
     dock.warning = Some("machine connection lost while switching".to_string());
@@ -5216,12 +5261,38 @@ impl HeldInput {
                 ClientMessage::Key(_) | ClientMessage::Paste(_) | ClientMessage::ClipboardImage(_)
             )
         } else {
-            !self.messages.is_empty() && self.endpoint.as_ref() == Some(active)
+            self.waits_for(active)
         };
         if destination != active || !waits {
             return InputRoute::Send;
         }
         self.keep(message, active)
+    }
+
+    fn waits_for(&self, active: &Endpoint) -> bool {
+        !self.messages.is_empty() && self.endpoint.as_ref() == Some(active)
+    }
+
+    /// Send what a click in the dock asks of a session, behind anything typed
+    /// before it. Ahead of that typing, it would open the workspace, menu, or
+    /// picker the typing then lands in.
+    fn send_after_typing(
+        &mut self,
+        endpoint: &Endpoint,
+        message: &ClientMessage,
+        active: &Endpoint,
+        send: impl FnOnce() -> Result<()>,
+    ) -> Result<InputRoute> {
+        if endpoint != active {
+            return send().map(|()| InputRoute::Send);
+        }
+        if self.waits_for(active) {
+            return Ok(self.keep(message, active));
+        }
+        match send() {
+            Err(error) if input_queue_is_full(&error) => Ok(self.keep(message, active)),
+            sent => sent.map(|()| InputRoute::Send),
+        }
     }
 
     fn keep(&mut self, message: &ClientMessage, active: &Endpoint) -> InputRoute {
@@ -5291,6 +5362,77 @@ impl HeldInput {
         }
         *self = Self::default();
         Ok(())
+    }
+}
+
+/// Returns whether the session has it now. If not, it waits behind the typing
+/// before it, or was refused with a warning.
+fn send_dock_action(
+    endpoint: &Endpoint,
+    message: &ClientMessage,
+    held: &mut HeldInput,
+    dock: &mut DockState,
+    active: &Endpoint,
+    machines: &HashMap<String, MachineRuntime>,
+    local_writer: &Arc<Mutex<crate::ipc::transport::Conn>>,
+) -> Result<bool> {
+    let route = held.send_after_typing(endpoint, message, active, || {
+        send_surface(endpoint, message, machines, local_writer)
+    })?;
+    if route == InputRoute::Refused {
+        warn_input_refused(dock);
+    }
+    Ok(route == InputRoute::Send)
+}
+
+fn warn_input_refused(dock: &mut DockState) {
+    // It happened again: show it again, even if the text is the same.
+    dock.warning_shown = None;
+    warn(dock, "session is not keeping up; input was dropped");
+}
+
+/// Say why the screen is about to change, or why input had no effect.
+fn warn(dock: &mut DockState, warning: &str) {
+    dock.warning = Some(warning.to_string());
+    dock.keep_warning = true;
+    dock.dirty = true;
+}
+
+const WARNING_VISIBLE: Duration = Duration::from_secs(8);
+const WARNING_ROWS: usize = 3;
+
+/// Whether the current warning is still due. Its time starts here, even while
+/// the dock is hidden, so an old one does not appear with the dock much later.
+fn warning_due(dock: &mut DockState, now: Instant) -> bool {
+    let Some(warning) = &dock.warning else {
+        dock.warning_shown = None;
+        return false;
+    };
+    if dock.warning_shown.as_ref().map(|(shown, _)| shown) != Some(warning) {
+        dock.warning_shown = Some((warning.clone(), Some(now + WARNING_VISIBLE)));
+    }
+    warning_deadline(dock).is_some_and(|until| until > now)
+}
+
+fn warning_lines(warning: &str, width: u16) -> Vec<String> {
+    let mut lines = crate::ui::wrap_display_lines(warning, usize::from(width));
+    if lines.len() > WARNING_ROWS {
+        lines.truncate(WARNING_ROWS);
+        lines[WARNING_ROWS - 1].push('…');
+    }
+    lines
+}
+
+fn warning_deadline(dock: &DockState) -> Option<Instant> {
+    dock.warning_shown.as_ref().and_then(|(_, until)| *until)
+}
+
+fn expire_warning(dock: &mut DockState, now: Instant) {
+    if warning_deadline(dock).is_some_and(|until| until <= now) {
+        if let Some((_, until)) = &mut dock.warning_shown {
+            *until = None;
+        }
+        dock.dirty = true;
     }
 }
 
@@ -5441,6 +5583,7 @@ fn paint_dock_content<B: ratatui::backend::Backend<Error = std::io::Error> + std
     if !machine_form_open && dock.machine_popup.is_some() {
         return paint_machine_popup(terminal, dock, machines, cursor);
     }
+    let warning_due = warning_due(dock, Instant::now());
     if machines.is_empty() {
         // No machine navigation means the server's existing Workspaces UI
         // remains pixel-for-pixel authoritative, including its hit targets.
@@ -5554,9 +5697,30 @@ fn paint_dock_content<B: ratatui::backend::Backend<Error = std::io::Error> + std
             dock.clear_rect = Some(clear);
         }
     }
-    let list_height = rect
-        .height
-        .saturating_sub(crate::ui::DOCK_HEADER_ROWS + u16::from(show_query));
+    let used = crate::ui::DOCK_HEADER_ROWS + u16::from(show_query);
+    // Leave room for the active workspace: a short dock shows no warning.
+    let warning = match &dock.warning {
+        Some(warning) if warning_due && rect.height >= used + 2 * WARNING_ROWS as u16 => {
+            warning_lines(warning, content_width.saturating_sub(3))
+        }
+        _ => Vec::new(),
+    };
+    let list_bottom = rect.height - warning.len() as u16;
+    for (row, line) in (list_bottom..).zip(&warning) {
+        write_endpoint_text(
+            &mut cells,
+            geometry,
+            row,
+            2,
+            line,
+            StyleSpec {
+                fg: protocol::unpack(style.chrome.error),
+                bg: None,
+                bold: false,
+            },
+        );
+    }
+    let list_height = list_bottom.saturating_sub(used);
     let rows = visible_dock_rows(machines, active, dock);
     if dock.navigation.is_some() {
         remember_dock_selection(dock, &rows);
@@ -5571,7 +5735,7 @@ fn paint_dock_content<B: ratatui::backend::Backend<Error = std::io::Error> + std
     for (row_index, projected) in rows.into_iter().enumerate().skip(dock.scroll) {
         let stride = dock_row_height(&projected, rect.show_paths);
         let row = next_row;
-        if row + stride > rect.height {
+        if row + stride > list_bottom {
             break;
         }
         next_row += stride;
@@ -8432,6 +8596,7 @@ mod tests {
                         modifiers: KeyModifiers::NONE,
                     }),
                     dock,
+                    &mut HeldInput::default(),
                     &remote,
                     &mut None,
                     &mut None,
@@ -8516,6 +8681,7 @@ mod tests {
                 !handle_dock_input(
                     &message,
                     &mut dock,
+                    &mut HeldInput::default(),
                     &Endpoint::Local,
                     &mut None,
                     &mut None,

@@ -65,6 +65,7 @@ impl Backend for Output {
 
 pub(super) struct ClientHarness {
     pub dock: DockState,
+    pub held: HeldInput,
     pub active: Endpoint,
     pub candidate: Option<SurfaceCandidate>,
     pub machines: HashMap<String, MachineRuntime>,
@@ -89,6 +90,7 @@ impl ClientHarness {
         let (events, rx) = mpsc::sync_channel(8);
         Self {
             dock: DockState::default(),
+            held: HeldInput::default(),
             active: Endpoint::Local,
             candidate: None,
             machines: HashMap::new(),
@@ -134,6 +136,7 @@ impl ClientHarness {
         handle_dock_input(
             message,
             &mut self.dock,
+            &mut self.held,
             &self.active,
             &mut self.candidate,
             &mut self.pending,
@@ -141,6 +144,14 @@ impl ClientHarness {
             &self.writer,
             &mut self.terminal,
             &self.events,
+        )
+    }
+    pub fn deliver_held(&mut self) -> Result<()> {
+        self.held.deliver(
+            &self.active,
+            self.candidate.as_ref(),
+            Instant::now(),
+            |message| send_surface(&self.active, message, &self.machines, &self.writer),
         )
     }
     pub fn open_selector(&mut self) {

@@ -679,3 +679,229 @@ fn an_open_selector_does_not_time_out_the_restore_beneath_it() {
     h.close_selector().unwrap();
     assert!(!h.expire().unwrap());
 }
+
+fn dock_rect() -> ShellDockRect {
+    ShellDockRect {
+        resize: None,
+        session_slot: None,
+        session_button: None,
+        overlay: None,
+        overlay_dims_background: false,
+        workspace_focused: false,
+        workspace_modal: false,
+        x: 0,
+        y: 2,
+        width: 24,
+        height: 20,
+        show_paths: false,
+        normal_fg: 0,
+        secondary_fg: 0,
+        active_fg: 0,
+        active_secondary_fg: 0,
+        active_bg: 0,
+        branch_fg: 0,
+        chrome: DockState::default().form_theme,
+    }
+}
+
+/// Put one workspace row on screen for the active session and click it.
+fn click_workspace(h: &mut ClientHarness, hit: DockHit) {
+    h.dock.rect = Some(dock_rect());
+    h.dock.hits = vec![(hit, Rect::new(0, 4, 24, 1))];
+    let click = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 8,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(h.input(&click).unwrap(), "the dock owns its own rows");
+}
+
+fn workspace(id: &str) -> protocol::ShellWorkspace {
+    protocol::ShellWorkspace {
+        dot: "●".into(),
+        dot_color: 0,
+        id: id.into(),
+        index: 0,
+        name: id.into(),
+        cwd: "/work".into(),
+        branch: None,
+        active: false,
+        selected: false,
+        nested: false,
+    }
+}
+
+fn machine(id: &str) -> MachineRuntime {
+    let mut machine = new_machine_runtime(MachineProfile::new(id.into(), id.into()));
+    machine.selected_session = "default".into();
+    machine
+}
+
+#[test]
+fn a_workspace_click_during_a_restore_waits_for_the_typing_before_it() {
+    let _env = crate::persist::test_env("restore-click-order");
+    let mut h = ClientHarness::new();
+    h.dock.local_workspaces = vec![workspace("next")];
+    // The client draws the workspace rows once a machine is saved.
+    h.machines.insert("box".into(), machine("box"));
+    h.open_selector();
+    h.paint_dock().unwrap();
+    h.close_selector().unwrap();
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+    let route = |h: &mut ClientHarness, ch| {
+        h.held
+            .route(&h.active, &typed(ch), &h.active, h.candidate.as_ref())
+    };
+
+    assert_eq!(route(&mut h, 'a'), InputRoute::Held);
+    click_workspace(&mut h, DockHit::LocalWorkspace(0));
+    assert_eq!(route(&mut h, 'b'), InputRoute::Held);
+    h.surface(
+        Endpoint::Local,
+        ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    // Nothing reached the server before the surface was active again.
+    assert_activated(&mut h);
+    h.deliver_held().unwrap();
+    let sent = [h.wire(), h.wire(), h.wire()];
+    assert!(
+        matches!(
+            &sent,
+            [
+                ClientMessage::Key(a),
+                ClientMessage::ShellWorkspaceFocus { workspace_id },
+                ClientMessage::Key(b),
+            ] if [a.code, b.code] == ['a', 'b'].map(KeyCode::Char) && workspace_id == "next"
+        ),
+        "each key reaches the workspace it was typed in"
+    );
+}
+
+#[test]
+fn a_dock_click_on_a_slow_machine_stays_behind_the_typing_before_it() {
+    let _env = crate::persist::test_env("slow-click-order");
+    let mut h = ClientHarness::new();
+    let slow = remote("slow");
+    let (control, unread) = crate::machine::link::LinkControl::unread(1);
+    let mut machine = machine("slow");
+    machine.runtime.state = MachineState::Online;
+    machine.runtime.workspaces = vec![workspace("next")];
+    machine.runtime.control = Some(control);
+    h.machines.insert("slow".into(), machine);
+    h.active = slow.clone();
+    let taken = || {
+        let bytes = unread.try_recv().unwrap().unwrap();
+        protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
+    };
+    let row = DockHit::RemoteWorkspace(slow.clone(), 0);
+
+    // SSH made room again, but the typing before the click still waits.
+    assert_eq!(h.held.keep(&typed('a'), &slow), InputRoute::Held);
+    h.candidate = Some(SurfaceCandidate {
+        ticket: 1,
+        endpoint: Endpoint::Local,
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: None,
+        deadline: Instant::now(),
+    });
+    click_workspace(&mut h, row.clone());
+    assert!(unread.try_recv().is_err(), "the click must not go first");
+    assert!(h.candidate.is_none(), "the click ends the switch away");
+    click_workspace(&mut h, DockHit::AddWorkspace);
+    let mut sent = Vec::new();
+    while !h.held.messages.is_empty() {
+        h.held.retry_at = None;
+        h.deliver_held().unwrap();
+        sent.push(taken());
+    }
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                ClientMessage::Key(_),
+                ClientMessage::ShellWorkspaceFocus { .. },
+                ClientMessage::OpenWorkspacePicker,
+            ]
+        ),
+        "the clicks arrive after the typing, in order"
+    );
+
+    // With nothing typed, a full queue delays the click and keeps the machine.
+    h.send_to(&slow, &typed('x')).unwrap();
+    click_workspace(&mut h, row);
+    assert!(matches!(taken(), ClientMessage::Key(_)));
+    h.deliver_held().unwrap();
+    assert!(matches!(taken(), ClientMessage::ShellWorkspaceFocus { .. }));
+    assert!(h.candidate.is_none() && h.dock.warning.is_none());
+}
+
+#[test]
+fn a_warning_is_readable_in_the_dock_for_a_while() {
+    let _env = crate::persist::test_env("dock-warning");
+    let mut h = ClientHarness::new();
+    h.machines.insert("box".into(), machine("box"));
+    let painted = |h: &mut ClientHarness| {
+        h.dock.rect = Some(dock_rect());
+        h.terminal.backend_mut().bytes.clear();
+        h.paint_dock().unwrap();
+        let bytes = std::mem::take(&mut h.terminal.backend_mut().bytes);
+        let mut text = String::new();
+        let mut escape = false;
+        for ch in String::from_utf8(bytes).unwrap().chars() {
+            match ch {
+                '\x1b' => escape = true,
+                _ if escape => escape = !ch.is_ascii_alphabetic(),
+                _ => text.push(ch),
+            }
+        }
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert!(!painted(&mut h).contains("not keeping up"));
+
+    // Input is refused during a restore: its repaint must not hide that.
+    h.open_selector();
+    h.paint_dock().unwrap();
+    h.close_selector().unwrap();
+    let ticket = h.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+    for _ in 0..HeldInput::MAX_MESSAGES {
+        h.held.keep(&typed('x'), &Endpoint::Local);
+    }
+    click_workspace(&mut h, DockHit::AddWorkspace);
+    h.surface(
+        Endpoint::Local,
+        ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert_activated(&mut h);
+    let text = painted(&mut h);
+    let warning = "session is not keeping up; input was dropped";
+    assert!(text.contains(warning), "{text:?}");
+
+    // It leaves on its own, and comes back when it happens again.
+    expire_warning(&mut h.dock, Instant::now());
+    assert!(!h.dock.dirty && warning_deadline(&h.dock).is_some());
+    expire_warning(&mut h.dock, Instant::now() + WARNING_VISIBLE);
+    assert!(h.dock.dirty && warning_deadline(&h.dock).is_none());
+    assert!(!painted(&mut h).contains("not keeping up"));
+    warn_input_refused(&mut h.dock);
+    assert!(painted(&mut h).contains("not keeping up"));
+
+    // One that nobody could see does not turn up with the dock later.
+    warn(&mut h.dock, "active machine connection lost");
+    h.dock.rect = None;
+    h.paint_dock().unwrap();
+    expire_warning(&mut h.dock, Instant::now() + WARNING_VISIBLE);
+    assert!(!painted(&mut h).contains("connection lost"));
+}

@@ -945,11 +945,18 @@ impl App {
                 filter.editing = true;
                 return true;
             }
-            self.file_tree.filter = Some(crate::files::filter::FileFilter::start(
+            let cursor = self.file_tree.cursor;
+            let selected = self.file_located.clone().or_else(|| {
+                let row = self.file_tree.visible_rows().get(cursor)?;
+                Some(row.path.clone())
+            });
+            let mut filter = crate::files::filter::FileFilter::start(
                 self.file_tree.root().to_path_buf(),
                 self.app_tx.clone(),
-                (self.file_tree.cursor, self.file_tree.scroll),
-            ));
+                (cursor, self.file_tree.scroll),
+            );
+            filter.saved_path = selected;
+            self.file_tree.filter = Some(filter);
             self.file_tree.cursor = 0;
             self.file_tree.scroll = 0;
             return true;
@@ -1111,11 +1118,21 @@ impl App {
     }
 
     pub(super) fn clear_retained_file_filter(&mut self) {
-        if self.file_tree.filter.is_none() {
+        let Some(filter) = self.file_tree.filter.as_mut() else {
+            return;
+        };
+        let selected = filter.saved_path.take();
+        self.file_tree.clear_filter();
+        if selected.is_none() {
+            self.note_file_search_move();
             return;
         }
-        self.file_tree.clear_filter();
-        self.note_file_search_move();
+        // Rows can have moved while the filter hid them. A file that is gone
+        // stays selected, so the one in its place is not acted on.
+        self.file_located = selected;
+        if self.follow_located_file() {
+            self.reveal_file_cursor();
+        }
     }
 
     #[cfg(test)]
@@ -2204,6 +2221,36 @@ mod tests {
         assert!(clicked.file_tree.filter.is_none());
         assert_eq!(clicked.file_located, Some(root.join("src")));
         assert_eq!(clicked.selected_file_row(), Some(0));
+    }
+
+    #[test]
+    fn clearing_the_file_filter_finds_the_selected_file_after_the_tree_changed() {
+        let _env = crate::persist::test_env("files-filter-moved-row");
+        let entry = |name: &str| crate::files::Entry {
+            name: name.into(),
+            is_dir: false,
+        };
+        for (after, highlighted) in [
+            (["a.txt", "aa.txt", "b.txt"].as_slice(), Some(2)),
+            // It is gone: nothing takes its place.
+            (["a.txt", "c.txt"].as_slice(), None),
+        ] {
+            let mut app = App::new(80, 24, std::sync::mpsc::channel().0).unwrap();
+            let root = seed_keyboard_tree(&mut app);
+            let list = |names: &[&str]| names.iter().map(|name| entry(name)).collect();
+            app.file_tree
+                .apply_dir(root.clone(), list(&["a.txt", "b.txt"]));
+            app.files_focused = true;
+            app.file_tree.cursor = 0;
+            for code in [KeyCode::Down, KeyCode::Char('\\')] {
+                app.handle_file_tree_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            assert!(app.file_tree.filter.is_some());
+            app.file_tree.apply_dir(root.clone(), list(after));
+            app.clear_retained_file_filter();
+            assert_eq!(app.file_located, Some(root.join("b.txt")));
+            assert_eq!(app.selected_file_row(), highlighted);
+        }
     }
 
     #[test]

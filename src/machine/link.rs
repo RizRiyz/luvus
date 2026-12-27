@@ -78,6 +78,25 @@ pub(crate) struct LinkTask {
     pub reader: JoinHandle<()>,
 }
 
+#[cfg(test)]
+impl LinkControl {
+    /// A link whose queue nothing reads, as when SSH takes no input.
+    pub(crate) fn unread(queue: usize) -> (Self, mpsc::Receiver<Option<Vec<u8>>>) {
+        #[cfg(not(windows))]
+        let child = Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        let (writer, unread) = mpsc::sync_channel(queue);
+        let control = Self {
+            writer,
+            child: Arc::new(Mutex::new(child)),
+            closed: Arc::new(AtomicBool::new(false)),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        (control, unread)
+    }
+}
+
 impl LinkControl {
     pub fn send(&self, message: &ClientMessage) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
@@ -522,18 +541,8 @@ mod tests {
 
     #[test]
     fn two_quick_switches_fit_the_input_queue() {
-        #[cfg(not(windows))]
-        let child = Command::new("true").spawn().unwrap();
-        #[cfg(windows)]
-        let child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
         // SSH has not taken anything yet.
-        let (writer, unread) = mpsc::sync_channel(INPUT_QUEUE);
-        let control = LinkControl {
-            writer,
-            child: Arc::new(Mutex::new(child)),
-            closed: Arc::new(AtomicBool::new(false)),
-            queued_bytes: Arc::new(AtomicUsize::new(0)),
-        };
+        let (control, unread) = LinkControl::unread(INPUT_QUEUE);
         for _ in 0..2 * 9 {
             control
                 .send(&ClientMessage::HealthCheck { nonce: 1 })

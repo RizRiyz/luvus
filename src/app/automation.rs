@@ -1495,10 +1495,7 @@ impl App {
     /// dropped here, and discovery cannot tell the two conversations apart.
     /// Returns whether the pane was a worker.
     pub(super) fn reuse_automation_worker(&mut self, pane: crate::ids::PaneId) -> bool {
-        let current = self
-            .status
-            .get(&pane)
-            .and_then(|status| status.agent_session.clone());
+        let current = self.reported_session(pane);
         // Without an observed end the only session known here is the run's.
         let run = match self.automation_worker_ended.remove(&pane) {
             Some(run) => run,
@@ -1529,6 +1526,23 @@ impl App {
         })
     }
 
+    /// Remember which session each worker pane had as a process scan starts. By
+    /// the time a slow scan reports only a shell, the next agent may already
+    /// have reported its own.
+    pub(super) fn note_automation_scan_start(&mut self) {
+        self.automation_scan_sessions = self
+            .automation_worker_panes
+            .iter()
+            .map(|pane| (*pane, self.reported_session(*pane)))
+            .collect();
+    }
+
+    fn reported_session(&self, pane: crate::ids::PaneId) -> Option<crate::app::AgentSession> {
+        self.status
+            .get(&pane)
+            .and_then(|status| status.agent_session.clone())
+    }
+
     /// End the worker mark once the user starts an agent in a pane whose
     /// scheduled run is over. The mark stays while the pane is only a shell:
     /// its screen still shows the run, which must not be resumed. Returns
@@ -1547,10 +1561,10 @@ impl App {
         }
         if self.manifests.agent_in_processes(commands).is_none() {
             // The first scan still sees the run's session; later ones retire it.
-            let run = self
-                .status
-                .get(&pane)
-                .and_then(|status| status.agent_session.clone());
+            let run = match self.automation_scan_sessions.get(&pane) {
+                Some(at_start) => at_start.clone(),
+                None => self.reported_session(pane),
+            };
             self.automation_worker_ended.entry(pane).or_insert(run);
             return false;
         }

@@ -490,6 +490,7 @@ impl App {
             .extend(std::mem::take(&mut self.proc_scan_requested_panes));
         self.last_proc_at = now;
         self.proc_scan_inflight = true;
+        self.note_automation_scan_start();
         let pids: Vec<u32> = self
             .panes
             .values()
@@ -580,6 +581,7 @@ impl App {
                     .extend(std::mem::take(&mut self.proc_scan_requested_panes));
                 self.last_proc_at = now;
                 self.proc_scan_inflight = true;
+                self.note_automation_scan_start();
             }
             let panes: Vec<(PaneId, u32)> = self
                 .panes

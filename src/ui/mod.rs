@@ -146,6 +146,7 @@ mod session_menu;
 mod settings;
 pub(crate) mod sidebar;
 pub(crate) mod workspace_row;
+pub(crate) use board::wrap_display_lines;
 pub(crate) use sidebar::{DOCK_HEADER_ROWS, SIDEBAR_CHROME_ROWS};
 mod status;
 pub(crate) mod switcher;

@@ -6897,7 +6897,9 @@ mod tests {
     #[test]
     fn an_agent_in_a_reused_worker_pane_never_saves_the_scheduled_conversation() {
         let _env = crate::persist::test_env("worker-reused-session");
-        for reports_first in [false, true] {
+        // The user's agent reports its session after the next scan, before it,
+        // or while a slow scan that saw only the shell is still on its way.
+        for (reports_first, slow_scan) in [(false, false), (true, false), (true, true)] {
             let (tx, _rx) = std::sync::mpsc::channel();
             let mut app = App::new(80, 24, tx).unwrap();
             let worker = start_scheduled_worker(&mut app, "r1").pane;
@@ -6916,9 +6918,15 @@ mod tests {
                 task.status = crate::orch::TaskStatus::Done;
             }
             // One scan sees the shell, the next already the user's agent.
-            scan(&mut app, &["zsh"]);
+            app.note_automation_scan_start();
+            if !slow_scan {
+                scan(&mut app, &["zsh"]);
+            }
             if reports_first {
                 report_session(&mut app, worker, "codex", "user-run");
+            }
+            if slow_scan {
+                scan(&mut app, &["zsh"]);
             }
             scan(&mut app, &["zsh", "codex"]);
             assert!(!app.automation_worker_panes.contains(&worker));
