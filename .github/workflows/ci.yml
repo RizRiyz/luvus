@@ -275,12 +275,20 @@ jobs:
           function Invoke-WebRequest {
             param($Uri, $OutFile, [switch]$UseBasicParsing)
             Microsoft.PowerShell.Utility\Invoke-WebRequest @PSBoundParameters
-            if ($Uri -like '*.sha256') { [IO.File]::WriteAllText($OutFile, $bad) }
+            if ($Uri -like '*.sha256') { [IO.File]::WriteAllText($OutFile, $case.Checksum) }
           }
-          foreach ($bad in ('0' * 64), '') {
+          $cases = @(
+            @{ Checksum = '0' * 64; Reason = 'error: checksum mismatch for ' }
+            @{ Checksum = ''; Reason = 'error: release checksum is not a SHA-256 digest: ' }
+          )
+          foreach ($case in $cases) {
             $global:LASTEXITCODE = 0
-            .\install.ps1
-            if ($LASTEXITCODE -ne 1 -or (Test-Path $exe)) { throw "accepted the checksum '$bad'" }
+            # Write-Host is stream 6. The reason tells a refused checksum from a failed download.
+            $output = (.\install.ps1 6>&1) -join "`n"
+            Write-Host $output
+            if ($LASTEXITCODE -ne 1 -or (Test-Path $exe) -or -not $output.Contains($case.Reason)) {
+              throw "checksum '$($case.Checksum)' was not refused with '$($case.Reason)'"
+            }
           }
           exit 0
 
