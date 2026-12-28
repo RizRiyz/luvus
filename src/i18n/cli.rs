@@ -1521,15 +1521,15 @@ static HELP: &[Translation] = &[
         "패널에 포커스 (해당 작업 공간/탭으로 이동)"
     ),
     tr!(
-        "move a pane within its workspace",
-        "mover un panel dentro de su espacio de trabajo",
-        "mover um painel dentro do espaço de trabalho",
-        "déplacer un volet dans son espace de travail",
-        "Bereich innerhalb seines Arbeitsbereichs verschieben",
-        "pindahkan panel di dalam ruang kerjanya",
-        "在其工作区内移动窗格",
-        "ワークスペース内でペインを移動",
-        "작업 공간 내에서 패널 이동"
+        "move a pane to another tab, pane, or workspace",
+        "mover un panel a otra pestaña, panel o espacio de trabajo",
+        "mover um painel para outra aba, painel ou espaço de trabalho",
+        "déplacer un volet vers un autre onglet, volet ou espace de travail",
+        "Bereich in einen anderen Tab, Bereich oder Arbeitsbereich verschieben",
+        "pindahkan panel ke tab, panel, atau ruang kerja lain",
+        "将窗格移到其他标签页、窗格或工作区",
+        "ペインを別のタブ、ペイン、ワークスペースへ移動",
+        "패널을 다른 탭, 패널 또는 작업 공간으로 이동"
     ),
     tr!(
         "run a command in a pane",

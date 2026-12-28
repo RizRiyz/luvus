@@ -420,17 +420,21 @@ After a lost response, inspect the layout before retrying: this toggle is not
 idempotent, and transposing twice restores the original.
 
 Move an existing pane only after resolving its id and listing the destination
-tabs or panes in that pane's workspace. Tab numbers are 1-based:
+tabs, panes, or workspaces. Tab numbers are 1-based; workspace numbers are
+0-based:
 
 ```sh
 luvus pane move <pane-id> --tab <tab-number>
 luvus pane move <pane-id> --new-tab
 luvus pane move <pane-id> --beside <target-pane-id>
 luvus pane move <pane-id> --below <target-pane-id>
+luvus pane move <pane-id> --workspace <workspace-number> [--tab <tab-number>]
 ```
 
-`--beside` and `--below` split the target pane, which must be another pane in
-the same workspace (any tab).
+`--beside` and `--below` split the target pane, which can be in any tab or
+workspace. `--workspace` without `--tab` opens a new tab there. Moving the last
+pane out of a workspace closes it and renumbers the ones after it, so take the
+new location from the result instead of reusing an earlier workspace list.
 
 Reorder tabs in the active workspace only after `luvus tab list` confirms the
 source and final positions:

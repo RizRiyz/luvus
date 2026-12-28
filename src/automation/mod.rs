@@ -299,6 +299,54 @@ impl AutomationState {
         Ok(result)
     }
 
+    /// Follow a pane the user moved to another workspace. Only targets bound to
+    /// this exact terminal in `from` change, with their unfinished runs. Returns
+    /// the definitions that changed.
+    pub(crate) fn move_active_target(
+        &mut self,
+        pane: u32,
+        terminal: &str,
+        from: &str,
+        to: &str,
+        now: u64,
+    ) -> Vec<Automation> {
+        let follow = |target: &mut AutomationTarget, task: &mut TaskTemplate| {
+            let AutomationTarget::ActiveAgent {
+                pane_id,
+                terminal_id,
+                durable,
+                ..
+            } = target
+            else {
+                return false;
+            };
+            if *pane_id != pane || terminal_id != terminal || task.workspace_id != from {
+                return false;
+            }
+            task.workspace_id = to.to_string();
+            if let Some(identity) = durable {
+                identity.workspace_id = to.to_string();
+            }
+            true
+        };
+        for run in self
+            .runs
+            .iter_mut()
+            .filter(|run| matches!(run.status, RunStatus::Pending | RunStatus::Starting))
+        {
+            follow(&mut run.target, &mut run.task);
+        }
+        self.automations
+            .iter_mut()
+            .filter_map(|automation| {
+                follow(&mut automation.target, &mut automation.task).then(|| {
+                    automation.updated_at = now;
+                    automation.clone()
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn replace_active_target(
         &mut self,
         id: &str,

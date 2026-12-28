@@ -148,7 +148,7 @@ panes / agents:
   pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
-  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)   move a pane within its workspace
+  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | --workspace <i> [--tab <n>])   move a pane to another tab, pane, or workspace
   pane run [<id>] <cmd...>   run a command in a pane
   pane send [<id>] <text>    paste text into a pane
   pane read [<id>]           print a pane's recent output
@@ -3498,11 +3498,12 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
         }
         ("pane", "focus") => ("pane.focus".into(), with_pane(serde_json::Map::new())),
         ("pane", "move") => {
-            let usage = "usage: luvus pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)";
+            let usage = "usage: luvus pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | --workspace <i> [--tab <n>])";
             let mut pane_id: Option<String> = None;
             let mut tab: Option<String> = None;
             let mut new_tab = false;
             let mut anchor: Option<(&'static str, String)> = None;
+            let mut workspace: Option<(&'static str, String)> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -3516,6 +3517,30 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
                         }
                         let direction = if flag == "--below" { "down" } else { "right" };
                         anchor = Some((direction, raw.clone()));
+                        i += 2;
+                    }
+                    flag @ ("--workspace" | "--workspace-id") => {
+                        let by_index = flag == "--workspace";
+                        let raw = rest
+                            .get(i + 1)
+                            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                            .filter(|v| !by_index || v.parse::<usize>().is_ok())
+                            .ok_or_else(|| {
+                                anyhow!(if by_index {
+                                    "--workspace needs a 0-based workspace number"
+                                } else {
+                                    "--workspace-id needs a workspace id"
+                                })
+                            })?;
+                        if workspace.is_some() {
+                            return Err(anyhow!("pass only one --workspace or --workspace-id"));
+                        }
+                        let key = if by_index {
+                            "workspace"
+                        } else {
+                            "workspace_id"
+                        };
+                        workspace = Some((key, raw.clone()));
                         i += 2;
                     }
                     "--tab" => {
@@ -3548,21 +3573,29 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
                     }
                 }
             }
-            if usize::from(new_tab) + usize::from(tab.is_some()) + usize::from(anchor.is_some())
-                != 1
-            {
+            let destinations =
+                usize::from(new_tab) + usize::from(tab.is_some()) + usize::from(anchor.is_some());
+            if workspace.is_some() && anchor.is_some() {
                 return Err(anyhow!(
-                    "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, or --below <pane>"
+                    "--beside and --below already name a workspace; omit --workspace"
+                ));
+            }
+            // A workspace alone means a new tab there.
+            if destinations != 1 && !(destinations == 0 && workspace.is_some()) {
+                return Err(anyhow!(
+                    "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, or --workspace <i>"
                 ));
             }
             let mut obj = serde_json::Map::new();
+            if let Some((key, value)) = workspace {
+                obj.insert(key.to_string(), json!(value));
+            }
             if let Some((direction, target)) = anchor {
                 obj.insert("target_pane".to_string(), json!(target));
                 obj.insert("direction".to_string(), json!(direction));
             } else if new_tab {
                 obj.insert("new_tab".to_string(), json!(true));
-            } else {
-                let raw = tab.unwrap();
+            } else if let Some(raw) = tab {
                 let n = raw
                     .parse::<usize>()
                     .ok()
@@ -5393,6 +5426,12 @@ mod tests {
             "luvus pane move 7 8 --tab 2",
             "luvus pane move 7 --new-tab extra",
             "luvus pane move 7 --where 2",
+            "luvus pane move 7 --workspace",
+            "luvus pane move 7 --workspace api",
+            "luvus pane move 7 --workspace-id --new-tab",
+            "luvus pane move 7 --workspace 1 --workspace-id w",
+            "luvus pane move 7 --workspace 1 --beside 3",
+            "luvus pane move 7 --workspace 1 --tab 2 --new-tab",
             "luvus tab move 1",
             "luvus tab move 0 1",
             "luvus tab move 1 two",
@@ -5487,6 +5526,29 @@ mod tests {
             params,
             json!({"target": "reviewer", "direction": "right", "name": "twin", "focus": false})
         );
+    }
+
+    #[test]
+    fn maps_pane_move_to_another_workspace() {
+        for (command, expected) in [
+            ("--workspace 2", json!({"pane": "7", "workspace": "2"})),
+            (
+                "--workspace 2 --new-tab",
+                json!({"pane": "7", "workspace": "2", "new_tab": true}),
+            ),
+            (
+                "--tab 3 --workspace 0",
+                json!({"pane": "7", "workspace": "0", "tab": "3"}),
+            ),
+            (
+                "--workspace-id workspace_a",
+                json!({"pane": "7", "workspace_id": "workspace_a"}),
+            ),
+        ] {
+            let (method, params) = parse(&argv(&format!("luvus pane move 7 {command}"))).unwrap();
+            assert_eq!(method, "pane.move");
+            assert_eq!(params, expected, "{command}");
+        }
     }
 
     #[test]
