@@ -500,19 +500,44 @@ impl App {
     /// Keep schedules that prompt this pane's agent working after the pane moves
     /// to another workspace. Its terminal and conversation are unchanged.
     pub(crate) fn retarget_moved_agent(&mut self, pane: crate::ids::PaneId, from: &str, to: &str) {
-        let Some(terminal) = self
+        let terminal = self
             .panes
             .get(&pane)
             .and_then(|pane| pane.terminal_runtime())
-            .map(|runtime| runtime.terminal_id)
-        else {
-            return;
-        };
-        let now = crate::automation::unix_now();
-        let Some(moved) = self
+            .map(|runtime| runtime.terminal_id);
+        // Right after a restart the saved route names a terminal that is gone, so
+        // the conversation identifies the agent, unless a pane still in `from`
+        // has the same one.
+        let conversation = self
             .automation
-            .move_active_target(pane.0, &terminal, from, to, now)
-        else {
+            .automations
+            .iter()
+            .map(|automation| &automation.target)
+            .chain(self.automation.runs.iter().map(|run| &run.target))
+            .filter_map(|target| match target {
+                crate::automation::AutomationTarget::ActiveAgent { durable, .. } => {
+                    durable.as_ref()
+                }
+                crate::automation::AutomationTarget::NewWorker => None,
+            })
+            .find(|identity| {
+                identity.workspace_id == from
+                    && self.pane_owns_conversation(pane, identity)
+                    && !self
+                        .panes
+                        .keys()
+                        .any(|other| self.pane_matches_durable_identity(*other, identity))
+            })
+            .cloned();
+        let now = crate::automation::unix_now();
+        let Some(moved) = self.automation.move_active_target(
+            pane.0,
+            terminal.as_deref(),
+            conversation.as_ref(),
+            from,
+            to,
+            now,
+        ) else {
             return;
         };
         self.persist_automation();
@@ -609,6 +634,18 @@ impl App {
         pane: crate::ids::PaneId,
         identity: &crate::automation::DurableAgentIdentity,
     ) -> bool {
+        self.pane_owns_conversation(pane, identity)
+            && self
+                .workspace_of_pane(pane)
+                .is_some_and(|workspace| workspace.id == identity.workspace_id)
+    }
+
+    /// The exact native session and folder of `identity`, in any workspace.
+    fn pane_owns_conversation(
+        &self,
+        pane: crate::ids::PaneId,
+        identity: &crate::automation::DurableAgentIdentity,
+    ) -> bool {
         let Some(status) = self.status.get(&pane) else {
             return false;
         };
@@ -620,14 +657,9 @@ impl App {
         {
             return false;
         }
-        let Some(workspace) = self.workspace_of_pane(pane) else {
-            return false;
-        };
-        let Some(current) = self.panes.get(&pane) else {
-            return false;
-        };
-        workspace.id == identity.workspace_id
-            && crate::platform::same_path(&current.cwd, &identity.cwd)
+        self.panes
+            .get(&pane)
+            .is_some_and(|current| crate::platform::same_path(&current.cwd, &identity.cwd))
     }
 
     fn durable_target_has_ready_evidence(
@@ -2314,10 +2346,14 @@ mod tests {
             };
             let source = app.workspaces[0].id.clone();
             let mut elsewhere = input.clone();
-            if let crate::automation::AutomationTarget::ActiveAgent { pane_id, .. } =
-                &mut elsewhere.target
+            if let crate::automation::AutomationTarget::ActiveAgent {
+                pane_id, durable, ..
+            } = &mut elsewhere.target
             {
                 *pane_id += 1000;
+                if let Some(identity) = durable {
+                    identity.native_session_id = "native-session-2".into();
+                }
             }
             let elsewhere = app.automation.create(elsewhere, None, 10).unwrap();
             let definition = app.automation.create(input, None, 10).unwrap();
@@ -2373,6 +2409,84 @@ mod tests {
             let run = app.automation.run(&pending.id).unwrap();
             assert_eq!(run.status, RunStatus::Delivered, "{:?}", run.error);
             assert!(app.automation.automation(&definition.id).unwrap().enabled);
+        }
+    }
+
+    #[test]
+    fn schedules_follow_a_restored_pane_moved_before_its_terminal_starts() {
+        for duplicate in [false, true] {
+            let _env = crate::persist::test_env("automation-pane-move-restored");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut app = App::new(80, 24, tx).unwrap();
+            let (pane, input) = durable_active_agent_input(&mut app, crate::ui::theme::State::Idle);
+            let source = app.workspaces[0].id.clone();
+            let definition = app.automation.create(input, None, 10).unwrap();
+            if duplicate {
+                // Another pane here has the same conversation, so it is ambiguous.
+                app.split(Axis::Col);
+                let other = app.layout().focus;
+                app.panes.get_mut(&other).unwrap().cwd = app.panes[&pane].cwd.clone();
+                let session = app.status[&pane].agent_session.clone();
+                app.status.get_mut(&other).unwrap().agent_session = session;
+            }
+            // A restart: the pane is back, but the saved terminal is gone and the
+            // new one has not been announced.
+            let restored = crate::terminal::pty::Pane::spawn_deferred(
+                pane,
+                80,
+                24,
+                app.panes[&pane].cwd.clone(),
+                &[],
+                app.app_tx.clone(),
+                &crate::platform::resolve_shell(&app.config.shell),
+                app.config.scrollback_bytes(),
+                app.pane_appearance,
+            );
+            app.panes.insert(pane, restored);
+
+            let root = crate::persist::config_dir().join("other");
+            std::fs::create_dir_all(&root).unwrap();
+            assert!(app.create_workspace_at(root));
+            let destination = app.ws().id.clone();
+            app.move_pane_to_tab(
+                pane,
+                crate::app::MoveTarget::Workspace {
+                    id: destination.clone(),
+                    tab: None,
+                },
+            )
+            .unwrap();
+            let workspace = |app: &App| {
+                let moved = app.automation.automation(&definition.id).unwrap();
+                moved.task.workspace_id.clone()
+            };
+            if duplicate {
+                assert_eq!(workspace(&app), source);
+                continue;
+            }
+            assert_eq!(workspace(&app), destination);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let event = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("the restored terminal never started");
+                if matches!(&event, AppEvent::PtyReady { id, .. } if *id == pane) {
+                    app.handle_event(event);
+                    break;
+                }
+            }
+            let live = app.panes[&pane].terminal_runtime().unwrap().terminal_id;
+            let moved = app.automation.automation(&definition.id).unwrap();
+            assert!(matches!(
+                &moved.target,
+                crate::automation::AutomationTarget::ActiveAgent { terminal_id, .. }
+                    if *terminal_id == live
+            ));
+            assert_ne!(
+                app.automation.active_target_states.get(&definition.id),
+                Some(&crate::automation::ActiveTargetState::NeedsRebind)
+            );
         }
     }
 

@@ -3011,15 +3011,15 @@ static TEXT: &[Translation] = &[
         "--workspace 또는 --workspace-id를 하나만 지정하세요"
     ),
     tr!(
-        "--beside and --below already name a workspace; omit --workspace",
-        "--beside y --below ya indican un espacio de trabajo; omite --workspace",
-        "--beside e --below já indicam um espaço de trabalho; omita --workspace",
-        "--beside et --below désignent déjà un espace de travail ; omettez --workspace",
-        "--beside und --below legen den Arbeitsbereich bereits fest; --workspace weglassen",
-        "--beside dan --below sudah menentukan ruang kerja; hapus --workspace",
-        "--beside 和 --below 已确定工作区；请省略 --workspace",
-        "--beside と --below でワークスペースは決まるため、--workspace は省略してください",
-        "--beside와 --below가 이미 작업 공간을 지정하므로 --workspace는 생략하세요"
+        "--beside and --below already name a workspace; omit --workspace or --workspace-id",
+        "--beside y --below ya indican un espacio de trabajo; omite --workspace o --workspace-id",
+        "--beside e --below já indicam um espaço de trabalho; omita --workspace ou --workspace-id",
+        "--beside et --below désignent déjà un espace de travail ; omettez --workspace ou --workspace-id",
+        "--beside und --below legen den Arbeitsbereich bereits fest; --workspace oder --workspace-id weglassen",
+        "--beside dan --below sudah menentukan ruang kerja; hapus --workspace atau --workspace-id",
+        "--beside 和 --below 已确定工作区；请省略 --workspace 或 --workspace-id",
+        "--beside と --below でワークスペースは決まるため、--workspace または --workspace-id は省略してください",
+        "--beside와 --below가 이미 작업 공간을 지정하므로 --workspace 또는 --workspace-id는 생략하세요"
     ),
     tr!(
         "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>, or --workspace-id <id>",
@@ -3512,7 +3512,7 @@ mod tests {
             "--workspace needs a 0-based workspace number",
             "--workspace-id needs a workspace id",
             "pass only one --workspace or --workspace-id",
-            "--beside and --below already name a workspace; omit --workspace",
+            "--beside and --below already name a workspace; omit --workspace or --workspace-id",
             "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>, or --workspace-id <id>",
         ] {
             for code in crate::i18n::LANGS {

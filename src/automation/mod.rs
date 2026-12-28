@@ -299,14 +299,16 @@ impl AutomationState {
         Ok(result)
     }
 
-    /// Follow a pane the user moved to another workspace. Only targets bound to
-    /// this exact terminal in `from` change, with their unfinished runs. Returns
+    /// Follow a pane the user moved to another workspace. Only targets in `from`
+    /// bound to this exact terminal or native `conversation` change, with their
+    /// unfinished runs. Returns
     /// the definitions that changed, or `None` when nothing did: an edited
     /// definition can leave a pending run behind that still names this pane.
     pub(crate) fn move_active_target(
         &mut self,
         pane: u32,
-        terminal: &str,
+        terminal: Option<&str>,
+        conversation: Option<&DurableAgentIdentity>,
         from: &str,
         to: &str,
         now: u64,
@@ -321,7 +323,9 @@ impl AutomationState {
             else {
                 return false;
             };
-            if *pane_id != pane || terminal_id != terminal || task.workspace_id != from {
+            let routed = *pane_id == pane && terminal == Some(terminal_id.as_str());
+            let owned = conversation.is_some() && durable.as_ref() == conversation;
+            if task.workspace_id != from || !(routed || owned) {
                 return false;
             }
             task.workspace_id = to.to_string();

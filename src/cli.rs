@@ -3577,7 +3577,7 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
                 usize::from(new_tab) + usize::from(tab.is_some()) + usize::from(anchor.is_some());
             if workspace.is_some() && anchor.is_some() {
                 return Err(anyhow!(
-                    "--beside and --below already name a workspace; omit --workspace"
+                    "--beside and --below already name a workspace; omit --workspace or --workspace-id"
                 ));
             }
             // A workspace alone means a new tab there.
