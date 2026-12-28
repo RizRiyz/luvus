@@ -301,7 +301,8 @@ impl AutomationState {
 
     /// Follow a pane the user moved to another workspace. Only targets bound to
     /// this exact terminal in `from` change, with their unfinished runs. Returns
-    /// the definitions that changed.
+    /// the definitions that changed, or `None` when nothing did: an edited
+    /// definition can leave a pending run behind that still names this pane.
     pub(crate) fn move_active_target(
         &mut self,
         pane: u32,
@@ -309,7 +310,7 @@ impl AutomationState {
         from: &str,
         to: &str,
         now: u64,
-    ) -> Vec<Automation> {
+    ) -> Option<Vec<Automation>> {
         let follow = |target: &mut AutomationTarget, task: &mut TaskTemplate| {
             let AutomationTarget::ActiveAgent {
                 pane_id,
@@ -329,14 +330,16 @@ impl AutomationState {
             }
             true
         };
+        let mut run_moved = false;
         for run in self
             .runs
             .iter_mut()
             .filter(|run| matches!(run.status, RunStatus::Pending | RunStatus::Starting))
         {
-            follow(&mut run.target, &mut run.task);
+            run_moved |= follow(&mut run.target, &mut run.task);
         }
-        self.automations
+        let definitions = self
+            .automations
             .iter_mut()
             .filter_map(|automation| {
                 follow(&mut automation.target, &mut automation.task).then(|| {
@@ -344,7 +347,8 @@ impl AutomationState {
                     automation.clone()
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        (run_moved || !definitions.is_empty()).then_some(definitions)
     }
 
     pub(crate) fn replace_active_target(

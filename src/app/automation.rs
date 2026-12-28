@@ -509,12 +509,12 @@ impl App {
             return;
         };
         let now = crate::automation::unix_now();
-        let moved = self
+        let Some(moved) = self
             .automation
-            .move_active_target(pane.0, &terminal, from, to, now);
-        if moved.is_empty() {
+            .move_active_target(pane.0, &terminal, from, to, now)
+        else {
             return;
-        }
+        };
         self.persist_automation();
         for automation in moved {
             self.emit_event(
@@ -2374,6 +2374,64 @@ mod tests {
             assert_eq!(run.status, RunStatus::Delivered, "{:?}", run.error);
             assert!(app.automation.automation(&definition.id).unwrap().enabled);
         }
+    }
+
+    #[test]
+    fn a_pane_move_saves_a_run_its_edited_schedule_left_behind() {
+        let _env = crate::persist::test_env("automation-pane-move-run");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let (pane, input) = active_agent_input(
+            &mut app,
+            crate::ui::theme::State::Idle,
+            crate::automation::ActiveAgentBusyPolicy::Wait,
+        );
+        let mut elsewhere = input.clone();
+        if let crate::automation::AutomationTarget::ActiveAgent { pane_id, .. } =
+            &mut elsewhere.target
+        {
+            *pane_id += 1000;
+        }
+        let definition = app.automation.create(input, None, 10).unwrap();
+        app.automation
+            .ready_active_targets
+            .insert(definition.id.clone());
+        let run = app
+            .automation
+            .request_run(&definition.id, None, 20)
+            .unwrap();
+        // The schedule now prompts another pane; its waiting run still names this one.
+        app.automation
+            .update(&definition.id, elsewhere, 30)
+            .unwrap();
+
+        let root = crate::persist::config_dir().join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(app.create_workspace_at(root));
+        let destination = app.ws().id.clone();
+        app.automation.persist_path = Some(crate::persist::config_dir().join("moved-run.json"));
+        assert!(!app.automation_save_pending());
+        let floor = crate::ipc::api::current_sequence(&app.events);
+        app.move_pane_to_tab(
+            pane,
+            crate::app::MoveTarget::Workspace {
+                id: destination.clone(),
+                tab: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            app.automation.run(&run.id).unwrap().task.workspace_id,
+            destination
+        );
+        assert!(app.automation_save_pending(), "the moved run must be saved");
+        assert!(
+            !crate::ipc::api::replayed_events_after(&app.events, floor)
+                .iter()
+                .any(|event| event["event"] == "automation.updated"),
+            "the schedule itself did not change"
+        );
     }
 
     #[test]

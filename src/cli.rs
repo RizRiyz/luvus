@@ -148,7 +148,7 @@ panes / agents:
   pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
-  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | --workspace <i> [--tab <n>])   move a pane to another tab, pane, or workspace
+  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | (--workspace <i> | --workspace-id <id>) [--tab <n>])   move a pane to another tab, pane, or workspace
   pane run [<id>] <cmd...>   run a command in a pane
   pane send [<id>] <text>    paste text into a pane
   pane read [<id>]           print a pane's recent output
@@ -3498,7 +3498,7 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
         }
         ("pane", "focus") => ("pane.focus".into(), with_pane(serde_json::Map::new())),
         ("pane", "move") => {
-            let usage = "usage: luvus pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | --workspace <i> [--tab <n>])";
+            let usage = "usage: luvus pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | (--workspace <i> | --workspace-id <id>) [--tab <n>])";
             let mut pane_id: Option<String> = None;
             let mut tab: Option<String> = None;
             let mut new_tab = false;
@@ -3583,7 +3583,7 @@ fn parse(args: &[String]) -> Result<(String, Value)> {
             // A workspace alone means a new tab there.
             if destinations != 1 && !(destinations == 0 && workspace.is_some()) {
                 return Err(anyhow!(
-                    "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, or --workspace <i>"
+                    "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>, or --workspace-id <id>"
                 ));
             }
             let mut obj = serde_json::Map::new();

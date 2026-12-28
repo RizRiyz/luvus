@@ -121,10 +121,13 @@ final position and preserves whichever tab was active.
 ### Moving a pane to another workspace
 
 The pane keeps its process, history, and current folder; only its place in Luvus
-changes. A pane that was alone in its tab takes the tab's name along. Moving the
-last pane out of a workspace closes that workspace, just like closing its last
-pane, so the workspaces after it move up one number. `--workspace-id <id>`
-selects a workspace by the stable ID from `luvus workspace list` instead.
+changes. When a pane that was alone in its tab moves to a new tab, the tab's name
+goes with it. An existing destination tab keeps its own name.
+
+A move that leaves a workspace without any tabs closes that workspace, so the
+workspaces after it move up one number. A workspace that still has a Git, ORCH,
+or Mission Control tab stays open. `--workspace-id <id>` selects a workspace by
+the stable ID from `luvus workspace list` instead.
 
 A schedule that prompts the moved agent keeps working. An ORCH task stays with
 the project it was created in. Panes can move only between workspaces on the same

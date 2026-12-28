@@ -21692,6 +21692,31 @@ fi
     }
 
     #[test]
+    fn a_workspace_left_with_a_dashboard_stays_open() {
+        let _env = crate::persist::test_env("pane-move-dashboard");
+        let (mut app, panes) = app_with_workspaces(&[1, 1]);
+        app.open_mission_control(0);
+        let (source, target) = (app.workspaces[0].id.clone(), app.workspaces[1].id.clone());
+
+        let result = app
+            .move_pane_to_tab(
+                panes[0][0],
+                MoveTarget::Workspace {
+                    id: target,
+                    tab: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!((result.workspace, result.tab), (1, 1));
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.workspaces[0].id, source);
+        assert_eq!(app.workspaces[0].tabs.len(), 1);
+        assert_eq!(app.workspaces[0].active_tab, 0);
+        assert!(!app.workspaces[0].tabs[0].is_renameable());
+    }
+
+    #[test]
     fn a_workspace_move_is_refused_before_anything_changes() {
         let _env = crate::persist::test_env("pane-move-workspace-refused");
         let (mut app, panes) = app_with_workspaces(&[1, 1]);

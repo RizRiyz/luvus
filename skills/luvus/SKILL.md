@@ -429,12 +429,14 @@ luvus pane move <pane-id> --new-tab
 luvus pane move <pane-id> --beside <target-pane-id>
 luvus pane move <pane-id> --below <target-pane-id>
 luvus pane move <pane-id> --workspace <workspace-number> [--tab <tab-number>]
+luvus pane move <pane-id> --workspace-id <workspace-id> [--tab <tab-number>]
 ```
 
 `--beside` and `--below` split the target pane, which can be in any tab or
-workspace. `--workspace` without `--tab` opens a new tab there. Moving the last
-pane out of a workspace closes it and renumbers the ones after it, so take the
-new location from the result instead of reusing an earlier workspace list.
+workspace. `--workspace` without `--tab` opens a new tab there. A move that leaves
+the source workspace without any tabs closes it and renumbers the ones after it,
+so take the new location from the result instead of reusing an earlier workspace
+list.
 
 Reorder tabs in the active workspace only after `luvus tab list` confirms the
 source and final positions:
