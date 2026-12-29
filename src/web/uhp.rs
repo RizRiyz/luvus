@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -82,7 +83,6 @@ struct Inner {
     port: u16,
     token: String,
     authority: Authority,
-    capabilities: Value,
     allowed: HashSet<String>,
     session: String,
     control: bool,
@@ -231,14 +231,6 @@ impl UhpAccess {
             .lock()
             .expect("web UHP state poisoned")
             .authority
-            .clone()
-    }
-
-    pub fn capabilities(&self) -> Value {
-        self.inner
-            .lock()
-            .expect("web UHP state poisoned")
-            .capabilities
             .clone()
     }
 
@@ -394,8 +386,17 @@ impl Drop for Inner {
 }
 
 fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
-    let executable = std::env::current_exe()
-        .map_err(|error| UhpError::unavailable(format!("cannot locate luvus: {error}")))?;
+    // Resolved once: after an update replaces the binary, Linux reports the
+    // running one as `<path> (deleted)`, which cannot be started again.
+    static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+    let executable = match EXECUTABLE.get() {
+        Some(path) => path,
+        None => {
+            let path = std::env::current_exe()
+                .map_err(|error| UhpError::unavailable(format!("cannot locate luvus: {error}")))?;
+            EXECUTABLE.get_or_init(|| path)
+        }
+    };
     let mut command = Command::new(executable);
     command
         .args(["--session", &session, "uhp", "access"])
@@ -462,15 +463,14 @@ fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
                 })
             })
             .collect::<Result<HashSet<_>, _>>()?;
-        Ok::<_, UhpError>((descriptor, token, capabilities, allowed))
+        Ok::<_, UhpError>((descriptor, token, allowed))
     })();
     match setup {
-        Ok((descriptor, token, capabilities, allowed)) => Ok(Inner {
+        Ok((descriptor, token, allowed)) => Ok(Inner {
             child,
             port: descriptor.endpoint.port,
             token,
             authority: descriptor.authority,
-            capabilities,
             allowed,
             session,
             control,
@@ -649,6 +649,35 @@ pub(super) fn is_streaming(method: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl UhpAccess {
+        /// Access through a `uhp access` gateway already listening on `port`.
+        pub(in crate::web) fn connected_to(port: u16, allowed: &[&str]) -> Self {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self {
+                inner: Mutex::new(Inner {
+                    child,
+                    port,
+                    token: "token".to_string(),
+                    authority: Authority {
+                        mode: "read_only".to_string(),
+                        scopes: vec!["read".to_string()],
+                        expires_at: None,
+                        expires_on_close: Some(true),
+                    },
+                    allowed: allowed.iter().map(ToString::to_string).collect(),
+                    session: "default".to_string(),
+                    control: false,
+                }),
+                switching: tokio::sync::Mutex::new(()),
+                lost: tokio::sync::Notify::new(),
+            }
+        }
+    }
 
     /// After a server restart the bridge's token is unknown upstream. That
     /// one answer starts a new helper and reaches the browser as retryable.

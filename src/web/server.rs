@@ -614,12 +614,9 @@ async fn request(
             "Method is not available through this bridge path",
         );
     }
-    let result = if method == "uhp.capabilities" {
-        Ok(state.uhp.capabilities())
-    } else {
-        state.uhp.request(&method, Value::Object(params), &id).await
-    };
-    match result {
+    // `uhp.capabilities` included: it names the server generation, which
+    // changes when the server restarts while this bridge keeps running.
+    match state.uhp.request(&method, Value::Object(params), &id).await {
         Ok(result) => response_result(outgoing, &id, result),
         Err(error) => response_uhp_error(outgoing, &id, error),
     }
@@ -1341,6 +1338,54 @@ mod tests {
 
         drop(connected_guards);
         assert_eq!(connected.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// Every restart of the server changes its generation, and a browser that
+    /// is told an old one refuses the snapshot and never opens a terminal.
+    #[tokio::test]
+    async fn capabilities_follow_a_restarted_server() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for generation in ["before", "after"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let line = read_line(&mut stream, MAX_UPSTREAM_LINE).await.unwrap();
+                let asked: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(asked["method"], "uhp.capabilities");
+                let answer =
+                    json!({"id": asked["id"], "result": {"server_generation": generation}});
+                stream
+                    .get_mut()
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let state = BridgeState::new(
+            BrowserAuthority::new(None, 1).unwrap().0,
+            Arc::new(UhpAccess::connected_to(port, &["uhp.capabilities"])),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let (reliable, mut received) = mpsc::channel(2);
+        let outbound = Outbound {
+            reliable,
+            terminal_frames: Arc::new(Mutex::new(HashMap::new())),
+            terminal_ready: Arc::new(Notify::new()),
+        };
+        for generation in ["before", "after"] {
+            let frame = json!({"id": "caps", "method": "uhp.capabilities", "params": {}});
+            let Value::Object(frame) = frame else {
+                unreachable!()
+            };
+            request(&state, &outbound, &[0; 32], frame).await.unwrap();
+            let answer = received.recv().await.unwrap();
+            assert_eq!(answer["result"]["server_generation"], generation);
+        }
     }
 
     #[test]
