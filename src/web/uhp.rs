@@ -135,6 +135,13 @@ impl UhpAccess {
     /// tickets live in the bridge, so paired browsers stay paired and their
     /// tabs reconnect on their own.
     pub async fn supervise(self: Arc<Self>) {
+        self.supervise_with(start_child).await;
+    }
+
+    async fn supervise_with(
+        &self,
+        start: impl Fn(String, bool) -> Result<Inner, UhpError> + Copy + Send + 'static,
+    ) {
         loop {
             tokio::select! {
                 () = self.lost.notified() => {}
@@ -145,7 +152,7 @@ impl UhpAccess {
                 }
             }
             let mut backoff = Duration::from_secs(1);
-            while let Err(error) = self.recover().await {
+            while let Err(error) = self.recover(start).await {
                 eprintln!(
                     "Luvus Web: cannot restore UHP access yet ({error}); retrying in {}s.",
                     backoff.as_secs()
@@ -163,7 +170,10 @@ impl UhpAccess {
 
     /// Replace the helper unless it still works, as it does when the report
     /// came from a request that used a helper already replaced.
-    async fn recover(&self) -> Result<(), UhpError> {
+    async fn recover(
+        &self,
+        start: impl FnOnce(String, bool) -> Result<Inner, UhpError> + Send + 'static,
+    ) -> Result<(), UhpError> {
         let _switch = self.switching.lock().await;
         let (session, control, port, token, running) = {
             let mut inner = self.inner.lock().expect("web UHP state poisoned");
@@ -190,7 +200,7 @@ impl UhpAccess {
             if healthy {
                 return Ok(None);
             }
-            start_child(session, control).map(Some)
+            start(session, control).map(Some)
         })
         .await
         .map_err(|error| UhpError::unavailable(error.to_string()))??;
@@ -647,47 +657,4 @@ pub(super) fn is_streaming(method: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl UhpAccess {
-        /// Access through a `uhp access` gateway already listening on `port`.
-        pub(in crate::web) fn connected_to(port: u16, allowed: &[&str]) -> Self {
-            let child = Command::new(std::env::current_exe().unwrap())
-                .arg("--list")
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            Self {
-                inner: Mutex::new(Inner {
-                    child,
-                    port,
-                    token: "token".to_string(),
-                    authority: Authority {
-                        mode: "read_only".to_string(),
-                        scopes: vec!["read".to_string()],
-                        expires_at: None,
-                        expires_on_close: Some(true),
-                    },
-                    allowed: allowed.iter().map(ToString::to_string).collect(),
-                    session: "default".to_string(),
-                    control: false,
-                }),
-                switching: tokio::sync::Mutex::new(()),
-                lost: tokio::sync::Notify::new(),
-            }
-        }
-    }
-
-    /// After a server restart the bridge's token is unknown upstream. That
-    /// one answer starts a new helper and reaches the browser as retryable.
-    #[test]
-    fn only_a_lost_token_counts_as_a_server_restart() {
-        let line =
-            r#"{"id":"a","error":{"code":"forbidden","message":"invalid or expired auth token"}}"#;
-        let error = response_result(line, "a").unwrap_err();
-        assert!(is_token_lost(&error.code, &error.message));
-        assert!(!is_token_lost("forbidden", "auth token scope denied"));
-        assert!(!is_token_lost("unavailable", TOKEN_LOST));
-    }
-}
+mod tests;
