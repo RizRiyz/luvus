@@ -92,7 +92,7 @@ panes / agents:
   pane split [<id>] [--auto|--right|--down] [--no-focus] [--cwd <path>]   split a pane (default: auto by size, creates a workspace if empty)
   pane transpose [<id>]     transpose the nearest split without changing focus
   pane focus <id>            focus a pane (jumps to its workspace/tab)
-  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane>)   move a pane within its workspace
+  pane move [<id>] (--tab <n> | --new-tab | --beside <pane> | --below <pane> | (--workspace <i> | --workspace-id <id>) [--tab <n>])   move a pane to another tab, pane, or workspace
   pane run [<id>] <cmd...>   run a command in a pane
   pane send [<id>] <text>    paste text into a pane
   pane read [<id>]           print a pane's recent output

@@ -912,22 +912,32 @@ Public tab positions are 1-based.
 | `pane.move` | `{pane?, tab}` | `{type:"pane_move", pane, workspace, tab}` |
 | `pane.move` | `{pane?, new_tab:true}` | `{type:"pane_move", pane, workspace, tab}` |
 | `pane.move` | `{pane?, target_pane, direction?}` where direction is `"right"` (default) or `"down"` | `{type:"pane_move", pane, workspace, tab}` |
+| `pane.move` | `{pane?, workspace, tab?}` or `{pane?, workspace_id, tab?}` | `{type:"pane_move", pane, workspace, tab}` |
 | `tab.focus` | `{tab}` | `{type:"ok"}` |
 | `tab.move` | `{tab, to}` | `{type:"tab_move", from, to, active}` |
 | `tab.move` | `{direction, tab?}` where direction is `"left"` or `"right"` | `{type:"tab_move", from, to, active}` |
 | `tab.swap` | `{tab, with}` | `{type:"tab_swap", tab, with, active}` |
 | `tab.rename` | `{name, tab?}` | `{type:"ok"}` |
 
-`pane.move` resolves an explicit pane anywhere, then keeps the move inside that
-pane's workspace. The pane's process and PTY stay alive, focus follows it, and
-an empty source tab is removed. `tab` must name another ordinary pane tab;
-Git, orchestration, and Mission Control dashboards are not valid destinations.
-`target_pane` splits that pane and places the moved pane to its right or below
-it; it must be another pane in an ordinary pane tab of the same workspace, in any
-tab. Pass exactly one of `tab`, `new_tab:true`, or `target_pane`; `direction`
-is accepted only with `target_pane`. The result's `workspace` is the
-same zero-based workspace index used by the other workspace API results; its
-`tab` is the pane's final 1-based position after any empty source tab is removed.
+`pane.move` resolves an explicit pane anywhere. The pane's process and PTY stay
+alive, its working directory is unchanged, and focus follows it. `tab` must name
+another ordinary pane tab; Git, orchestration, and Mission Control dashboards are
+not valid destinations. `target_pane` splits that pane and places the moved pane
+to its right or below it; it must be another pane in an ordinary pane tab, in any
+tab or workspace. Pass exactly one of `tab`, `new_tab:true`, or `target_pane`;
+`direction` is accepted only with `target_pane`.
+
+`tab` and `new_tab` refer to the pane's own workspace unless a 0-based
+`workspace` index or stable `workspace_id` names another one. A workspace
+without `tab` opens a new tab there. `workspace` and `workspace_id` cannot be
+combined with each other or with `target_pane`.
+
+An empty source tab is removed. When a pane leaves its workspace without any
+tabs, that workspace closes and `workspace.closed` is emitted before
+`pane.moved`. The result's `workspace` is the final 0-based index after that
+removal, and its `tab` is the pane's final 1-based position, so read both from
+the result instead of reusing the requested values. An active-agent automation
+that targets the moved terminal follows it to the new workspace.
 
 `tab.focus` selects one exact tab in the active workspace. `tab.move` either
 moves a tab to the requested final `to` position or moves it one position using

@@ -1129,6 +1129,88 @@ fn pane_move_api_places_a_pane_beside_or_below_another_pane() {
 }
 
 #[test]
+fn pane_move_api_targets_a_workspace_by_index_or_id() {
+    let _env = crate::persist::test_env("pane-move-api-workspace");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let a = app.layout().focus;
+    app.split(crate::layout::Axis::Col);
+    let b = app.layout().focus;
+    app.split(crate::layout::Axis::Col);
+    let c = app.layout().focus;
+    let root = crate::persist::config_dir().join("other");
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(app.create_workspace_at(root));
+    let other = app.layout().focus;
+    let other_id = app.workspaces[1].id.clone();
+    app.active_ws = 0;
+
+    // Refused requests leave both workspaces alone.
+    for (params, code) in [
+        (json!({"workspace": 7}), "not_found"),
+        (json!({"workspace_id": "gone"}), "not_found"),
+        (json!({"workspace": "one"}), "invalid_request"),
+        (
+            json!({"workspace": 1, "workspace_id": other_id}),
+            "invalid_request",
+        ),
+        (json!({"workspace": 1, "tab": 5}), "invalid_request"),
+        (json!({"workspace": 1, "tab": 0}), "invalid_request"),
+        (
+            json!({"workspace": 1, "tab": 1, "new_tab": true}),
+            "invalid_request",
+        ),
+        (
+            json!({"workspace": 1, "direction": "down"}),
+            "invalid_request",
+        ),
+        (
+            json!({"workspace": 1, "target_pane": other.0.to_string()}),
+            "invalid_request",
+        ),
+    ] {
+        let mut request = params.clone();
+        request["pane"] = json!(a.0.to_string());
+        let error = app.dispatch("pane.move", &request).unwrap_err();
+        assert_eq!(error.0, code, "params: {params}");
+        assert_eq!(app.workspaces[0].tabs[0].layout.leaves(), vec![a, b, c]);
+        assert_eq!(app.workspaces[1].tabs[0].layout.leaves(), vec![other]);
+    }
+
+    // A workspace alone opens a new tab there.
+    let out = app
+        .dispatch(
+            "pane.move",
+            &json!({"pane": a.0.to_string(), "workspace": 1}),
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        json!({"type":"pane_move","pane":a.0.to_string(),"workspace":"1","tab":"2"})
+    );
+    let out = app
+        .dispatch(
+            "pane.move",
+            &json!({"pane": b.0.to_string(), "workspace_id": other_id, "tab": "1"}),
+        )
+        .unwrap();
+    assert_eq!((&out["workspace"], &out["tab"]), (&json!("1"), &json!("1")));
+    assert_eq!(app.workspaces[1].tabs[0].layout.leaves(), vec![other, b]);
+
+    // The last pane leaves, so the result reports the shifted index.
+    let out = app
+        .dispatch(
+            "pane.move",
+            &json!({"pane": c.0.to_string(), "target_pane": a.0.to_string(), "direction": "down"}),
+        )
+        .unwrap();
+    assert_eq!((&out["workspace"], &out["tab"]), (&json!("0"), &json!("2")));
+    assert_eq!(app.workspaces.len(), 1);
+    assert_eq!(app.workspaces[0].tabs[1].layout.leaves(), vec![a, c]);
+    assert_eq!(app.panes.len(), 4, "no process was closed");
+}
+
+#[test]
 fn pane_move_api_validates_destination_shape_and_range() {
     let _env = crate::persist::test_env("pane-move-api-invalid");
     let (tx, _rx) = std::sync::mpsc::channel();

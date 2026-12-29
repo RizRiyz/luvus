@@ -538,7 +538,7 @@ pub(super) fn draw_pane_menu(
             if let Some(menu) = app.pane_menu.as_mut() {
                 menu.tab_rects = move_targets
                     .iter()
-                    .map(|(tg, _)| *tg)
+                    .map(|(tg, _)| tg.clone())
                     .zip(sub_rects)
                     .collect();
             }

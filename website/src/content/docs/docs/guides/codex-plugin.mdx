@@ -189,14 +189,15 @@ agent, or resume operation that could lose or reuse the wrong context.
 ### Arrange panes and tabs
 
 The skill can move a running pane to another tab without restarting its
-process, append a new tab for it, or place it beside or below another pane.
-Resolve the pane and inspect the tabs in its workspace before changing the
-layout:
+process, append a new tab for it, place it beside or below another pane, or send
+it to another workspace. Resolve the pane and inspect the destination before
+changing the layout:
 
 ```sh
 luvus pane move 7 --tab 2
 luvus pane move 7 --new-tab
 luvus pane move 7 --below 3
+luvus pane move 7 --workspace 2
 ```
 
 It can also reorder tabs in the active workspace:
@@ -206,9 +207,9 @@ luvus tab list
 luvus tab move 3 1
 ```
 
-Tab positions are 1-based. A pane move stays inside that pane's workspace,
-removes an empty source tab, keeps the process and terminal history alive, and
-follows the pane with focus. Reordering tabs keeps the same tab active even
+Tab positions are 1-based and workspace numbers are 0-based. A pane move removes
+an empty source tab, closes a source workspace left without tabs, keeps the
+process and terminal history alive, and follows the pane with focus. Reordering tabs keeps the same tab active even
 when its position changes. The skill uses explicit pane IDs and confirmed tab
 positions instead of inferring either from the visible sidebar.
 

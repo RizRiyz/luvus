@@ -302,11 +302,21 @@ pane and preserves focus, zoom, ratios, and live terminals. A single pane
 returns `changed:false`. Resolve the target ID first. After a lost response,
 inspect its layout before retrying: transposing twice restores the original.
 
+`pane move <pane-id>` keeps the process running and moves focus to the pane.
+Pass one destination: `--tab <n>` or `--new-tab` in the pane's own workspace,
+`--beside <pane-id>` or `--below <pane-id>` next to a pane in any workspace, or
+`--workspace <index>` / `--workspace-id <id>` for another workspace, with an
+optional `--tab <n>` there. Without `--tab`, a workspace destination opens a new
+tab. A move that leaves the source workspace without any tabs closes it and
+renumbers the ones after it, so take the new location from the result instead of
+reusing an earlier workspace list.
+
 Examples of explicit mutations, only when requested:
 
 ```sh
 luvus pane split --down
 luvus pane transpose <pane-id>
+luvus pane move <pane-id> --workspace <workspace-index>
 luvus pane run <pane-id> <command> [args...]
 luvus agent start reviewer --kind codex --anchor <pane-id> --timeout 60
 luvus agent prompt reviewer "Review the current diff" --wait --timeout 600

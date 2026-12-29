@@ -1061,13 +1061,16 @@ pub struct PaneMenu {
     pub document_preview: Option<(PathBuf, crate::files::preview::PreviewKind)>,
 }
 
-/// Where "Move Pane" sends the pane: an existing tab (by index), a fresh one, or
-/// beside (`Axis::Col`) or below (`Axis::Row`) another pane in the workspace.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Where "Move Pane" sends the pane: an existing tab of its workspace (by index),
+/// a fresh one there, beside (`Axis::Col`) or below (`Axis::Row`) another pane in
+/// any workspace, or a tab of the workspace with this stable ID (`None` = a fresh
+/// tab). The ID keeps an open menu correct while workspaces are reordered.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MoveTarget {
     Tab(usize),
     NewTab,
     NextTo { pane: PaneId, axis: Axis },
+    Workspace { id: String, tab: Option<usize> },
 }
 
 /// Why an existing pane could not be re-parented to another tab. Indices in
@@ -1081,10 +1084,13 @@ pub enum PaneMoveError {
     SameTab,
     TargetNotPaneTab,
     NoChange,
-    /// The anchor pane is missing, in another workspace, or not in a pane tab.
+    /// The anchor pane is missing or not in a pane tab.
     TargetPaneNotFound,
     /// A pane cannot be placed next to itself.
     SamePane,
+    WorkspaceNotFound,
+    /// The destination's worktree is being deleted.
+    WorkspaceDeleting,
 }
 
 /// The pane's new location after a successful move (internal zero-based indices).
@@ -8577,9 +8583,10 @@ impl App {
         .is_some()
     }
 
-    /// The tabs this pane could move into: every other real pane tab in the
-    /// workspace (not the current one, not a dashboard), then a fresh tab. Empty
-    /// when there's nowhere useful to move (one pane in one tab).
+    /// Where this pane could move: every other real pane tab in the workspace
+    /// (not the current one, not a dashboard), a fresh tab, beside or below the
+    /// workspace's other panes, then a fresh tab in each other workspace. Empty
+    /// when there's nowhere useful to move (one pane in one tab and workspace).
     fn pane_move_targets(&self, source: PaneId) -> Vec<(MoveTarget, String)> {
         let wsi = self.active_ws;
         let cur = self.workspaces[wsi].active_tab;
@@ -8632,7 +8639,41 @@ impl App {
                 }
             }
         }
+        // Other workspaces come last, in sidebar order, so the rows above keep
+        // their places as projects open and close.
+        for (index, _) in self.workspace_display_order() {
+            if index == wsi || self.workspace_delete_pending(index) {
+                continue;
+            }
+            targets.push((
+                MoveTarget::Workspace {
+                    id: self.workspaces[index].id.clone(),
+                    tab: None,
+                },
+                self.catalog
+                    .menu_move_new_tab_in
+                    .replace("{workspace}", &self.workspace_move_label(index)),
+            ));
+        }
         targets
+    }
+
+    /// A workspace's name in the move menu, with its parent folder when another
+    /// open workspace has the same name.
+    fn workspace_move_label(&self, index: usize) -> String {
+        let workspace = &self.workspaces[index];
+        let shared = self
+            .workspaces
+            .iter()
+            .filter(|other| other.name == workspace.name)
+            .count()
+            > 1;
+        match workspace.cwd.parent().and_then(|parent| parent.file_name()) {
+            Some(parent) if shared => {
+                format!("{} ({})", workspace.name, parent.to_string_lossy())
+            }
+            _ => workspace.name.clone(),
+        }
     }
 
     /// A short name for a pane in the move menu: its alias, else its agent,
@@ -8651,124 +8692,137 @@ impl App {
         }
     }
 
-    /// Move `pane` into another tab in its current workspace, keeping its process
-    /// alive. Validation happens before the source layout is touched, so a stale
-    /// socket request cannot detach a pane. Existing-tab indices refer to the
-    /// pre-move tab order. If the source empties it is removed; focus follows the
+    /// Move `pane` to another tab, next to another pane, or into another
+    /// workspace, keeping its process alive. Validation happens before any layout
+    /// is touched, so a stale socket request cannot detach a pane. Existing-tab
+    /// indices refer to the pre-move tab order. A source tab left empty is
+    /// removed, and so is a source workspace left without tabs. Focus follows the
     /// pane, matching the TUI context-menu behavior.
     pub fn move_pane_to_tab(
         &mut self,
         pane: PaneId,
         target: MoveTarget,
     ) -> Result<PaneMoveResult, PaneMoveError> {
-        let (wsi, src) = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .find_map(|(wi, ws)| {
-                ws.tabs
-                    .iter()
-                    .position(|tab| tab.layout.leaves().contains(&pane))
-                    .map(|ti| (wi, ti))
-            })
+        let (src_ws, src) = self
+            .pane_location(pane)
             .ok_or(PaneMoveError::PaneNotFound)?;
-
-        if !self.workspaces[wsi].tabs[src].is_renameable() {
+        if !self.workspaces[src_ws].tabs[src].is_renameable() {
             return Err(PaneMoveError::SourceNotPaneTab);
         }
-        // Tab of the anchor pane for `NextTo`, resolved before anything changes.
-        let mut anchor_tab = 0;
-        match target {
-            MoveTarget::Tab(ti) => {
-                let tabs = &self.workspaces[wsi].tabs;
-                if ti >= tabs.len() {
-                    return Err(PaneMoveError::TargetOutOfRange);
-                }
-                if ti == src {
-                    return Err(PaneMoveError::SameTab);
-                }
-                if !tabs[ti].is_renameable() {
-                    return Err(PaneMoveError::TargetNotPaneTab);
-                }
+        // Destination workspace, its tab (`None` = a new one), and the pane to
+        // split there (`None` = that tab's focused pane).
+        let (dst_ws, tab, beside) = match target {
+            MoveTarget::Tab(ti) => (src_ws, Some(ti), None),
+            MoveTarget::NewTab => (src_ws, None, None),
+            MoveTarget::Workspace { id, tab } => {
+                let index = self
+                    .workspaces
+                    .iter()
+                    .position(|workspace| workspace.id == id)
+                    .ok_or(PaneMoveError::WorkspaceNotFound)?;
+                (index, tab, None)
             }
-            MoveTarget::NewTab => {
-                let source_is_lone_tab = self.workspaces[wsi].tabs.len() == 1
-                    && self.workspaces[wsi].tabs[src].layout.len() == 1;
-                if source_is_lone_tab {
-                    return Err(PaneMoveError::NoChange);
-                }
-            }
-            MoveTarget::NextTo { pane: anchor, .. } => {
+            MoveTarget::NextTo { pane: anchor, axis } => {
                 if anchor == pane {
                     return Err(PaneMoveError::SamePane);
                 }
-                anchor_tab = self.workspaces[wsi]
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.is_renameable() && tab.layout.contains(anchor))
+                let (index, ti) = self
+                    .pane_location(anchor)
+                    .filter(|&(wi, ti)| self.workspaces[wi].tabs[ti].is_renameable())
                     .ok_or(PaneMoveError::TargetPaneNotFound)?;
+                (index, Some(ti), Some((anchor, axis)))
+            }
+        };
+        let same_ws = dst_ws == src_ws;
+        if !same_ws && self.workspace_delete_pending(dst_ws) {
+            return Err(PaneMoveError::WorkspaceDeleting);
+        }
+        match tab {
+            Some(ti) => {
+                let destination = self.workspaces[dst_ws]
+                    .tabs
+                    .get(ti)
+                    .ok_or(PaneMoveError::TargetOutOfRange)?;
+                if beside.is_none() && same_ws && ti == src {
+                    return Err(PaneMoveError::SameTab);
+                }
+                if !destination.is_renameable() {
+                    return Err(PaneMoveError::TargetNotPaneTab);
+                }
+            }
+            None => {
+                let source = &self.workspaces[src_ws];
+                if same_ws && source.tabs.len() == 1 && source.tabs[src].layout.len() == 1 {
+                    return Err(PaneMoveError::NoChange);
+                }
             }
         }
 
         // Detach only after every fallible check has passed. The pane remains in
         // `App.panes`; only its layout-tree parent changes.
-        let emptied = self.workspaces[wsi].tabs[src].layout.remove(pane);
-        let final_tab = match target {
-            MoveTarget::Tab(mut ti) => {
-                if emptied {
-                    self.workspaces[wsi].tabs.remove(src);
-                    if src < ti {
-                        ti -= 1;
-                    }
-                }
-                self.workspaces[wsi].tabs[ti]
-                    .layout
-                    .split_focused(Axis::Col, pane);
-                ti
+        let previous_focus = self.layout().focus;
+        let source_id = self.workspaces[src_ws].id.clone();
+        let source = &mut self.workspaces[src_ws];
+        let emptied_tab = source.tabs[src].layout.remove(pane).then(|| {
+            let emptied = source.tabs.remove(src);
+            // Keep the source workspace on the tab it was showing.
+            if source.active_tab > src || source.active_tab == source.tabs.len() {
+                source.active_tab = source.active_tab.saturating_sub(1);
             }
-            MoveTarget::NewTab => {
-                if emptied {
-                    self.workspaces[wsi].tabs.remove(src);
-                }
-                self.workspaces[wsi]
-                    .tabs
-                    .push(Tab::panes(TileLayout::new(pane)));
-                self.workspaces[wsi].tabs.len() - 1
-            }
-            MoveTarget::NextTo { pane: anchor, axis } => {
-                // The anchor stays in its tab, so only a different source tab can
-                // have emptied; removing it shifts later tabs down by one.
-                let mut ti = anchor_tab;
-                if emptied {
-                    self.workspaces[wsi].tabs.remove(src);
-                    if src < ti {
-                        ti -= 1;
-                    }
-                }
-                let layout = &mut self.workspaces[wsi].tabs[ti].layout;
-                layout.focus = anchor;
+            emptied
+        });
+        let destination = &mut self.workspaces[dst_ws];
+        let final_tab = match tab {
+            Some(ti) => {
+                // Removing an earlier tab of this workspace shifts later ones down.
+                let shifted = same_ws && emptied_tab.is_some() && src < ti;
+                let ti = ti - usize::from(shifted);
+                let layout = &mut destination.tabs[ti].layout;
+                let axis = beside.map_or(Axis::Col, |(anchor, axis)| {
+                    layout.focus = anchor;
+                    axis
+                });
                 layout.split_focused(axis, pane);
                 ti
             }
+            None => {
+                // A pane that was alone in its tab brings that tab along, so its
+                // name and public ID survive.
+                let tab = emptied_tab.unwrap_or_else(|| Tab::panes(TileLayout::new(pane)));
+                destination.tabs.push(tab);
+                destination.tabs.len() - 1
+            }
         };
-
-        self.active_ws = wsi;
-        self.workspaces[wsi].active_tab = final_tab;
-        self.workspaces[wsi].tabs[final_tab].layout.focus = pane;
+        destination.active_tab = final_tab;
+        let destination_id = destination.id.clone();
+        self.active_ws = dst_ws;
+        if previous_focus != pane {
+            Self::push_focus_history(&mut self.focus_history_back, previous_focus);
+            self.focus_history_forward.clear();
+        }
         self.zoomed = false;
         self.cancel_pane_search();
         self.scroll_pane = None;
         self.session_dirty = true;
+        if self.workspaces[src_ws].tabs.is_empty() {
+            // Emptied by a move, not closed by the user, so opening its folder
+            // later may create it again. This also shifts `active_ws` if needed.
+            self.remove_empty_workspace(src_ws, false);
+        }
+        if !same_ws {
+            self.retarget_moved_agent(pane, &source_id, &destination_id);
+        }
+        let workspace = self.active_ws;
         self.emit_event(
             "pane.moved",
             serde_json::json!({
                 "pane": pane.0.to_string(),
-                "workspace": wsi.to_string(),
+                "workspace": workspace.to_string(),
                 "tab": (final_tab + 1).to_string(),
             }),
         );
         Ok(PaneMoveResult {
-            workspace: wsi,
+            workspace,
             tab: final_tab,
         })
     }
@@ -8928,7 +8982,7 @@ impl App {
             m.tab_rects
                 .iter()
                 .find(|(_, r)| in_rect(r))
-                .map(|(tg, _)| *tg)
+                .map(|(tg, _)| tg.clone())
         });
         if let Some(tg) = tab_hit {
             if let Some(pane) = self.pane_menu.as_ref().map(|m| m.pane) {
@@ -9182,7 +9236,9 @@ impl App {
             KeyCode::Enter => {
                 let choice = self.pane_menu.as_ref().and_then(|menu| {
                     if let Some(index) = menu.move_selected {
-                        menu.move_targets.get(index).map(|(target, _)| *target)
+                        menu.move_targets
+                            .get(index)
+                            .map(|(target, _)| target.clone())
                     } else {
                         let (col, row) = self.hover?;
                         menu.tab_rects
@@ -9193,7 +9249,7 @@ impl App {
                                     && row >= rect.y
                                     && row < rect.bottom()
                             })
-                            .map(|(target, _)| *target)
+                            .map(|(target, _)| target.clone())
                     }
                 });
                 if let Some(target) = choice {
@@ -11077,39 +11133,40 @@ impl App {
     }
 
     fn close_active_ws(&mut self) {
-        let workspace_index = self.active_ws;
-        let mut removed = false;
         if self.active_ws < self.workspaces.len() {
-            let closed_workspace_id = self.workspaces[self.active_ws].id.clone();
-            let closed_root = self.workspaces[self.active_ws].cwd.clone();
-            if self.workspaces.len() > 1 {
-                self.fail_pending_files_api_for_root(
-                    &closed_root,
-                    "workspace closed while FILES was loading",
-                );
-                self.fail_pending_diff_api_for_root(
-                    &closed_root,
-                    "workspace closed while DIFF was refreshing",
-                );
-            }
-            self.clear_workspace_transients(&closed_workspace_id);
-            self.workspaces.remove(self.active_ws);
+            self.remove_empty_workspace(self.active_ws, true);
+        }
+    }
+
+    /// Drop a workspace whose last tab is gone. `suppress_reopen` records that
+    /// the user closed it, so launching from its folder does not reopen it.
+    fn remove_empty_workspace(&mut self, index: usize, suppress_reopen: bool) {
+        let closed_workspace_id = self.workspaces[index].id.clone();
+        let closed_root = self.workspaces[index].cwd.clone();
+        if self.workspaces.len() > 1 {
+            self.fail_pending_files_api_for_root(
+                &closed_root,
+                "workspace closed while FILES was loading",
+            );
+            self.fail_pending_diff_api_for_root(
+                &closed_root,
+                "workspace closed while DIFF was refreshing",
+            );
+        }
+        self.clear_workspace_transients(&closed_workspace_id);
+        self.workspaces.remove(index);
+        if suppress_reopen {
             self.remember_closed_workspace_path(closed_root);
-            removed = true;
         }
-        if removed {
-            self.repair_active_workspace_after_removal(workspace_index);
-            self.emit_event(
-                "workspace.closed",
-                serde_json::json!({"workspace": workspace_index.to_string()}),
-            );
-            crate::logging::event(
-                crate::logging::EventKind::WorkspaceClose,
-                &[crate::logging::Field::WorkspaceIndex(
-                    workspace_index as u64,
-                )],
-            );
-        }
+        self.repair_active_workspace_after_removal(index);
+        self.emit_event(
+            "workspace.closed",
+            serde_json::json!({"workspace": index.to_string()}),
+        );
+        crate::logging::event(
+            crate::logging::EventKind::WorkspaceClose,
+            &[crate::logging::Field::WorkspaceIndex(index as u64)],
+        );
     }
 
     /// Keep the client usable after its final project closes by immediately
@@ -21456,24 +21513,299 @@ fi
             Err(PaneMoveError::SamePane)
         );
         let before = app.ws().tabs[1].layout.leaves();
-        app.create_workspace_at(std::env::temp_dir());
-        let other = app.layout().focus;
         assert_eq!(
             app.move_pane_to_tab(
                 a,
                 MoveTarget::NextTo {
-                    pane: other,
+                    pane: PaneId(u32::MAX),
                     axis: Axis::Col
                 }
             ),
-            Err(PaneMoveError::TargetPaneNotFound),
-            "a pane only moves within its own workspace"
+            Err(PaneMoveError::TargetPaneNotFound)
         );
         assert_eq!(
             app.workspaces[0].tabs[1].layout.leaves(),
             before,
             "failure is atomic"
         );
+    }
+
+    /// An app whose workspaces hold one tab per entry of `tabs`, each with one
+    /// pane, plus those panes grouped by workspace.
+    fn app_with_workspaces(tabs: &[usize]) -> (App, Vec<Vec<PaneId>>) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let mut panes = Vec::new();
+        for (index, count) in tabs.iter().enumerate() {
+            if index > 0 {
+                let root = crate::persist::config_dir().join(format!("project-{index}"));
+                std::fs::create_dir_all(&root).unwrap();
+                assert!(app.create_workspace_at(root));
+            }
+            let mut own = vec![app.layout().focus];
+            for _ in 1..*count {
+                app.run_cmd(crate::app::keys::Cmd::NewTab);
+                own.push(app.layout().focus);
+            }
+            panes.push(own);
+        }
+        (app, panes)
+    }
+
+    #[test]
+    fn moving_a_pane_to_another_workspace_keeps_the_source_view_and_the_process() {
+        let _env = crate::persist::test_env("pane-move-workspace");
+        let (mut app, panes) = app_with_workspaces(&[3, 1]);
+        let moved = panes[0][0];
+        let runtime = app.panes[&moved].terminal_runtime().unwrap().terminal_id;
+        let cwd = app.panes[&moved].cwd.clone();
+        app.workspaces[0].tabs[0].name = Some("server".into());
+        let tab_id = app.workspaces[0].tabs[0].id.clone();
+        // The source shows its last tab, which the removed first tab shifts.
+        app.workspaces[0].active_tab = 2;
+        app.active_ws = 1;
+        let destination = app.workspaces[1].id.clone();
+
+        let result = app
+            .move_pane_to_tab(
+                moved,
+                MoveTarget::Workspace {
+                    id: destination.clone(),
+                    tab: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!((result.workspace, result.tab), (1, 1));
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.workspaces[0].tabs.len(), 2);
+        assert_eq!(app.workspaces[0].active_tab, 1);
+        assert_eq!(
+            app.workspaces[0].tabs[1].layout.focus, panes[0][2],
+            "the source workspace still shows the same tab"
+        );
+        let tab = &app.workspaces[1].tabs[1];
+        assert_eq!(tab.layout.leaves(), vec![moved]);
+        assert_eq!(tab.name.as_deref(), Some("server"), "the tab name travels");
+        assert_eq!(tab.id, tab_id, "and so does its public ID");
+        assert_eq!((app.active_ws, app.layout().focus), (1, moved));
+        assert_eq!(
+            app.panes[&moved].terminal_runtime().unwrap().terminal_id,
+            runtime,
+            "the process was not restarted"
+        );
+        assert_eq!(app.panes[&moved].cwd, cwd);
+
+        // Focus history leads back to the pane the user was on.
+        app.focus_history_back();
+        assert_eq!(app.layout().focus, panes[1][0]);
+
+        // Beside a pane and into an existing tab, back in the first workspace.
+        let result = app
+            .move_pane_to_tab(
+                moved,
+                MoveTarget::NextTo {
+                    pane: panes[0][1],
+                    axis: Axis::Row,
+                },
+            )
+            .unwrap();
+        assert_eq!((result.workspace, result.tab), (0, 0));
+        assert_eq!(
+            app.workspaces[0].tabs[0].layout.leaves(),
+            vec![panes[0][1], moved]
+        );
+        let result = app
+            .move_pane_to_tab(
+                moved,
+                MoveTarget::Workspace {
+                    id: destination,
+                    tab: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!((result.workspace, result.tab), (1, 0));
+        assert_eq!(
+            app.workspaces[1].tabs[0].layout.leaves(),
+            vec![panes[1][0], moved]
+        );
+        assert_eq!(app.workspaces[0].tabs[0].layout.leaves(), vec![panes[0][1]]);
+    }
+
+    #[test]
+    fn moving_the_last_pane_out_closes_its_workspace() {
+        let _env = crate::persist::test_env("pane-move-last");
+        // The emptied workspace is before, then after, the destination.
+        for (source, destination, expected) in [(0, 2, 1), (2, 0, 0)] {
+            let (mut app, panes) = app_with_workspaces(&[1, 1, 1]);
+            let moved = panes[source][0];
+            let root = app.workspaces[source].cwd.clone();
+            let floor = crate::ipc::api::current_sequence(&app.events);
+            let target = app.workspaces[destination].id.clone();
+            let kept = app.workspaces[1].id.clone();
+
+            let result = app
+                .move_pane_to_tab(
+                    moved,
+                    MoveTarget::Workspace {
+                        id: target.clone(),
+                        tab: None,
+                    },
+                )
+                .unwrap();
+
+            assert_eq!((result.workspace, result.tab), (expected, 1));
+            assert_eq!(app.workspaces.len(), 2);
+            assert!(app.workspaces.iter().any(|ws| ws.id == kept));
+            assert_eq!(app.workspaces[expected].id, target);
+            assert_eq!((app.active_ws, app.layout().focus), (expected, moved));
+            assert!(app.panes.contains_key(&moved));
+            assert!(
+                !app.automatic_workspace_open_is_suppressed(&root),
+                "a move is not a request to keep the folder closed"
+            );
+            let events = crate::ipc::api::replayed_events_after(&app.events, floor)
+                .into_iter()
+                .filter(|event| {
+                    event["event"] == "workspace.closed" || event["event"] == "pane.moved"
+                })
+                .map(|event| (event["event"].clone(), event["data"].clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                events,
+                vec![
+                    (
+                        "workspace.closed".into(),
+                        serde_json::json!({"workspace": source.to_string()})
+                    ),
+                    (
+                        "pane.moved".into(),
+                        serde_json::json!({
+                            "pane": moved.0.to_string(),
+                            "workspace": expected.to_string(),
+                            "tab": "2",
+                        })
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_workspace_left_with_a_dashboard_stays_open() {
+        let _env = crate::persist::test_env("pane-move-dashboard");
+        let (mut app, panes) = app_with_workspaces(&[1, 1]);
+        app.open_mission_control(0);
+        let (source, target) = (app.workspaces[0].id.clone(), app.workspaces[1].id.clone());
+
+        let result = app
+            .move_pane_to_tab(
+                panes[0][0],
+                MoveTarget::Workspace {
+                    id: target,
+                    tab: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!((result.workspace, result.tab), (1, 1));
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.workspaces[0].id, source);
+        assert_eq!(app.workspaces[0].tabs.len(), 1);
+        assert_eq!(app.workspaces[0].active_tab, 0);
+        assert!(!app.workspaces[0].tabs[0].is_renameable());
+    }
+
+    #[test]
+    fn a_workspace_move_is_refused_before_anything_changes() {
+        let _env = crate::persist::test_env("pane-move-workspace-refused");
+        let (mut app, panes) = app_with_workspaces(&[1, 1]);
+        let pane = panes[0][0];
+        app.open_mission_control(1);
+        let id = app.workspaces[1].id.clone();
+        let target = |id: &str, tab| MoveTarget::Workspace { id: id.into(), tab };
+        for (target, error) in [
+            (target("gone", None), PaneMoveError::WorkspaceNotFound),
+            (target(&id, Some(1)), PaneMoveError::TargetNotPaneTab),
+            (target(&id, Some(9)), PaneMoveError::TargetOutOfRange),
+            (target(&app.workspaces[0].id, None), PaneMoveError::NoChange),
+        ] {
+            assert_eq!(app.move_pane_to_tab(pane, target), Err(error));
+            assert_eq!(app.workspaces[0].tabs[0].layout.leaves(), vec![pane]);
+        }
+
+        let identity = crate::platform::directory_identity(&app.workspaces[1].cwd).unwrap();
+        app.worktree_deletes_inflight.insert(
+            "remove".into(),
+            PendingWorktreeDelete::capture(app.workspaces[1].cwd.clone(), identity).unwrap(),
+        );
+        assert_eq!(
+            app.move_pane_to_tab(pane, target(&id, None)),
+            Err(PaneMoveError::WorkspaceDeleting)
+        );
+        app.active_ws = 0;
+        assert!(
+            app.pane_move_targets(pane).is_empty(),
+            "a workspace being deleted is not offered"
+        );
+        assert_eq!(app.workspaces.len(), 2);
+    }
+
+    /// The menu keeps working when workspaces change while it is open.
+    #[test]
+    fn move_menu_sends_a_pane_to_the_workspace_it_names() {
+        let _env = crate::persist::test_env("pane-move-workspace-menu");
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let (mut app, panes) = app_with_workspaces(&[1, 1, 1]);
+        let pane = panes[0][0];
+        app.active_ws = 0;
+        app.workspaces[1].name = "api".into();
+        app.workspaces[2].name = "web".into();
+        let web = app.workspaces[2].id.clone();
+        let labels = |app: &App| {
+            app.pane_move_targets(pane)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&app), ["New Tab in api", "New Tab in web"]);
+        app.workspaces[2].name = "api".into();
+        let folder = crate::persist::config_dir();
+        let folder = folder.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            labels(&app),
+            [
+                format!("New Tab in api ({folder})"),
+                format!("New Tab in api ({folder})")
+            ],
+            "equal names show their parent folder"
+        );
+        app.workspaces[2].name = "web".into();
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        app.open_pane_menu(pane, 6, 6);
+        app.pane_menu.as_mut().unwrap().move_open = true;
+        app.hover = None;
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let row = app
+            .pane_menu
+            .as_ref()
+            .unwrap()
+            .tab_rects
+            .iter()
+            .find(|(target, _)| matches!(target, MoveTarget::Workspace { id, .. } if *id == web))
+            .map(|(_, rect)| *rect)
+            .expect("the other workspace is listed");
+        // `api` closes while the menu is open, so `web` is now at its index.
+        app.close_workspace(1);
+        app.pane_menu_click(row.x + 1, row.y);
+
+        assert!(app.pane_menu.is_none());
+        assert_eq!(app.workspaces.len(), 1, "the emptied source closed");
+        assert_eq!(app.ws().id, web);
+        assert_eq!(app.layout().leaves(), vec![pane]);
     }
 
     #[test]
