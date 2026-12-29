@@ -451,6 +451,11 @@ cargo test --locked
 cargo build --release --locked
 ```
 
+Keep unit tests out of large source files. A file declares
+`#[cfg(test)] mod tests;` and its tests live beside it, for example
+`src/detect/tests.rs` for `src/detect.rs`. Split a test module that grows past a
+few thousand lines into topic files the way `src/app/tests/` is split.
+
 Run formatting after Rust edits. Before final handoff, run focused regression
 tests plus the broad checks proportionate to risk. Platform, PTY, IPC, rendering,
 and lifecycle changes also need a real debug-client/server test in an isolated
