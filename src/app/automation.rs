@@ -506,8 +506,8 @@ impl App {
             .and_then(|pane| pane.terminal_runtime())
             .map(|runtime| runtime.terminal_id);
         // Right after a restart the saved route names a terminal that is gone, so
-        // the conversation identifies the agent, unless a pane still in `from`
-        // has the same one.
+        // the conversation identifies the agent, unless another pane has the same
+        // one: its prompts could then reach the wrong pane.
         let conversation = self
             .automation
             .automations
@@ -523,10 +523,9 @@ impl App {
             .find(|identity| {
                 identity.workspace_id == from
                     && self.pane_owns_conversation(pane, identity)
-                    && !self
-                        .panes
-                        .keys()
-                        .any(|other| self.pane_matches_durable_identity(*other, identity))
+                    && !self.panes.keys().any(|other| {
+                        *other != pane && self.pane_owns_conversation(*other, identity)
+                    })
             })
             .cloned();
         let now = crate::automation::unix_now();
@@ -2414,20 +2413,31 @@ mod tests {
 
     #[test]
     fn schedules_follow_a_restored_pane_moved_before_its_terminal_starts() {
-        for duplicate in [false, true] {
+        // Another pane with the same conversation, in either workspace, makes the
+        // moved agent ambiguous.
+        for duplicate in [None, Some("source"), Some("destination")] {
             let _env = crate::persist::test_env("automation-pane-move-restored");
             let (tx, rx) = std::sync::mpsc::channel();
             let mut app = App::new(80, 24, tx).unwrap();
             let (pane, input) = durable_active_agent_input(&mut app, crate::ui::theme::State::Idle);
             let source = app.workspaces[0].id.clone();
             let definition = app.automation.create(input, None, 10).unwrap();
-            if duplicate {
-                // Another pane here has the same conversation, so it is ambiguous.
-                app.split(Axis::Col);
+            let run = app
+                .automation
+                .request_run(&definition.id, None, 20)
+                .unwrap();
+            let copy_conversation = |app: &mut App| {
                 let other = app.layout().focus;
+                assert_ne!(other, pane);
                 app.panes.get_mut(&other).unwrap().cwd = app.panes[&pane].cwd.clone();
                 let session = app.status[&pane].agent_session.clone();
                 app.status.get_mut(&other).unwrap().agent_session = session;
+                other
+            };
+            let mut other = None;
+            if duplicate == Some("source") {
+                app.split(Axis::Col);
+                other = Some(copy_conversation(&mut app));
             }
             // A restart: the pane is back, but the saved terminal is gone and the
             // new one has not been announced.
@@ -2448,6 +2458,9 @@ mod tests {
             std::fs::create_dir_all(&root).unwrap();
             assert!(app.create_workspace_at(root));
             let destination = app.ws().id.clone();
+            if duplicate == Some("destination") {
+                other = Some(copy_conversation(&mut app));
+            }
             app.move_pane_to_tab(
                 pane,
                 crate::app::MoveTarget::Workspace {
@@ -2460,8 +2473,20 @@ mod tests {
                 let moved = app.automation.automation(&definition.id).unwrap();
                 moved.task.workspace_id.clone()
             };
-            if duplicate {
-                assert_eq!(workspace(&app), source);
+            if let Some(other) = other {
+                assert_eq!(workspace(&app), source, "{duplicate:?}");
+                if duplicate == Some("destination") {
+                    // It is ready first, and must not receive the waiting prompt.
+                    app.proc_commands.insert(other, vec!["codex".into()]);
+                    app.reconcile_durable_active_targets(Some(other));
+                    let run = app.automation.run(&run.id).unwrap();
+                    assert_eq!(run.status, RunStatus::Pending);
+                    assert!(matches!(
+                        run.target,
+                        crate::automation::AutomationTarget::ActiveAgent { pane_id, .. }
+                            if pane_id == pane.0
+                    ));
+                }
                 continue;
             }
             assert_eq!(workspace(&app), destination);
