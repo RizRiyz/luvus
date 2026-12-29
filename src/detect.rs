@@ -45,6 +45,7 @@ struct AgentIdent {
     /// argv. Cleared when a manifest replaces the agent's identity.
     argv_script: Option<crate::agent::types::ArgvScript>,
     interpreter_packages: Vec<String>,
+    interpreter_scripts: Vec<String>,
     overlap_priority: u8,
 }
 
@@ -79,6 +80,12 @@ fn builtin_agents() -> Vec<AgentIdent> {
             interpreter_packages: agent
                 .identity
                 .interpreter_packages
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+            interpreter_scripts: agent
+                .identity
+                .interpreter_scripts
                 .iter()
                 .map(|value| value.to_string())
                 .collect(),
@@ -180,6 +187,8 @@ enum Cond {
     /// contains one of these substrings. A live menu footer can sit directly
     /// above a model-status row.
     LastTwoLines(Vec<String>),
+    /// A line in the region has a shape that substrings cannot express.
+    AnyLine(fn(&str) -> bool),
 }
 
 impl Cond {
@@ -211,6 +220,7 @@ impl Cond {
                 .filter(|line| !line.trim().is_empty())
                 .take(2)
                 .any(|line| subs.iter().any(|s| line.contains(s))),
+            Cond::AnyLine(matches) => low.lines().any(matches),
         }
     }
 }
@@ -432,6 +442,8 @@ pub(crate) fn screen_uses_non_empty_rows(
         || manifests.process_has_agent(running, "devin")
         || known_agent.eq_ignore_ascii_case("antigravity")
         || manifests.process_has_agent(running, "antigravity")
+        || known_agent.eq_ignore_ascii_case("command-code")
+        || manifests.process_has_agent(running, "command-code")
 }
 
 /// Probe a blank bottom window for Arc Studio's full live banner only while
@@ -541,6 +553,39 @@ fn builtin_rules() -> Vec<Rule> {
             105,
             Region::Screen,
             vec![any(&["ctrl+c to stop"])],
+        ),
+        // Command Code starts every answer with `⠶` and never animates a braille
+        // cell, so the generic spinner rule would read an old answer as work.
+        // `✻ Worked for Ns` is printed only when no turn is running, but not for
+        // a turn under a second or a resumed session.
+        per(
+            "command-code",
+            State::Idle,
+            115,
+            Region::Screen,
+            vec![
+                any(&["⠶ ", "✻ worked for"]),
+                Cond::Not(vec!["esc to interrupt".to_string()]),
+            ],
+        ),
+        // Its running turn has a status line of its own, which drops the
+        // interrupt hint under 72 columns.
+        per(
+            "command-code",
+            State::Working,
+            116,
+            Region::Screen,
+            vec![Cond::AnyLine(crate::agent::command_code::is_busy_line)],
+        ),
+        per(
+            "command-code",
+            State::Blocked,
+            310,
+            Region::Screen,
+            vec![
+                Cond::LastTwoLines(vec!["enter select".to_string()]),
+                Cond::LastTwoLines(vec!["to bypass all permissions".to_string()]),
+            ],
         ),
         // OMP publishes its state in the OSC title as `π <state> label`.
         // Current builds use `:` while working, `!` for attention, and `>` for
@@ -1059,6 +1104,7 @@ impl ManifestFile {
                     binary_matcher: None,
                     argv_script: None,
                     interpreter_packages: Vec::new(),
+                    interpreter_scripts: Vec::new(),
                     overlap_priority: 0,
                 });
                 agents.last_mut().expect("just pushed")
@@ -1070,6 +1116,7 @@ impl ManifestFile {
             entry.binary_matcher = None;
             entry.argv_script = None;
             entry.interpreter_packages.clear();
+            entry.interpreter_scripts.clear();
         }
         entry.distinct.extend(lc(&id.distinct));
         entry.ambiguous.extend(lc(&id.ambiguous));
@@ -1541,7 +1588,7 @@ impl Manifests {
         // later counts -- `cargo test --example amp` must not resolve to amp.
         if is_interpreter(first) {
             if let Some(i) = interpreter_script_slot(rest) {
-                if let Some(name) = self.match_interpreter_script(&rest[i]) {
+                if let Some(name) = self.match_interpreter_script(first, i, &rest[i]) {
                     return Some(name);
                 }
             }
@@ -1572,7 +1619,11 @@ impl Manifests {
             if is_interpreter(binary_name(&first_low)) {
                 if let Some(i) = interpreter_script_slot(rest) {
                     let t_low = rest[i].to_lowercase();
-                    if self.match_interpreter_script(&t_low).as_deref() == Some(agent) {
+                    if self
+                        .match_interpreter_script(binary_name(&first_low), i, &t_low)
+                        .as_deref()
+                        == Some(agent)
+                    {
                         return Some(rest[(i + 1)..].iter().map(|s| s.to_string()).collect());
                     }
                 }
@@ -1657,7 +1708,7 @@ impl Manifests {
     /// Scoped package identity is checked before the basename because OMP and
     /// Pi intentionally ship the same `pi-coding-agent` package name under
     /// different owners.
-    fn match_interpreter_script(&self, token: &str) -> Option<String> {
+    fn match_interpreter_script(&self, runtime: &str, slot: usize, token: &str) -> Option<String> {
         let normalized = token.to_lowercase().replace('\\', "/");
         let segments: Vec<&str> = normalized.split('/').collect();
         let script = strip_script_extension(segments.last().copied()?);
@@ -1694,6 +1745,21 @@ impl Manifests {
                 let (_, basename) = package.as_ref()?;
                 self.best_agent(|agent| agent.distinct.iter().any(|pattern| pattern == basename))
                     .map(|agent| agent.name.clone())
+            })
+            .or_else(|| {
+                (slot == 0
+                    && normalized.contains('/')
+                    && matches!(runtime, "node" | "nodejs" | "bun"))
+                .then(|| {
+                    self.best_agent(|agent| {
+                        agent
+                            .interpreter_scripts
+                            .iter()
+                            .any(|pattern| pattern == segments.last().unwrap_or(&""))
+                    })
+                })
+                .flatten()
+                .map(|agent| agent.name.clone())
             })
     }
 
