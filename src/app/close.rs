@@ -1,5 +1,13 @@
 use super::*;
 
+pub(super) const PTY_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) struct PendingPtyExit {
+    io_closed: bool,
+    status: Option<PtyExitStatus>,
+    pub(super) deadline: Instant,
+}
+
 impl App {
     /// Wait briefly for both OS child status and drained PTY output, regardless
     /// of which notification arrives first. The existing runtime deadline wakes

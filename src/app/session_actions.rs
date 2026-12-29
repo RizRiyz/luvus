@@ -1,5 +1,22 @@
 use super::*;
 
+/// Right-click context menu on a named-session row (sessions switcher).
+pub struct SessionMenu {
+    pub name: String,
+    pub anchor: (u16, u16),
+    pub actions: Vec<SessionMenuItem>,
+    pub items: Vec<(SessionMenuItem, Rect)>,
+    /// Keyboard-selected rendered item. Mouse-opened menus start without one.
+    pub selected: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionMenuItem {
+    Start,
+    Stop,
+    Delete,
+}
+
 impl App {
     pub fn open_session_menu(
         &mut self,

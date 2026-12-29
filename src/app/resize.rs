@@ -1,5 +1,22 @@
 use super::*;
 
+/// An in-progress pane-divider resize drag (docs/27, RESIZE-2): the split node
+/// being dragged, addressed by its path in the layout tree.
+pub struct ResizeDrag {
+    pub path: Vec<bool>,
+    pub axis: Axis,
+}
+
+/// Cells of slack around a divider that still count as grabbing it. The gap
+/// between panes puts the two visible border lines ~2 cells apart, so a ±2 zone
+/// makes the seam comfortably grabbable without stealing clicks from content.
+pub(super) const RESIZE_GRAB_TOL: u16 = 2;
+
+/// Rows a dock keeps no matter how far its divider is dragged: enough for the
+/// header plus one line of content, so a dock can be made small but never
+/// squeezed into nothing the user then cannot grab back.
+pub(crate) const MIN_DOCK_HEIGHT: u16 = 3;
+
 impl App {
     // ── pane resize (docs/27) ───────────────────────────────────────────────
 

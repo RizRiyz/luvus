@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const FOCUS_HISTORY_LIMIT: usize = 64;
+
 impl App {
     /// Focus a pane anywhere (used when clicking an agent in the global list).
     /// The node a pane lives in, or `None` if the pane is already gone. Used to

@@ -1,5 +1,154 @@
 use super::*;
 
+/// A right-click context menu **inside a pane**: split or close it. Opened by
+/// right-clicking anywhere in a pane's area.
+pub struct PaneMenu {
+    /// The right-clicked pane the actions target.
+    pub pane: PaneId,
+    /// Click point, or the pane center when `center_on_anchor` is set.
+    pub anchor: (u16, u16),
+    /// Keyboard opens center the popup on `anchor`. A pointer menu uses it as
+    /// the top-left, clamped with the rest of the popup.
+    pub center_on_anchor: bool,
+    /// Each visible item + its clickable rect, filled in by the renderer.
+    pub items: Vec<(PaneMenuItem, Rect)>,
+    /// Keyboard-selected rendered item. Mouse-opened menus start without one.
+    pub selected: Option<usize>,
+    /// Keyboard-selected row in the move-to-tab submenu.
+    pub move_selected: Option<usize>,
+    /// Module actions offered here, snapshotted when the menu opened (docs/13 §3.8).
+    pub module_actions: Vec<ModuleMenuAction>,
+    /// "Move to tab" destinations (target + label), snapshotted at open. The
+    /// submenu lists these when the "Move to tab" row is hovered.
+    pub move_targets: Vec<(MoveTarget, String)>,
+    /// Whether the move-to-tab submenu is showing (sticky: set while hovering the
+    /// "Move to tab" row or the submenu itself, so the border gap doesn't flicker
+    /// it off). Driven by the renderer from `App.hover`.
+    pub move_open: bool,
+    /// Submenu row rects (target + rect), filled by the renderer for hit-testing.
+    pub tab_rects: Vec<(MoveTarget, Rect)>,
+    /// What was under the right-click, if anything (docs/58). Snapshotted with the
+    /// rest of the menu because the pane keeps printing while it is open, so
+    /// re-reading the grid on click could open a different target than the one the
+    /// row was drawn for.
+    pub link: Option<LinkTarget>,
+    /// Whether this pane runs a fork-capable agent, snapshotted at open. Gates
+    /// whether the "Fork to new pane" row is shown (docs/23).
+    pub can_fork: bool,
+    /// Whether the pane has a sibling split that can be transposed.
+    pub can_transpose: bool,
+    /// Exact tracked file + derived-preview kind snapshotted at menu open.
+    /// Already-rendered previews and untracked shell/editor panes leave this empty.
+    pub document_preview: Option<(PathBuf, crate::files::preview::PreviewKind)>,
+}
+
+/// Where "Move Pane" sends the pane: an existing tab of its workspace (by index),
+/// a fresh one there, beside (`Axis::Col`) or below (`Axis::Row`) another pane in
+/// any workspace, or a tab of the workspace with this stable ID (`None` = a fresh
+/// tab). The ID keeps an open menu correct while workspaces are reordered.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum MoveTarget {
+    Tab(usize),
+    NewTab,
+    NextTo { pane: PaneId, axis: Axis },
+    Workspace { id: String, tab: Option<usize> },
+}
+
+/// Why an existing pane could not be re-parented to another tab. Indices in
+/// [`MoveTarget`] are internal (zero-based); the CLI/API translates its public
+/// one-based tab numbers before calling the mutation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaneMoveError {
+    PaneNotFound,
+    SourceNotPaneTab,
+    TargetOutOfRange,
+    SameTab,
+    TargetNotPaneTab,
+    NoChange,
+    /// The anchor pane is missing or not in a pane tab.
+    TargetPaneNotFound,
+    /// A pane cannot be placed next to itself.
+    SamePane,
+    WorkspaceNotFound,
+    /// The destination's worktree is being deleted.
+    WorkspaceDeleting,
+}
+
+/// The pane's new location after a successful move (internal zero-based indices).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PaneMoveResult {
+    pub workspace: usize,
+    pub tab: usize,
+}
+
+/// An action offered by the pane context menu. `SplitVertical` puts the new pane
+/// side by side (a vertical divider, like `v`); `SplitHorizontal` stacks it (a
+/// horizontal divider, like `s`). `Divider` is a non-interactive separator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaneMenuItem {
+    SplitVertical,
+    SplitHorizontal,
+    Transpose,
+    /// "Open Link" — open the URL that was under the right-click (docs/58). Only
+    /// offered when there actually was one, so the row is never a dead end.
+    OpenLink,
+    /// "Open File" — open the file path that was under the right-click, in luvus
+    /// rather than the OS (docs/58). Offered only for a path that exists.
+    OpenFile,
+    /// "Fork Right" / "Fork Down": branch this pane's agent session into a new
+    /// pane to the right or below, preserving the original's context (docs/23).
+    /// Shown only for fork-capable agents.
+    ForkPane,
+    ForkPaneDown,
+    /// "What's running here?" — the OS process tree for this pane (docs/07).
+    RunningCmd,
+    /// Parent row ("Move Pane"): opens a submenu of tabs to move this pane into
+    /// and other panes to place it beside or below.
+    MoveToTab,
+    /// "Rename" this pane (sets its live name, shown on the title strip).
+    RenamePane,
+    OpenMarkdownPreview,
+    OpenMermaidPreview,
+    Divider,
+    Close,
+    /// The `i`-th module action declaring `contexts = ["pane"]` (docs/13 §3.8).
+    Module(usize),
+}
+
+impl PaneMenuItem {
+    /// The built-in rows, in render order. Module actions are appended after a
+    /// divider by [`App::pane_menu_items`].
+    pub const ALL: &'static [PaneMenuItem] = &[
+        PaneMenuItem::SplitVertical,
+        PaneMenuItem::SplitHorizontal,
+        PaneMenuItem::Transpose,
+        PaneMenuItem::ForkPane,
+        PaneMenuItem::ForkPaneDown,
+        PaneMenuItem::OpenLink,
+        PaneMenuItem::OpenFile,
+        PaneMenuItem::RunningCmd,
+        PaneMenuItem::RenamePane,
+        PaneMenuItem::OpenMarkdownPreview,
+        PaneMenuItem::OpenMermaidPreview,
+        PaneMenuItem::MoveToTab,
+        PaneMenuItem::Divider,
+        PaneMenuItem::Close,
+    ];
+}
+
+/// The pane-rename modal: sets a pane's live name (the same alias `pane name` /
+/// `agent name` set), which addresses the agent and shows on the pane's title.
+/// Pre-filled with the current name. The grammar is enforced as you type.
+pub struct PaneRename {
+    pub pane: PaneId,
+    pub buffer: String,
+    /// Caret as a char index into `buffer` (see [`line_edit`]).
+    pub cursor: usize,
+}
+
+/// Cap a live pane name at the addressable-name length (`[a-z][a-z0-9_-]{0,31}`).
+pub(super) const PANE_NAME_MAX: usize = 32;
+
 impl App {
     /// The pane context-menu items: the built-ins, then any module actions
     /// declaring `contexts = ["pane"]` below a divider. "Move to tab" is dropped

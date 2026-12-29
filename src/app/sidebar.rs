@@ -1,5 +1,344 @@
 use super::*;
 
+/// Sidebar width in columns. `sidebar_width` is adjustable at runtime and in the
+/// Settings → Layout tab; these bound it. Colors come from the `Theme`, also
+/// selectable in Settings → Theme (see docs/15).
+pub const SIDEBAR_WIDTH_DEFAULT: u16 = 26;
+
+pub const SIDEBAR_WIDTH_MIN: u16 = 18;
+
+pub const SIDEBAR_WIDTH_MAX: u16 = 44;
+
+/// The most docks a single sidebar may hold (docs/29). A side that is full rejects
+/// further placements — the dock stays where it was and the user rearranges in
+/// Settings → Layout. Overflow in a loaded config is truncated to "off". (If this
+/// changes, the `sidebar_full` toast copy in `i18n` stays number-free on purpose.)
+pub const MAX_DOCKS_PER_SIDE: usize = 3;
+
+/// A relocatable sidebar section (docs/29). Built-ins are `Workspaces` and
+/// `Agents`; `Module` is reserved for extension-contributed docks (DOCK-4).
+/// Deliberately distinct from a *pane* (a terminal tile).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DockKind {
+    Workspaces,
+    Agents,
+    /// The native file tree of the active node (docs/38).
+    Files,
+    Module(String),
+}
+
+/// A built-in sidebar list that currently owns normal-mode keyboard input.
+/// Pane focus stays unchanged so Esc/q can return directly to the terminal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidebarListFocus {
+    Workspaces,
+    Agents,
+}
+
+/// One row in the AGENTS dock's keyboard projection, in rendered order.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AgentDockTarget {
+    Live(PaneId),
+    Automation(String),
+    Session(usize),
+    Elsewhere(PaneId),
+}
+
+impl DockKind {
+    /// Stable id used in `config.json` and the UHP.
+    pub fn id(&self) -> &str {
+        match self {
+            DockKind::Workspaces => "workspaces",
+            DockKind::Agents => "agents",
+            DockKind::Files => "files",
+            DockKind::Module(id) => id,
+        }
+    }
+
+    /// Parse a config/API id back into a built-in dock. Module ids resolve to
+    /// `Module(id)`; the caller validates against installed modules.
+    pub fn from_id(id: &str) -> DockKind {
+        match id {
+            "workspaces" => DockKind::Workspaces,
+            "agents" => DockKind::Agents,
+            "files" => DockKind::Files,
+            other => DockKind::Module(other.to_string()),
+        }
+    }
+}
+
+/// Which sidebar a dock lives in (docs/29).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// One row a module pushes into its dock (docs/29, DOCK-4). `dot` is an optional
+/// state name (`working`/`blocked`/`done`/`idle`) rendered as a coloured dot;
+/// `action` is a module action id invoked when the row is clicked.
+#[derive(Clone)]
+pub struct DockRow {
+    pub text: String,
+    pub dot: Option<String>,
+    /// Optional Luvus Bar tone name (`normal`/`muted`/`accent`/`success`/
+    /// `warning`/`error`) for the row text. Absent keeps the default row
+    /// colour, so every pre-existing module renders exactly as before.
+    pub tone: Option<String>,
+    /// Optional per-segment text with its own tone. When non-empty it is drawn
+    /// instead of `text`, left to right, each span in its tone (or the row's
+    /// `tone`, or the default row colour). `text` stays the plain fallback and
+    /// what a click hands to the action as `LUVUS_MODULE_ROW_TEXT`.
+    pub spans: Vec<DockSpan>,
+    /// Action id to invoke when this row is clicked.
+    pub action: Option<String>,
+    /// Opaque per-row payload handed to that action as `LUVUS_MODULE_ROW_VALUE`
+    /// — what turns a list of branches into a list of *buttons* (docs/13 §3.10).
+    pub value: Option<String>,
+    /// Extra actions offered when this row is **right-clicked** (docs/52).
+    ///
+    /// Empty — the default, and what every pre-existing module pushes — means the
+    /// row has no context menu, exactly as before. luvus cannot infer a menu for
+    /// a row it does not understand (unlike a FILES row, which is a path), so the
+    /// module declares one per row: a device row can offer "flash this board"
+    /// while a command row in the same dock offers nothing.
+    pub menu: Vec<DockRowMenuItem>,
+}
+
+/// One coloured segment of a dock row's text (see [`DockRow::spans`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DockSpan {
+    pub text: String,
+    pub tone: Option<String>,
+}
+
+/// One entry in a dock row's right-click menu (docs/52). `destructive` only
+/// tints the label — luvus does not confirm on the module's behalf.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DockRowMenuItem {
+    pub title: String,
+    /// Action id to invoke. Empty means a non-interactive divider.
+    pub action: String,
+    /// Payload for *this item*, overriding the row's `value` when present.
+    ///
+    /// The row's `value` says which thing the row is (a port, a branch); an
+    /// item's says which variant of the action to run. Without it every entry
+    /// in a menu would need its own action id — the same row-explosion the
+    /// row-level `value` exists to prevent, one level down.
+    pub value: Option<String>,
+    pub destructive: bool,
+}
+
+impl DockRowMenuItem {
+    pub fn is_divider(&self) -> bool {
+        self.action.is_empty()
+    }
+}
+
+/// A right-click context menu on a module dock row (docs/52).
+///
+/// Everything needed to run a click is **snapshotted here when the menu opens**,
+/// never re-read from `module_docks` afterwards. Module dock rows are the most
+/// volatile thing luvus renders — any `ui.dock.push` replaces the whole list, and
+/// pollers do that on a timer — so indexing back into the live rows at click time
+/// could run a *different* row's action. With `erase flash` on one of them, that
+/// is a destructive mistake, not a cosmetic one.
+pub struct DockMenu {
+    pub dock_id: String,
+    pub row_index: usize,
+    /// Top-left corner of the popup (the click point, clamped to fit on screen).
+    pub anchor: (u16, u16),
+    /// The row's menu, snapshotted at open time.
+    pub items: Vec<DockRowMenuItem>,
+    /// The row's identity at open time, replayed into the action's env.
+    pub row_text: String,
+    pub row_value: Option<String>,
+    /// Module that owns the dock, resolved at open time.
+    pub owner: Option<String>,
+    /// One clickable rect per item, filled in by the renderer.
+    pub rects: Vec<Rect>,
+}
+
+/// A module-contributed dock's cached content (title + rows). luvus owns the
+/// rendering; the module only pushes data via `ui.dock.push`.
+#[derive(Clone)]
+pub struct ModuleDock {
+    pub title: String,
+    pub rows: Vec<DockRow>,
+}
+
+/// One sidebar's live state: shown/hidden, width, and its ordered docks.
+#[derive(Clone)]
+pub struct SideState {
+    pub visible: bool,
+    pub width: u16,
+    pub docks: Vec<DockKind>,
+    /// Relative height share per mounted dock, parallel to `docks`. Empty means
+    /// an equal split. Topology changes go through [`SideState::push_dock`] /
+    /// [`SideState::remove_dock`], which keep this vector aligned by dock
+    /// identity — or clear it when it was already unusable — so a stale list
+    /// cannot be reassigned positionally. See [`SideState::dock_weights`].
+    pub weights: Vec<u16>,
+}
+
+impl SideState {
+    /// Load a sidebar. Dock ids beyond [`MAX_DOCKS_PER_SIDE`] are dropped.
+    /// Weights are kept only when they already match the mounted docks
+    /// one-for-one and every share is positive; any other list (wrong length
+    /// after the cap truncation, or a zero) is discarded so it cannot be
+    /// reassigned to different docks.
+    pub(super) fn from_config(c: &crate::config::SideConfig) -> SideState {
+        let mut docks: Vec<DockKind> = c.docks.iter().map(|s| DockKind::from_id(s)).collect();
+        // Enforce the per-side cap on load: a hand-edited or pre-cap config with
+        // more than `MAX_DOCKS_PER_SIDE` here keeps the first few; the overflow
+        // falls to "off" (unmounted, still in the registry to re-place).
+        docks.truncate(MAX_DOCKS_PER_SIDE);
+        let weights =
+            if c.dock_weights.len() == docks.len() && c.dock_weights.iter().all(|w| *w > 0) {
+                c.dock_weights.clone()
+            } else {
+                Vec::new()
+            };
+        SideState {
+            visible: c.visible,
+            width: c.width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+            docks,
+            weights,
+        }
+    }
+    pub(super) fn to_config(&self) -> crate::config::SideConfig {
+        crate::config::SideConfig {
+            visible: self.visible,
+            width: self.width,
+            docks: self.docks.iter().map(|d| d.id().to_string()).collect(),
+            dock_weights: self.weights.clone(),
+        }
+    }
+    /// Height shares for the mounted docks, always exactly `docks.len()` long.
+    ///
+    /// Anything unusable — never set, gone stale because a dock was mounted or
+    /// removed since, or containing a zero that would collapse a dock to
+    /// nothing — falls back to an equal split rather than to a broken layout.
+    pub fn dock_weights(&self) -> Vec<u16> {
+        if self.weights.len() == self.docks.len() && self.weights.iter().all(|w| *w > 0) {
+            self.weights.clone()
+        } else {
+            vec![1; self.docks.len()]
+        }
+    }
+    /// True if this sidebar should occupy screen space (shown and non-empty).
+    pub fn shown(&self) -> bool {
+        self.visible && !self.docks.is_empty()
+    }
+    /// True if `kind` is mounted in this sidebar.
+    pub fn has(&self, kind: &DockKind) -> bool {
+        self.docks.contains(kind)
+    }
+
+    /// Remove every occurrence of `kind`, dropping the weight at the same
+    /// index when the two vectors still line up. A stale or mismatched weight
+    /// list is cleared instead of being left for a later positional truncate.
+    pub fn remove_dock(&mut self, kind: &DockKind) {
+        if self.weights.len() == self.docks.len() {
+            let mut i = 0;
+            while i < self.docks.len() {
+                if self.docks[i] == *kind {
+                    self.docks.remove(i);
+                    self.weights.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            self.docks.retain(|d| d != kind);
+            self.weights.clear();
+        }
+    }
+
+    /// Append `kind`. When the existing weights already describe the mounted
+    /// docks, the new dock gets the rounded average of those shares (minimum 1)
+    /// so it opens at a fair size instead of a sliver. Empty or unusable
+    /// weights stay empty so [`SideState::dock_weights`] falls back to an even
+    /// split.
+    pub fn push_dock(&mut self, kind: DockKind) {
+        let append_weight = !self.weights.is_empty()
+            && self.weights.len() == self.docks.len()
+            && self.weights.iter().all(|w| *w > 0);
+        if append_weight {
+            let sum: u32 = self.weights.iter().map(|w| u32::from(*w)).sum();
+            let n = self.weights.len() as u32;
+            let avg = sum.saturating_add(n / 2).checked_div(n).unwrap_or(1).max(1) as u16;
+            self.weights.push(avg);
+        } else {
+            self.weights.clear();
+        }
+        self.docks.push(kind);
+    }
+}
+
+/// The left + right sidebars and their docks (docs/29).
+#[derive(Clone)]
+pub struct Sidebars {
+    pub left: SideState,
+    pub right: SideState,
+    /// Last explicit FILES placement. Unlike the mounted dock vectors, this
+    /// survives turning FILES off so the toggle can restore the user's side.
+    pub files_side: Side,
+}
+
+impl Sidebars {
+    pub fn get(&self, side: Side) -> &SideState {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
+    pub fn get_mut(&mut self, side: Side) -> &mut SideState {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        }
+    }
+    pub(crate) fn from_config(cfg: &crate::config::SidebarsConfig) -> Sidebars {
+        let left = SideState::from_config(&cfg.left);
+        let right = SideState::from_config(&cfg.right);
+        let files_side = if left.has(&DockKind::Files) {
+            Side::Left
+        } else if right.has(&DockKind::Files) {
+            Side::Right
+        } else {
+            cfg.files_side.unwrap_or(Side::Left)
+        };
+        Sidebars {
+            left,
+            right,
+            files_side,
+        }
+    }
+    pub(crate) fn to_config(&self) -> crate::config::SidebarsConfig {
+        crate::config::SidebarsConfig {
+            left: self.left.to_config(),
+            right: self.right.to_config(),
+            files_side: Some(self.files_side),
+        }
+    }
+    /// Whether `side` has a free dock slot (below `MAX_DOCKS_PER_SIDE`, docs/29).
+    pub fn has_room(&self, side: Side) -> bool {
+        self.get(side).docks.len() < MAX_DOCKS_PER_SIDE
+    }
+    /// Which side, if any, currently holds `kind`.
+    pub fn side_of(&self, kind: &DockKind) -> Option<Side> {
+        if self.left.has(kind) {
+            Some(Side::Left)
+        } else if self.right.has(kind) {
+            Some(Side::Right)
+        } else {
+            None
+        }
+    }
+}
+
 impl App {
     /// Set a sidebar's width, clamped to the supported range, and persist.
     pub fn set_side_width(&mut self, side: Side, cols: u16) {

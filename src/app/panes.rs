@@ -1,5 +1,25 @@
 use super::*;
 
+/// Why an active agent session could not be forked into a sibling pane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AgentForkError {
+    PaneNotFound,
+    SourceNotPaneTab,
+    UnsupportedAgent,
+    SessionUnknown,
+    SpawnFailed,
+}
+
+/// The live pane and location created by an agent-session fork.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AgentForkResult {
+    pub from: PaneId,
+    pub pane: PaneId,
+    pub agent: String,
+    pub workspace: usize,
+    pub tab: usize,
+}
+
 impl App {
     /// The ordered chain of directories a newly opened tab or split may start
     /// in: the first that still exists is where it lands, and the rest are

@@ -1,5 +1,23 @@
 use super::*;
 
+pub(super) const MAX_CLOSED_WORKSPACE_PATHS: usize = 128;
+
+pub(crate) fn remember_closed_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    paths.retain(|closed| !crate::platform::same_path(closed, &path));
+    if paths.len() >= MAX_CLOSED_WORKSPACE_PATHS {
+        paths.remove(0);
+    }
+    paths.push(path);
+}
+
+/// Why workspace metadata could not be changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorkspaceUpdateError {
+    NotFound,
+    EmptyName,
+    NameTooLong,
+}
+
 impl App {
     pub(super) fn new_workspace(&mut self) {
         // No path chosen (CLI / fallback): use the current directory.

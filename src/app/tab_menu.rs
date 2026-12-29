@@ -1,5 +1,55 @@
 use super::*;
 
+/// The tab-rename modal (docs/28): the tab being renamed + its editable buffer,
+/// pre-filled with the current name. Opened from a pane tab's context menu.
+pub struct TabRename {
+    pub target: TabMenuTarget,
+    pub buffer: String,
+    /// Caret as a char index into `buffer` (see [`line_edit`]).
+    pub cursor: usize,
+}
+
+/// Stable-enough identity for a tab context-menu target. A tab's complete leaf
+/// set is unique inside a live session, including dashboard placeholder leaves.
+/// Resolving this snapshot at click time prevents an intervening API reorder
+/// from making the menu act on whichever tab later occupies the old index.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TabMenuTarget {
+    pub workspace: usize,
+    pub leaves: Vec<PaneId>,
+}
+
+/// A right-click context menu on a tab. Reorder availability and module actions
+/// are snapshotted when it opens, while target identities are resolved against
+/// the live tab order when the user clicks.
+pub struct TabMenu {
+    pub target: TabMenuTarget,
+    pub anchor: (u16, u16),
+    pub items: Vec<(TabMenuItem, Rect)>,
+    pub module_actions: Vec<ModuleMenuAction>,
+    pub can_rename: bool,
+    pub can_move_left: bool,
+    pub can_move_right: bool,
+    /// Every other tab, snapshotted for the Swap With submenu.
+    pub swap_targets: Vec<(TabMenuTarget, String)>,
+    pub swap_open: bool,
+    pub swap_rects: Vec<(TabMenuTarget, Rect)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabMenuItem {
+    Rename,
+    MoveLeft,
+    MoveRight,
+    SwapWith,
+    Divider,
+    /// The `i`-th module action declaring `contexts = ["tab"]`.
+    Module(usize),
+}
+
+/// Cap a custom tab name so a pathological paste can't bloat the session.
+pub(crate) const TAB_NAME_MAX: usize = 40;
+
 impl App {
     /// Open the rename modal for tab `index` (docs/28). No-op for the git/orch
     /// dashboards or the `+` button (index past the last tab).

@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct RenderDisplay {
+    graphics_ready: bool,
+    cell_width_px: u16,
+    cell_height_px: u16,
+}
+
 impl App {
     pub(crate) fn set_client_cell_pixels(&mut self, width: u16, height: u16) {
         self.cell_width_px = width;

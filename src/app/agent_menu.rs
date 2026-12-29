@@ -1,5 +1,67 @@
 use super::*;
 
+/// What an [`AgentMenu`] targets: a resumable on-disk session (by list index),
+/// a live agent pane, or an automation placeholder that does not currently own
+/// a live pane.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AgentTarget {
+    Session(usize),
+    Live(PaneId),
+    Automation(String),
+}
+
+/// A right-click context menu on an AGENTS-list row. A resumable session offers
+/// **Resume** (reopen) + **Close** (remove from the list); a live agent offers
+/// pane actions; and a scheduled placeholder offers definition-safe automation
+/// actions until it owns a live pane.
+pub struct AgentMenu {
+    pub target: AgentTarget,
+    pub anchor: (u16, u16),
+    pub items: Vec<(AgentMenuItem, Rect)>,
+    /// Keyboard-selected rendered item. Mouse-opened menus start without one.
+    pub selected: Option<usize>,
+    /// Module actions offered here, snapshotted when the menu opened (docs/13 §3.8).
+    pub module_actions: Vec<ModuleMenuAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AgentMenuItem {
+    /// Toggle between all workspaces and the active workspace in the AGENTS dock.
+    ToggleWorkspaceScope,
+    Resume,
+    /// "Rename" a live agent's pane (sets its live name). Live agents only.
+    RenamePane,
+    Close,
+    AutomationDetails,
+    AutomationRun,
+    AutomationToggle,
+    AutomationDelete,
+    /// Pin a live agent to the top of the AGENTS list (per-session).
+    Pin,
+    Unpin,
+    /// Toggle the persisted path/detail line for every AGENTS row.
+    TogglePath,
+    Divider,
+    /// The `i`-th module action declaring `contexts = ["agent"]` (docs/13 §3.8).
+    Module(usize),
+}
+
+impl AgentMenu {
+    /// The built-in items for a given target, in render order.
+    pub fn items_for(target: AgentTarget) -> Vec<AgentMenuItem> {
+        match target {
+            AgentTarget::Session(_) => vec![AgentMenuItem::Resume, AgentMenuItem::Close],
+            AgentTarget::Live(_) => vec![AgentMenuItem::RenamePane, AgentMenuItem::Close],
+            AgentTarget::Automation(_) => vec![
+                AgentMenuItem::AutomationDetails,
+                AgentMenuItem::AutomationRun,
+                AgentMenuItem::AutomationToggle,
+                AgentMenuItem::AutomationDelete,
+            ],
+        }
+    }
+}
+
 impl App {
     /// The AGENTS-list context-menu items for `target`, plus module actions
     /// declaring `contexts = ["agent"]`.

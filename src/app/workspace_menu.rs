@@ -1,5 +1,80 @@
 use super::*;
 
+/// A right-click context menu on a WORKSPACES row: rename / worktree / close the
+/// node. Opened by right-clicking a workspace in the sidebar.
+pub struct WsMenu {
+    /// Stable target identity. Workspace indices shift when another workspace
+    /// is closed through the API while this menu is open.
+    pub workspace_id: String,
+    /// Whether the target was a Git repository when the menu opened. Repository
+    /// detection launches `git`, so snapshot it once instead of doing process
+    /// I/O on every frame while the popup is visible.
+    pub is_repo: bool,
+    /// Top-left corner of the popup (the click point, clamped to fit on screen).
+    pub anchor: (u16, u16),
+    /// Each visible item + its clickable rect, filled in by the renderer.
+    pub items: Vec<(WsMenuItem, Rect)>,
+    /// Keyboard-selected rendered item. Mouse-opened menus start without one.
+    pub selected: Option<usize>,
+    /// Module actions offered here, snapshotted when the menu opened (docs/13
+    /// §3.8) so a registry change mid-menu can't shift what a click runs.
+    pub module_actions: Vec<ModuleMenuAction>,
+    /// Whether the Quick Actions submenu is open. Hovering its parent row, or
+    /// pressing the key that opens it, sets this.
+    pub quick_open: bool,
+    /// The Quick Actions rows + their clickable rects, filled in by the renderer.
+    pub quick_rects: Vec<(WsMenuItem, Rect)>,
+    /// Keyboard cursor inside the Quick Actions submenu, while it is open.
+    pub quick_selected: Option<usize>,
+}
+
+/// An action offered by the workspace context menu. Worktree / git actions only
+/// appear for nodes inside a git repo. `Divider` is a non-interactive separator.
+/// `Module(i)` is the `i`-th module action declaring `contexts = ["workspace"]`
+/// (docs/13 §3.8), resolved against the live registry when clicked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WsMenuItem {
+    Pin,
+    Unpin,
+    /// Toggle the persisted cwd line for every WORKSPACES row.
+    TogglePath,
+    /// Parent row of the Quick Actions submenu, which holds the copy rows so the
+    /// top level stays compact.
+    QuickActions,
+    /// Copy the right-clicked node's cwd to the client clipboard.
+    CopyPath,
+    /// Copy the right-clicked node's git branch. Only offered when it has one.
+    CopyBranch,
+    Close,
+    Rename,
+    /// Delete a **linked worktree** and its files (git worktree remove + folder).
+    /// Only offered for worktree nodes, never a main checkout / plain workspace.
+    DeleteWorktree,
+    NewWorktree,
+    OpenWorktree,
+    Divider,
+    OpenGit,
+    OpenOrch,
+    /// Open the Mission Control dashboard for this node (docs/54).
+    OpenMission,
+    Module(usize),
+}
+
+/// The workspace-rename modal: like [`TabRename`] but for a node's **label** (the
+/// folder on disk is never touched). Pre-filled with the current name.
+pub struct WsRename {
+    /// Stable target identity. Workspace indices can shift while the modal is
+    /// open if another workspace closes through the API.
+    pub workspace_id: String,
+    pub buffer: String,
+    /// Caret as a char index into `buffer` (see [`line_edit`]).
+    pub cursor: usize,
+}
+
+/// Cap a custom workspace name (same reasoning as [`TAB_NAME_MAX`]). Shared
+/// with the CLI so local validation and the socket mutation agree.
+pub(crate) const WS_NAME_MAX: usize = 40;
+
 impl App {
     // ── workspace context menu (right-click a WORKSPACES row) ──
 

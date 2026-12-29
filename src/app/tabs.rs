@@ -1,5 +1,33 @@
 use super::*;
 
+/// Why a tab could not be moved to a new position.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabMoveError {
+    PositionOutOfRange,
+    SamePosition,
+    AlreadyFirst,
+    AlreadyLast,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabMoveDirection {
+    Left,
+    Right,
+}
+
+/// Why an explicit tab focus request could not be applied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabFocusError {
+    PositionOutOfRange,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabRenameError {
+    PositionOutOfRange,
+    Dashboard,
+    NameTooLong,
+}
+
 impl App {
     pub(super) fn new_tab(&mut self) {
         // A new tab starts where the user is: the first existing directory in the

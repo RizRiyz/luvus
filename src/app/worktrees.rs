@@ -1,5 +1,140 @@
 use super::*;
 
+pub const WORKTREE_CREATE_PENDING: &str = "__worktree_create_pending__";
+
+pub const WORKTREE_REMOVE_PENDING: &str = "__worktree_remove_pending__";
+
+#[derive(Debug)]
+pub(crate) enum WorktreeRemoveError {
+    InUse(WorktreeRemoveBlockers),
+    PersistFailed,
+    Git(String),
+}
+
+impl WorktreeRemoveError {
+    pub(crate) fn into_dispatch(self) -> (String, String) {
+        match self {
+            Self::InUse(blockers) => ("worktree_in_use".into(), blockers.message()),
+            Self::PersistFailed => ("persist_failed".into(), self.to_string()),
+            Self::Git(message) => ("git_error".into(), message),
+        }
+    }
+}
+
+impl std::fmt::Display for WorktreeRemoveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InUse(blockers) => formatter.write_str(&blockers.message()),
+            Self::PersistFailed => {
+                formatter.write_str("could not save session before removing worktree")
+            }
+            Self::Git(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for WorktreeRemoveError {
+    fn from(message: String) -> Self {
+        Self::Git(message)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WorktreeRemoveBlockers {
+    panes: Vec<String>,
+    tasks: Vec<String>,
+    leases: Vec<String>,
+}
+
+pub(super) struct WorktreeRemoveOwnership {
+    path: PathBuf,
+    aliases: std::collections::BTreeSet<PathBuf>,
+    outside: std::collections::BTreeSet<PathBuf>,
+}
+
+impl WorktreeRemoveOwnership {
+    fn contains(&self, candidate: &Path) -> bool {
+        if let Ok(resolved) = std::fs::canonicalize(candidate) {
+            return crate::platform::is_subpath(&resolved, &self.path);
+        }
+        // The deleted checkout may have held a symlink to an outside directory.
+        // Preserve its pre-delete classification when that link no longer resolves.
+        if self.outside.contains(candidate) {
+            return false;
+        }
+        self.aliases
+            .iter()
+            .any(|target| crate::platform::is_subpath(candidate, target))
+    }
+}
+
+impl WorktreeRemoveBlockers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.panes.is_empty() && self.tasks.is_empty() && self.leases.is_empty()
+    }
+
+    fn message(&self) -> String {
+        let mut details = Vec::new();
+        if !self.panes.is_empty() {
+            details.push(format!("panes [{}]", self.panes.join(", ")));
+        }
+        if !self.tasks.is_empty() {
+            details.push(format!("tasks [{}]", self.tasks.join(", ")));
+        }
+        if !self.leases.is_empty() {
+            details.push(format!("leases [{}]", self.leases.join(", ")));
+        }
+        format!(
+            "worktree is in use by {}; finish or release that work first, or retry with force only to stop its panes and remove it",
+            details.join("; ")
+        )
+    }
+}
+
+pub(super) fn is_worktree_create_pending(error: &(String, String)) -> bool {
+    error.1 == WORKTREE_CREATE_PENDING
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PendingWorktreeDelete {
+    path: PathBuf,
+    pub(super) identity: crate::platform::DirectoryIdentity,
+    // None while the worker resolves the target. New opens keep working;
+    // deletion must recheck their resolved destinations before removal starts.
+    pub(super) resolved_path: Option<PathBuf>,
+}
+
+impl PendingWorktreeDelete {
+    pub(super) fn unresolved(path: PathBuf, identity: crate::platform::DirectoryIdentity) -> Self {
+        Self {
+            path,
+            identity,
+            resolved_path: None,
+        }
+    }
+
+    pub(super) fn capture(
+        path: PathBuf,
+        identity: crate::platform::DirectoryIdentity,
+    ) -> Option<Self> {
+        let resolved_path = std::fs::canonicalize(&path).ok()?;
+        Some(Self {
+            path,
+            identity,
+            resolved_path: Some(resolved_path),
+        })
+    }
+
+    pub(super) fn contains(&self, path: &Path, resolved_path: Option<&Path>) -> bool {
+        crate::platform::is_subpath(path, &self.path)
+            || self.resolved_path.as_deref().is_some_and(|target| {
+                crate::platform::is_subpath(path, target)
+                    || resolved_path
+                        .is_some_and(|resolved| crate::platform::is_subpath(resolved, target))
+            })
+    }
+}
+
 impl App {
     pub(super) fn worktree_delete_pending_for(
         &self,
