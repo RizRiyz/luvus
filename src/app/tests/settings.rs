@@ -19,9 +19,9 @@ fn settings_modal_interactions() {
     assert!(app.settings.is_none());
     app.open_settings();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    assert_eq!(app.settings_tab_rects.len(), 7, "seven tabs");
+    assert_eq!(app.active_frame.settings_tab_rects.len(), 7, "seven tabs");
     assert!(
-        !app.settings_ctl_rects.is_empty(),
+        !app.active_frame.settings_ctl_rects.is_empty(),
         "the opening tab lists controls"
     );
     // Settings opens on General (the first tab); step to Theme for the
@@ -68,6 +68,7 @@ fn settings_modal_interactions() {
     // from `layout_rows()` rather than hardcoded, so inserting a row above it
     // (e.g. Scrollback) can't silently point this test at the wrong control.
     let layout = app
+        .active_frame
         .settings_tab_rects
         .iter()
         .find(|(t, _)| *t == SettingsTab::Layout)
@@ -83,6 +84,7 @@ fn settings_modal_interactions() {
         .position(|r| matches!(r, LayoutRow::PaneTitles))
         .expect("the Layout tab has a Pane titles row");
     let row = app
+        .active_frame
         .settings_ctl_rects
         .iter()
         .find(|(i, _)| *i == titles_idx)
@@ -179,7 +181,7 @@ fn modals_render_in_the_selected_language() {
     app.help_open = true;
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let mut translated = text(&term).contains("Cerrar panel");
-    for scroll in 1..=app.help_scroll_max {
+    for scroll in 1..=app.active_frame.help_scroll_max {
         if translated {
             break;
         }
@@ -203,16 +205,20 @@ fn settings_modal_widens_to_fit_wide_language_tabs() {
     // Language tab was previously clipped off the right edge).
     let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let modal = app.settings_modal_rect.expect("settings modal is rendered");
+    let modal = app
+        .active_frame
+        .settings_modal_rect
+        .expect("settings modal is rendered");
     assert_eq!(modal.height, 28, "the taller modal uses the available room");
     assert!(modal.width <= 120 && modal.right() <= 120);
     assert_eq!(
-        app.settings_tab_rects.len(),
+        app.active_frame.settings_tab_rects.len(),
         7,
         "all 7 tabs render (none clipped)"
     );
     assert!(
-        app.settings_tab_rects
+        app.active_frame
+            .settings_tab_rects
             .iter()
             .any(|(t, _)| *t == SettingsTab::Language),
         "the Language tab is present"
@@ -221,7 +227,10 @@ fn settings_modal_widens_to_fit_wide_language_tabs() {
     // Small terminals still clamp the enlarged modal to the viewport.
     let mut narrow = Terminal::new(TestBackend::new(32, 12)).unwrap();
     narrow.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let modal = app.settings_modal_rect.expect("narrow settings modal");
+    let modal = app
+        .active_frame
+        .settings_modal_rect
+        .expect("narrow settings modal");
     assert!(modal.width <= 32 && modal.height <= 12);
     assert!(modal.right() <= 32 && modal.bottom() <= 12);
 }
@@ -247,6 +256,7 @@ fn settings_language_tab_swaps_catalog_and_persists() {
 
     // Click the Language tab.
     let lang = app
+        .active_frame
         .settings_tab_rects
         .iter()
         .find(|(t, _)| *t == SettingsTab::Language)
@@ -291,7 +301,7 @@ fn arrow_keys_focus_panes_and_rebinding_works() {
     let _env = crate::persist::test_env("arrow-keys");
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
-    app.last_pane_area = Rect::new(0, 0, 80, 24);
+    app.active_frame.pane_area = Rect::new(0, 0, 80, 24);
 
     // Split right (Ctrl+Space v) → focus moves to the new right pane.
     app.handle_event(key(' ', KeyModifiers::CONTROL));
@@ -380,12 +390,14 @@ fn settings_slider_arrows_step_both_ways() {
     app.settings.as_mut().unwrap().cursor = sidebar_width_row;
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let left = app
+        .active_frame
         .settings_arrow_rects
         .iter()
         .find(|(row, d, _)| *row == sidebar_width_row && *d < 0)
         .unwrap()
         .2;
     let right = app
+        .active_frame
         .settings_arrow_rects
         .iter()
         .find(|(row, d, _)| *row == sidebar_width_row && *d > 0)
@@ -439,6 +451,7 @@ fn settings_shell_choice_cycles_and_persists() {
     assert_eq!(app.config.shell, "default");
     // The Shell row (control index 5) cycles forward on click.
     let row = app
+        .active_frame
         .settings_ctl_rects
         .iter()
         .find(|(i, _)| *i == 5)

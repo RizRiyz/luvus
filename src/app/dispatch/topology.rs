@@ -1465,8 +1465,10 @@ impl App {
             let layout = &mut self.workspaces[workspace].tabs[tab].layout;
             let previous = layout.focus;
             layout.focus = pane;
-            let area = if self.last_pane_area.width > 1 && self.last_pane_area.height > 1 {
-                self.last_pane_area
+            let area = if self.active_frame.pane_area.width > 1
+                && self.active_frame.pane_area.height > 1
+            {
+                self.active_frame.pane_area
             } else {
                 crate::api::topology::logical_area()
             };
@@ -2051,7 +2053,7 @@ mod tests {
         let _env = crate::persist::test_env("pane-split-auto-wide");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.last_pane_area = Rect::new(0, 0, 120, 30);
+        app.active_frame.pane_area = Rect::new(0, 0, 120, 30);
         app.dispatch("pane.split", &json!({"direction": "auto"}))
             .expect("wide auto split");
         assert_eq!(split_axis(&app), 0, "wide panes split side by side");
@@ -2062,7 +2064,7 @@ mod tests {
         let _env = crate::persist::test_env("pane-split-auto-square-cells");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.last_pane_area = Rect::new(0, 0, 60, 40);
+        app.active_frame.pane_area = Rect::new(0, 0, 60, 40);
         app.set_client_cell_pixels(10, 10);
         app.dispatch("pane.split", &json!({"direction": "auto"}))
             .expect("square-cell auto split");
@@ -2075,7 +2077,7 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         // 60×40 cells at the documented 2:1 cell aspect is physically taller.
-        app.last_pane_area = Rect::new(0, 0, 60, 40);
+        app.active_frame.pane_area = Rect::new(0, 0, 60, 40);
         app.dispatch("pane.split", &json!({"direction": "auto"}))
             .expect("portrait auto split");
         assert_eq!(split_axis(&app), 1, "physically tall panes stack");
@@ -2086,7 +2088,7 @@ mod tests {
         let _env = crate::persist::test_env("pane-split-auto-headless");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.last_pane_area = Rect::ZERO;
+        app.active_frame.pane_area = Rect::ZERO;
         app.dispatch("pane.split", &json!({}))
             .expect("headless auto split");
         assert_eq!(split_axis(&app), 0, "unpainted clients keep left/right");
@@ -2097,7 +2099,7 @@ mod tests {
         let _env = crate::persist::test_env("pane-split-auto-tall");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.last_pane_area = Rect::new(0, 0, 40, 80);
+        app.active_frame.pane_area = Rect::new(0, 0, 40, 80);
         app.dispatch("pane.split", &json!({}))
             .expect("tall default split");
         assert_eq!(split_axis(&app), 1, "tall panes stack");
@@ -2108,7 +2110,7 @@ mod tests {
         let _env = crate::persist::test_env("pane-split-right-override");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
-        app.last_pane_area = Rect::new(0, 0, 40, 80);
+        app.active_frame.pane_area = Rect::new(0, 0, 40, 80);
         app.dispatch("pane.split", &json!({"direction": "right"}))
             .expect("explicit right split");
         assert_eq!(split_axis(&app), 0);

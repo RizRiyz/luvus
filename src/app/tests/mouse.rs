@@ -12,7 +12,7 @@ fn click_focuses_pane() {
     assert_eq!(app.layout().focus, b); // new pane focused after split
 
     // Simulate the render having recorded pane hitboxes.
-    app.pane_rects = vec![(a, Rect::new(0, 0, 10, 10)), (b, Rect::new(10, 0, 10, 10))];
+    app.active_frame.pane_rects = vec![(a, Rect::new(0, 0, 10, 10)), (b, Rect::new(10, 0, 10, 10))];
     app.handle_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 3,
@@ -63,7 +63,7 @@ fn mouse_drag_resizes_pane_and_content_press_still_selects() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
-    let area = app.last_pane_area;
+    let area = app.active_frame.pane_area;
     let divs = app.layout().dividers(area);
     assert_eq!(divs.len(), 1, "one vertical divider");
     let line = divs[0].line;
@@ -116,6 +116,7 @@ fn mouse_drag_resizes_pane_and_content_press_still_selects() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let right = *app.layout().leaves().last().unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == right)
@@ -174,7 +175,8 @@ fn clicking_another_pane_keeps_the_scrolled_pane_at_its_position() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let rect = |app: &App, id| {
-        app.pane_content_rects
+        app.active_frame
+            .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
             .map(|(_, rect)| *rect)
@@ -243,7 +245,10 @@ fn tapping_the_zoom_button_toggles_fullscreen() {
     assert!(!app.zoomed);
 
     // The focused pane shows a zoom button (the split panes are wide enough).
-    let z = app.pane_zoom_rect.expect("focused pane has a ⤢ button");
+    let z = app
+        .active_frame
+        .pane_zoom_rect
+        .expect("focused pane has a ⤢ button");
     let tap = |app: &mut App, r: Rect| {
         app.handle_event(crate::event::AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -258,6 +263,7 @@ fn tapping_the_zoom_button_toggles_fullscreen() {
     // Zoomed: only one pane renders, and its button now restores the split.
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let z2 = app
+        .active_frame
         .pane_zoom_rect
         .expect("the zoomed pane keeps its button");
     tap(&mut app, z2);
@@ -287,7 +293,12 @@ fn resize_grab_zone_does_not_reach_into_pane_content() {
 
     // Every cell that belongs to a pane's content must be the pane's, even
     // the columns hugging the seam that the ±2 tolerance used to swallow.
-    let rects: Vec<Rect> = app.pane_content_rects.iter().map(|(_, r)| *r).collect();
+    let rects: Vec<Rect> = app
+        .active_frame
+        .pane_content_rects
+        .iter()
+        .map(|(_, r)| *r)
+        .collect();
     assert_eq!(rects.len(), 2, "two content rects after the split");
     for rc in &rects {
         let mid = rc.y + rc.height / 2;
@@ -333,6 +344,7 @@ fn resize_yields_to_pane_close_button() {
     // The focused (bottom) pane's close ✕ sits on the top border — which is
     // the horizontal divider. Clicking it must close the pane, not resize.
     let x = app
+        .active_frame
         .pane_close_rect
         .expect("focused pane has a close button");
     let down = AppEvent::Mouse(MouseEvent {
@@ -366,9 +378,11 @@ fn resize_yields_to_pane_title_and_zoom_but_still_grabs_the_seam() {
     // The focused (bottom) pane's chrome all sits on its top border = the
     // divider row. Every piece must yield to the click, not grab a resize.
     let zoom = app
+        .active_frame
         .pane_zoom_rect
         .expect("focused pane has a ⤢ zoom button");
     let (_, title) = *app
+        .active_frame
         .pane_title_rects
         .iter()
         .max_by_key(|(_, rc)| rc.y) // the lower pane's title
@@ -431,7 +445,10 @@ fn stacked_bottom_pane_title_zoom_and_body_are_all_clickable() {
     render(&mut app, &mut term);
 
     // 1. The ⤢ zoom button on the bottom pane's top border toggles zoom.
-    let zoom = app.pane_zoom_rect.expect("bottom pane has a ⤢ button");
+    let zoom = app
+        .active_frame
+        .pane_zoom_rect
+        .expect("bottom pane has a ⤢ button");
     click(&mut app, zoom.x + 1, zoom.y);
     assert!(app.zoomed, "clicking ⤢ zoomed the split");
     assert!(app.resize_drag.is_none(), "⤢ did not start a resize");
@@ -440,6 +457,7 @@ fn stacked_bottom_pane_title_zoom_and_body_are_all_clickable() {
 
     // 2. The title strip focuses its pane without opening an overlay.
     let (_, title) = *app
+        .active_frame
         .pane_title_rects
         .iter()
         .max_by_key(|(_, rc)| rc.y)
@@ -455,6 +473,7 @@ fn stacked_bottom_pane_title_zoom_and_body_are_all_clickable() {
     //    it back — the pane is clickable, not blocked by the divider band.
     app.layout_mut().focus = top;
     let body = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == bottom)

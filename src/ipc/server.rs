@@ -650,12 +650,15 @@ pub fn run() -> Result<()> {
                 if client.machine_capable {
                     let area = Rect::new(0, 0, client.size.0, client.size.1);
                     let modal = app
+                        .active_frame
                         .picker_rects
                         .iter()
                         .find_map(|(hit, rect)| {
                             matches!(hit, crate::app::PickerHit::Modal).then_some(*rect)
                         })
-                        .unwrap_or_else(|| ui::workspace_picker_modal_rect(area, app.compact));
+                        .unwrap_or_else(|| {
+                            ui::workspace_picker_modal_rect(area, app.active_frame.compact)
+                        });
                     let _ = client.send_control(ServerMessage::OpenMachineCreate {
                         theme: protocol::MachineFormTheme {
                             surface: protocol::pack(app.theme.surface0),
@@ -1847,14 +1850,12 @@ fn render_client(
     let previous_machine_capable = app.client_machine_capable;
     let previous_shell_owner = app.client_shell_owns_workspaces;
     let previous_session_chrome_owner = app.client_shell_owns_session_chrome;
-    let previous_shell_rect = app.client_shell_dock_rect;
     app.client_shell_dock_rows = client.shell_dock_layout.rows;
     app.client_shell_dock_leading = client.shell_dock_layout.leading;
     app.client_shell_dock_indent_workspaces = client.shell_dock_layout.indent_workspaces;
     app.client_machine_capable = client.machine_capable;
     app.client_shell_owns_workspaces = client.shell_dock_layout.owns_workspaces;
     app.client_shell_owns_session_chrome = client.shell_dock_layout.owns_session_chrome;
-    app.client_shell_dock_rect = None;
     let (cursor, cursor_visible, cursor_style, shell_dock, shell_workspaces) =
         if let Some(cursor) = patched {
             PARTIAL_TERMINAL_PROJECTIONS.fetch_add(1, Ordering::Relaxed);
@@ -1877,109 +1878,111 @@ fn render_client(
                 client.cell_height_px,
             );
             let mut target = ui::RenderTarget::new(&mut client.render_buf, area);
-            let (shell_overlay, session_slot, session_button, shell_geometry) = if interactive {
-                ui::render_into(&mut target, app);
-                client
-                    .retained_pane_content
-                    .clone_from(&app.pane_content_rects);
-                client
-                    .retained_hyperlinks
-                    .clone_from(&app.rendered_hyperlinks);
-                client.retained_ready = true;
-                (
-                    target.overlay(),
-                    app.named_session_slot_rect,
-                    app.named_session_button_rect,
+            let (shell_dock_rect, shell_overlay, session_slot, session_button, shell_geometry) =
+                if interactive {
+                    ui::render_into(&mut target, app);
+                    client
+                        .retained_pane_content
+                        .clone_from(&app.active_frame.pane_content_rects);
+                    client
+                        .retained_hyperlinks
+                        .clone_from(&app.active_frame.rendered_hyperlinks);
+                    client.retained_ready = true;
                     (
-                        app.left_seam,
-                        app.right_seam,
-                        app.last_main_area,
-                        app.last_pane_area,
-                    ),
-                )
-            } else {
-                let projection = ui::render_projection(&mut target, app);
-                client.retained_pane_content = projection.pane_content;
-                client.retained_hyperlinks = projection.hyperlinks;
-                client.retained_ready = true;
-                app.client_shell_dock_rect = projection.shell_dock;
-                (
-                    projection.shell_overlay,
-                    projection.session_slot,
-                    projection.session_button,
+                        app.active_frame.client_shell_dock_rect,
+                        target.overlay(),
+                        app.active_frame.named_session_slot_rect,
+                        app.active_frame.named_session_button_rect,
+                        (
+                            app.active_frame.left_seam,
+                            app.active_frame.right_seam,
+                            app.active_frame.main_area,
+                            app.active_frame.pane_area,
+                        ),
+                    )
+                } else {
+                    app.refresh_core_bar_widgets_passive();
+                    let projection = ui::render_projection(&mut target, app);
+                    client.retained_pane_content = projection.pane_content;
+                    client.retained_hyperlinks = projection.hyperlinks;
+                    client.retained_ready = true;
                     (
-                        projection.left_seam,
-                        projection.right_seam,
-                        projection.main_area,
-                        projection.pane_area,
-                    ),
-                )
-            };
+                        projection.shell_dock,
+                        projection.shell_overlay,
+                        projection.session_slot,
+                        projection.session_button,
+                        (
+                            projection.left_seam,
+                            projection.right_seam,
+                            projection.main_area,
+                            projection.pane_area,
+                        ),
+                    )
+                };
             client.graphics_occlusion = target.graphics_occlusion();
             app.clear_render_display();
             (
                 target.cursor(),
                 target.cursor_visible(),
                 target.cursor_style(),
-                app.client_shell_dock_rect
-                    .map(|rect| protocol::ShellDockRect {
-                        resize: shell_resize_projection(
-                            rect,
-                            shell_geometry.0,
-                            shell_geometry.1,
-                            shell_geometry.2,
-                            shell_geometry.3,
-                        ),
-                        session_slot: session_slot.map(|slot| protocol::ShellDockBlock {
-                            x: slot.x,
-                            y: slot.y,
-                            width: slot.width,
-                            height: slot.height,
-                        }),
-                        session_button: session_button.map(|button| protocol::ShellDockBlock {
-                            x: button.x,
-                            y: button.y,
-                            width: button.width,
-                            height: button.height,
-                        }),
-                        overlay: shell_overlay.map(|overlay| protocol::ShellDockBlock {
-                            x: overlay.x,
-                            y: overlay.y,
-                            width: overlay.width,
-                            height: overlay.height,
-                        }),
-                        overlay_dims_background: target.overlay_dims_background(),
-                        workspace_focused: app.sidebar_focus
-                            == Some(crate::app::SidebarListFocus::Workspaces),
-                        workspace_modal: target.overlay_owns_input()
-                            || app.mode != crate::app::Mode::Normal
-                            || app.ws_menu.is_some()
-                            || app.ws_rename.is_some()
-                            || app.named_session_menu.is_some(),
-                        x: rect.x,
-                        y: rect.y,
-                        width: rect.width,
-                        height: rect.height,
-                        show_paths: app.config.layout.workspace_paths,
-                        normal_fg: protocol::pack(app.theme.subtext1),
-                        secondary_fg: protocol::pack(app.theme.overlay0),
-                        active_fg: protocol::pack(app.theme.accent),
-                        active_secondary_fg: protocol::pack(app.theme.subtext0),
-                        active_bg: protocol::pack(app.theme.sel_bg),
-                        branch_fg: protocol::pack(app.theme.green),
-                        chrome: protocol::MachineFormTheme {
-                            surface: protocol::pack(app.theme.surface0),
-                            border: protocol::pack(app.theme.border_focus),
-                            text: protocol::pack(app.theme.text),
-                            subtext0: protocol::pack(app.theme.subtext0),
-                            subtext1: protocol::pack(app.theme.subtext1),
-                            accent: protocol::pack(app.theme.accent),
-                            accent_text: protocol::pack(app.theme.crust),
-                            divider: protocol::pack(app.theme.overlay0),
-                            rule: protocol::pack(app.theme.surface1),
-                            error: protocol::pack(app.theme.coral),
-                        },
+                shell_dock_rect.map(|rect| protocol::ShellDockRect {
+                    resize: shell_resize_projection(
+                        rect,
+                        shell_geometry.0,
+                        shell_geometry.1,
+                        shell_geometry.2,
+                        shell_geometry.3,
+                    ),
+                    session_slot: session_slot.map(|slot| protocol::ShellDockBlock {
+                        x: slot.x,
+                        y: slot.y,
+                        width: slot.width,
+                        height: slot.height,
                     }),
+                    session_button: session_button.map(|button| protocol::ShellDockBlock {
+                        x: button.x,
+                        y: button.y,
+                        width: button.width,
+                        height: button.height,
+                    }),
+                    overlay: shell_overlay.map(|overlay| protocol::ShellDockBlock {
+                        x: overlay.x,
+                        y: overlay.y,
+                        width: overlay.width,
+                        height: overlay.height,
+                    }),
+                    overlay_dims_background: target.overlay_dims_background(),
+                    workspace_focused: app.sidebar_focus
+                        == Some(crate::app::SidebarListFocus::Workspaces),
+                    workspace_modal: target.overlay_owns_input()
+                        || app.mode != crate::app::Mode::Normal
+                        || app.ws_menu.is_some()
+                        || app.ws_rename.is_some()
+                        || app.named_session_menu.is_some(),
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                    show_paths: app.config.layout.workspace_paths,
+                    normal_fg: protocol::pack(app.theme.subtext1),
+                    secondary_fg: protocol::pack(app.theme.overlay0),
+                    active_fg: protocol::pack(app.theme.accent),
+                    active_secondary_fg: protocol::pack(app.theme.subtext0),
+                    active_bg: protocol::pack(app.theme.sel_bg),
+                    branch_fg: protocol::pack(app.theme.green),
+                    chrome: protocol::MachineFormTheme {
+                        surface: protocol::pack(app.theme.surface0),
+                        border: protocol::pack(app.theme.border_focus),
+                        text: protocol::pack(app.theme.text),
+                        subtext0: protocol::pack(app.theme.subtext0),
+                        subtext1: protocol::pack(app.theme.subtext1),
+                        accent: protocol::pack(app.theme.accent),
+                        accent_text: protocol::pack(app.theme.crust),
+                        divider: protocol::pack(app.theme.overlay0),
+                        rule: protocol::pack(app.theme.surface1),
+                        error: protocol::pack(app.theme.coral),
+                    },
+                }),
                 shell_workspace_projection(app),
             )
         };
@@ -2009,7 +2012,6 @@ fn render_client(
         app.client_machine_capable = previous_machine_capable;
         app.client_shell_owns_workspaces = previous_shell_owner;
         app.client_shell_owns_session_chrome = previous_session_chrome_owner;
-        app.client_shell_dock_rect = previous_shell_rect;
     }
     if client.shell_sidebars != client.last_shell_sidebars {
         if let Some(state) = &client.shell_sidebars {

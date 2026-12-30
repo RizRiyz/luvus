@@ -5,7 +5,6 @@ pub struct SessionMenu {
     pub name: String,
     pub anchor: (u16, u16),
     pub actions: Vec<SessionMenuItem>,
-    pub items: Vec<(SessionMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
 }
@@ -43,7 +42,6 @@ impl App {
             name,
             anchor: (col, row),
             actions,
-            items: Vec::new(),
             selected: None,
         });
     }
@@ -63,12 +61,15 @@ impl App {
     }
 
     pub fn session_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.session_menu.as_ref().and_then(|m| {
-            m.items
-                .iter()
-                .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-                .map(|(it, _)| *it)
-        });
+        if self.session_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .session_menu_items
+            .iter()
+            .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            .map(|(it, _)| *it);
         match hit {
             Some(it) => self.session_menu_action(it),
             None => self.session_menu = None,

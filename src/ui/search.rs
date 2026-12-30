@@ -38,7 +38,13 @@ fn modal_rect(area: Rect) -> Rect {
     )
 }
 
-pub(super) fn draw_search(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(super) fn draw_search(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    t: &Theme,
+) {
     f.cover_graphics(area);
     f.dim_overlay_background(area, None, t.crust);
 
@@ -211,10 +217,8 @@ pub(super) fn draw_search(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
         Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
     );
 
-    if let Some(search) = app.search.as_mut() {
-        search.rects = rects;
-        search.scope_rects = scope_rects;
-    }
+    geom.search_rects = rects;
+    geom.search_scope_rects = scope_rects;
 }
 
 #[cfg(test)]
@@ -285,12 +289,13 @@ mod tests {
 
         let area = Rect::new(0, 0, 100, 30);
         let mut buffer = Buffer::empty(area);
+        let mut geom = crate::ui::FrameGeometry::default();
         {
             let mut target = RenderTarget::new(&mut buffer, area);
-            draw_search(&mut target, area, &mut app, &Theme::quattro_rally());
+            draw_search(&mut target, area, &app, &mut geom, &Theme::quattro_rally());
         }
 
-        let rects = &app.search.as_ref().unwrap().rects;
+        let rects = &geom.search_rects;
         assert_eq!(rects.len(), 2);
         assert!(rects.iter().all(|(_, rect)| rect.height == 1));
         assert_eq!(rects[1].1.y, rects[0].1.y + 1);
@@ -371,10 +376,8 @@ mod tests {
         app.search_file_actions();
         render(&mut app);
         let rect = app
-            .file_menu
-            .as_ref()
-            .unwrap()
-            .items
+            .active_frame
+            .file_menu_items
             .iter()
             .find(|(item, _)| *item == crate::app::FileMenuItem::CopyPath)
             .unwrap()
@@ -399,12 +402,13 @@ mod tests {
 
         let area = Rect::new(0, 0, 12, 5);
         let mut buffer = Buffer::empty(area);
+        let mut geom = crate::ui::FrameGeometry::default();
         {
             let mut target = RenderTarget::new(&mut buffer, area);
-            draw_search(&mut target, area, &mut app, &Theme::quattro_rally());
+            draw_search(&mut target, area, &app, &mut geom, &Theme::quattro_rally());
         }
 
-        let rects = &app.search.as_ref().unwrap().rects;
+        let rects = &geom.search_rects;
         assert!(
             rects.is_empty(),
             "a five-row terminal has no drawable result row"

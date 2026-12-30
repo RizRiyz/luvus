@@ -156,8 +156,6 @@ pub struct DockMenu {
     pub row_value: Option<String>,
     /// Module that owns the dock, resolved at open time.
     pub owner: Option<String>,
-    /// One clickable rect per item, filled in by the renderer.
-    pub rects: Vec<Rect>,
 }
 
 /// A module-contributed dock's cached content (title + rows). luvus owns the
@@ -684,7 +682,7 @@ impl App {
                 return true;
             }
         }
-        let page = (usize::from(self.workspaces_area.height) / 2).max(1) as isize;
+        let page = (usize::from(self.active_frame.workspaces_area.height) / 2).max(1) as isize;
         match key.code {
             KeyCode::Esc => {
                 if self.workspace_search.active() {
@@ -742,13 +740,14 @@ impl App {
                         return true;
                     }
                     let anchor = self
+                        .active_frame
                         .ws_rects
                         .iter()
                         .find(|(index, _)| *index == workspace)
                         .map(|(_, rect)| (rect.x.saturating_add(2), rect.y))
                         .unwrap_or((
-                            self.workspaces_area.x.saturating_add(2),
-                            self.workspaces_area.y,
+                            self.active_frame.workspaces_area.x.saturating_add(2),
+                            self.active_frame.workspaces_area.y,
                         ));
                     self.open_ws_menu(workspace, anchor.0, anchor.1);
                     if let Some(menu) = self.ws_menu.as_mut() {
@@ -836,7 +835,7 @@ impl App {
                 return true;
             }
         }
-        let page = (usize::from(self.agents_area.height) / 2).max(1) as isize;
+        let page = (usize::from(self.active_frame.agents_area.height) / 2).max(1) as isize;
         match key.code {
             KeyCode::Esc => {
                 if self.agent_search.active() {
@@ -924,11 +923,15 @@ impl App {
         match target {
             AgentDockTarget::Live(pane) => {
                 let anchor = self
+                    .active_frame
                     .agent_rects
                     .iter()
                     .find(|(id, _)| *id == pane)
                     .map(|(_, rect)| (rect.x.saturating_add(2), rect.y))
-                    .unwrap_or((self.agents_area.x.saturating_add(2), self.agents_area.y));
+                    .unwrap_or((
+                        self.active_frame.agents_area.x.saturating_add(2),
+                        self.active_frame.agents_area.y,
+                    ));
                 self.open_agent_menu(AgentTarget::Live(pane), anchor.0, anchor.1);
                 if let Some(menu) = self.agent_menu.as_mut() {
                     menu.selected = Some(0);
@@ -936,11 +939,15 @@ impl App {
             }
             AgentDockTarget::Session(index) => {
                 let anchor = self
+                    .active_frame
                     .session_rects
                     .iter()
                     .find(|(session, _)| *session == index)
                     .map(|(_, rect)| (rect.x.saturating_add(2), rect.y))
-                    .unwrap_or((self.agents_area.x.saturating_add(2), self.agents_area.y));
+                    .unwrap_or((
+                        self.active_frame.agents_area.x.saturating_add(2),
+                        self.active_frame.agents_area.y,
+                    ));
                 self.open_agent_menu(AgentTarget::Session(index), anchor.0, anchor.1);
                 if let Some(menu) = self.agent_menu.as_mut() {
                     menu.selected = Some(0);

@@ -291,17 +291,19 @@ impl App {
             row_text: r.text.clone(),
             row_value: r.value.clone(),
             owner: self.module_owning_dock(dock_id),
-            rects: Vec::new(),
         });
     }
 
     /// Route a click at `(col,row)` to a dock-menu item, or dismiss the menu.
     pub fn dock_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.dock_menu.as_ref().and_then(|m| {
-            m.rects
-                .iter()
-                .position(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-        });
+        if self.dock_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .dock_menu_rects
+            .iter()
+            .position(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom());
         match hit {
             // A divider is inert: keep the menu open rather than closing on a
             // click that meant nothing.
@@ -1491,7 +1493,11 @@ command = ["sh", "-c", "sleep 5"]
         ))); // Modules (Theme/Layout/Notify/Keys/Modules)
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
-        assert_eq!(app.settings_ctl_rects.len(), 2, "one row per module");
+        assert_eq!(
+            app.active_frame.settings_ctl_rects.len(),
+            2,
+            "one row per module"
+        );
         let text: String = term
             .backend()
             .buffer()
@@ -1504,6 +1510,7 @@ command = ["sh", "-c", "sleep 5"]
         // Clicking a module row toggles its enabled flag (and persists).
         let before = app.modules.find("you.alpha").unwrap().enabled;
         let row = app
+            .active_frame
             .settings_ctl_rects
             .iter()
             .find(|(i, _)| *i == 0)
@@ -1629,7 +1636,7 @@ command = ["true"]
                 "an action with no contexts stays out of the menu"
             );
             // Every row got a clickable rect, module rows included.
-            let rects = app.pane_menu.as_ref().unwrap().items.len();
+            let rects = app.active_frame.pane_menu_items.len();
             assert_eq!(rects, app.pane_menu_items().len());
         }
 
@@ -2004,7 +2011,7 @@ secret = true
         assert!(text.contains("Mode"));
         // 1 module row + 3 settings rows.
         assert_eq!(app.module_rows().len(), 4);
-        assert_eq!(app.settings_ctl_rects.len(), 4);
+        assert_eq!(app.active_frame.settings_ctl_rects.len(), 4);
 
         // Row 2 is the enum: `›` steps it to the next option.
         assert_eq!(

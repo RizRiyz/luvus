@@ -270,7 +270,7 @@ fn border_only_when_split() {
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| crate::ui::render(f, app)).unwrap();
         let buf = term.backend().buffer().clone();
-        let px = app.last_pane_area.x;
+        let px = app.active_frame.pane_area.x;
         buf.content()
             .iter()
             .enumerate()
@@ -472,7 +472,9 @@ fn an_empty_session_still_renders() {
     app.server_mode = true;
     force_empty_session(&mut app);
     assert!(app.workspaces.is_empty());
-    app.pane_rects.push((PaneId(999), Rect::new(1, 1, 2, 2)));
+    app.active_frame
+        .pane_rects
+        .push((PaneId(999), Rect::new(1, 1, 2, 2)));
 
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
@@ -487,8 +489,14 @@ fn an_empty_session_still_renders() {
         !text.contains("No workspace open") && !text.contains("Open Workspace"),
         "an empty session does not replace Luvus with a landing card"
     );
-    assert!(app.pane_rects.is_empty(), "stale terminal hits are cleared");
-    assert!(app.new_ws_rect.is_none(), "no synthetic action is rendered");
+    assert!(
+        app.active_frame.pane_rects.is_empty(),
+        "stale terminal hits are cleared"
+    );
+    assert!(
+        app.active_frame.new_ws_rect.is_none(),
+        "no synthetic action is rendered"
+    );
 }
 
 #[test]

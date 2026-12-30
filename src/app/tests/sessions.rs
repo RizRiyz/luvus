@@ -1166,7 +1166,13 @@ fn agent_menu_resumes_and_dismisses_a_session() {
 
     // Right-click the second session row → its normal actions plus the
     // workspace-scope toggle.
-    let row = app.session_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
+    let row = app
+        .active_frame
+        .session_rects
+        .iter()
+        .find(|(i, _)| *i == 1)
+        .unwrap()
+        .1;
     app.handle_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Right),
         column: row.x + 1,
@@ -1178,7 +1184,7 @@ fn agent_menu_resumes_and_dismisses_a_session() {
         "right-click opened the agent menu"
     );
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let items = &app.agent_menu.as_ref().unwrap().items;
+    let items = &app.active_frame.agent_menu_items;
     assert_eq!(
         items.len(),
         5,
@@ -1220,7 +1226,7 @@ fn agent_menu_resumes_and_dismisses_a_session() {
     // stays dismissed.
     app.open_agent_menu(AgentTarget::Session(1), row.x + 1, row.y);
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let close = app.agent_menu.as_ref().unwrap().items[1].1;
+    let close = app.active_frame.agent_menu_items[1].1;
     app.handle_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: close.x + 1,

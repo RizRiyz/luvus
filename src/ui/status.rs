@@ -4,12 +4,18 @@
 use super::*;
 use crate::app::SidebarListFocus;
 
-pub(super) fn draw_status(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(super) fn draw_status(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    t: &Theme,
+) {
     if area.height == 0 {
         return;
     }
     f.render_widget(Block::new().style(Style::new().bg(t.crust)), area);
-    app.version_rect = None;
+    geom.version_rect = None;
 
     let version_text = concat!("v", env!("CARGO_PKG_VERSION"));
     let dot = if app.update_available.is_some() {
@@ -20,7 +26,7 @@ pub(super) fn draw_status(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
     let click_w = display_width(version_text).saturating_add(display_width(dot)) as u16;
     let version = if click_w < area.width {
         let rect = Rect::new(area.right().saturating_sub(click_w + 1), area.y, click_w, 1);
-        app.version_rect = Some(rect);
+        geom.version_rect = Some(rect);
         let hovered = app
             .hover
             .is_some_and(|(x, y)| rect.contains(Position::new(x, y)));
@@ -77,9 +83,9 @@ pub(super) fn draw_status(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
         );
         (hits, overflow, visible)
     };
-    app.bar.hits.extend(hits);
+    geom.bar_hits.extend(hits);
     if let Some(overflow) = overflow {
-        app.bar.overflow_hits.push(overflow);
+        geom.bar_overflow_hits.push(overflow);
     }
     if visible {
         f.render_widget(
@@ -457,7 +463,10 @@ mod tests {
                 .ends_with(concat!("v", env!("CARGO_PKG_VERSION"))),
             "unexpected version suffix: {status:?}"
         );
-        let version = app.version_rect.expect("version stays clickable");
+        let version = app
+            .active_frame
+            .version_rect
+            .expect("version stays clickable");
         assert_eq!(version.right(), 119);
     }
 
@@ -483,16 +492,23 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let version = app.version_rect.expect("version stays visible");
-        assert!(app.bar.hits.iter().all(|hit| hit.rect.right() <= version.x));
+        let version = app
+            .active_frame
+            .version_rect
+            .expect("version stays visible");
+        assert!(app
+            .active_frame
+            .bar_hits
+            .iter()
+            .all(|hit| hit.rect.right() <= version.x));
 
         app.mode = Mode::Prefix;
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        assert_eq!(app.version_rect, Some(version));
+        assert_eq!(app.active_frame.version_rect, Some(version));
         assert!(
-            app.bar.hits.is_empty(),
+            app.active_frame.bar_hits.is_empty(),
             "mode guidance temporarily owns the middle lane"
         );
     }
@@ -968,7 +984,6 @@ mod tests {
             name: "review".into(),
             anchor: (4, 4),
             actions: vec![crate::app::SessionMenuItem::Start],
-            items: Vec::new(),
             selected: Some(0),
         });
         let actions = text(&app);
@@ -1005,11 +1020,20 @@ mod tests {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
         let theme = app.theme.clone();
-        draw_status(&mut target, area, &mut app, &theme);
+        let mut geom = crate::ui::FrameGeometry::default();
+        draw_status(&mut target, area, &app, &mut geom, &theme);
+        app.active_frame = geom;
 
-        let hit = app.bar.hits.first().expect("bottom widget is visible");
+        let hit = app
+            .active_frame
+            .bar_hits
+            .first()
+            .expect("bottom widget is visible");
         assert_eq!(hit.rect.width, crate::bar::MAX_BAR_REGION_WIDTH);
-        let version = app.version_rect.expect("version remains fixed");
+        let version = app
+            .active_frame
+            .version_rect
+            .expect("version remains fixed");
         assert_eq!(hit.rect.right() + 5, version.x);
     }
     /// Copy mode's guidance is clipped, never wrapped, so a row wider than the
@@ -1036,7 +1060,11 @@ mod tests {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         // The real budget, taken from the rendered layout rather than restated.
-        let budget = app.version_rect.expect("version stays visible").x;
+        let budget = app
+            .active_frame
+            .version_rect
+            .expect("version stays visible")
+            .x;
         let t = app.theme.clone();
 
         for code in crate::i18n::LANGS {

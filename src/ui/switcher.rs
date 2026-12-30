@@ -14,9 +14,16 @@ use crate::ui::RenderTarget;
 /// Rows a tappable item occupies — two, for a comfortable touch target.
 const ITEM_H: u16 = 2;
 
-pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
-    app.switcher_rects.clear();
-    app.switcher_scope_rects.clear();
+pub(super) fn draw_switcher(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    feedback: &mut crate::ui::frame_geometry::ViewportFeedback,
+    t: &Theme,
+) {
+    geom.switcher_rects.clear();
+    geom.switcher_scope_rects.clear();
     // Dim the whole screen.
     f.cover_graphics(area);
     f.dim_overlay_background(area, None, t.crust);
@@ -59,7 +66,7 @@ pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: 
         };
         let rect = Rect::new(cx, chip_y, cw, 1);
         f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
-        app.switcher_scope_rects.push((scope, rect));
+        geom.switcher_scope_rects.push((scope, rect));
         cx += cw + 1;
     }
 
@@ -90,7 +97,7 @@ pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: 
         inner.height.saturating_sub(5),
     );
 
-    let rows = app.switcher_rows();
+    let rows = app.switcher_rows_for(geom.compact);
     let hover = app.hover;
     let viewport = list.height as usize;
 
@@ -120,14 +127,14 @@ pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: 
     let max_scroll = content_height.saturating_sub(viewport);
     // Keep the cursor in view, then clamp.
     if let Some((cy, ch)) = cursor_span {
-        if cy < app.switcher_scroll {
-            app.switcher_scroll = cy;
-        } else if cy + ch > app.switcher_scroll + viewport {
-            app.switcher_scroll = cy + ch - viewport;
+        if cy < feedback.switcher_scroll {
+            feedback.switcher_scroll = cy;
+        } else if cy + ch > feedback.switcher_scroll + viewport {
+            feedback.switcher_scroll = cy + ch - viewport;
         }
     }
-    app.switcher_scroll = app.switcher_scroll.min(max_scroll);
-    let scroll = app.switcher_scroll;
+    feedback.switcher_scroll = feedback.switcher_scroll.min(max_scroll);
+    let scroll = feedback.switcher_scroll;
 
     let mut vis_item = 0usize;
     for (r, (dy, h, is_item)) in rows.iter().zip(&layout) {
@@ -171,7 +178,7 @@ pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: 
                     );
                 }
                 if let Some(tg) = target {
-                    app.switcher_rects.push((tg, rect));
+                    geom.switcher_rects.push((tg, rect));
                 }
                 vis_item += 1;
             }

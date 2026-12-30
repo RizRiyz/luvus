@@ -17,7 +17,6 @@ pub enum AgentTarget {
 pub struct AgentMenu {
     pub target: AgentTarget,
     pub anchor: (u16, u16),
-    pub items: Vec<(AgentMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
     /// Module actions offered here, snapshotted when the menu opened (docs/13 §3.8).
@@ -116,7 +115,6 @@ impl App {
         self.agent_menu = Some(AgentMenu {
             target,
             anchor: (col, row),
-            items: Vec::new(),
             selected: None,
             module_actions,
         });
@@ -124,12 +122,15 @@ impl App {
 
     /// A click inside the open AGENTS menu: run the hit item, else dismiss.
     pub fn agent_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.agent_menu.as_ref().and_then(|m| {
-            m.items
-                .iter()
-                .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-                .map(|(it, _)| *it)
-        });
+        if self.agent_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .agent_menu_items
+            .iter()
+            .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            .map(|(it, _)| *it);
         match hit {
             Some(AgentMenuItem::Divider) => {} // non-interactive; keep the menu open
             Some(it) => self.agent_menu_action(it),

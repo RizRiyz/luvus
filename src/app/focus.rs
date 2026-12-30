@@ -117,7 +117,7 @@ impl App {
     }
 
     pub(super) fn focus_dir(&mut self, dir: Dir) {
-        let area = self.last_pane_area;
+        let area = self.active_frame.pane_area;
         let current = self.layout().focus;
         self.layout_mut().focus_dir(area, dir);
         let next = self.layout().focus;

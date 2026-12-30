@@ -1,7 +1,10 @@
 //! Rendering. compute (resize PTYs) then a pure draw pass: chrome (sidebar,
 //! tab bar, status) plus the tiled panes. See docs/06-ui-rendering.md.
 
+pub mod frame_geometry;
 pub mod theme;
+pub use frame_geometry::FrameGeometry;
+use frame_geometry::ViewportFeedback;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -168,23 +171,216 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 }
 
+struct ViewportLayout {
+    compact: bool,
+    main: Rect,
+    status: Rect,
+    sidebar_left: Option<Rect>,
+    sidebar_right: Option<Rect>,
+    left_seam: Option<Rect>,
+    right_seam: Option<Rect>,
+    mobile_layout: Option<mobile::MobileLayout>,
+    tabbar: Rect,
+    pane_area: Rect,
+    commander_area: Option<Rect>,
+    focus: PaneId,
+    rects: Vec<(PaneId, Rect)>,
+    bordered: bool,
+    lone_header: bool,
+}
+
+fn compute_viewport_layout(area: Rect, app: &App, interactive: bool) -> ViewportLayout {
+    // Automatic mobile presentation is derived from this client's viewport.
+    let compact = matches!(
+        mobile::resolve_profile(area.width, app.config.layout.mobile_width),
+        mobile::MobileProfile::Mobile
+    );
+    let status_h = if compact { 0 } else { 1 };
+    let [main, status] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(status_h)]).areas(area);
+
+    // Two sidebars flank the content (docs/29). Each is shown only if visible,
+    // non-empty, and it (with the other) leaves the panes at least 24 columns —
+    // the right yields space first, then the left. A width that would fall below
+    // the minimum drops the sidebar entirely (matching the original behavior).
+    let min = crate::app::SIDEBAR_WIDTH_MIN;
+    let fit = |w: u16, budget: u16| -> u16 {
+        let w = w.min(budget.saturating_sub(24));
+        if w >= min {
+            w
+        } else {
+            0
+        }
+    };
+    let lw = if compact || !app.sidebars.left.shown() {
+        0
+    } else {
+        fit(app.sidebars.left.width, main.width)
+    };
+    let rw = if compact || !app.sidebars.right.shown() {
+        0
+    } else {
+        fit(app.sidebars.right.width, main.width.saturating_sub(lw))
+    };
+    let [left_area, content, right_area] = Layout::horizontal([
+        Constraint::Length(lw),
+        Constraint::Min(0),
+        Constraint::Length(rw),
+    ])
+    .areas(main);
+    let sidebar_left = (lw > 0).then_some(left_area);
+    let sidebar_right = (rw > 0).then_some(right_area);
+    // The draggable edge seam of each shown sidebar — the `│` column drawn by
+    // `draw_sidebar` (left sidebar's right edge, right sidebar's left edge).
+    // Recomputed every frame, so a hidden sidebar leaves `None` and its drag can
+    // never fire (docs/29).
+    let left_seam = sidebar_left.map(|a| Rect::new(a.right().saturating_sub(1), a.y, 1, a.height));
+    let right_seam = sidebar_right.map(|a| Rect::new(a.x, a.y, 1, a.height));
+
+    let mobile_layout = compact.then(|| mobile::compute_layout(content));
+    let (tabbar, full_pane_area) = if let Some(layout) = mobile_layout {
+        (layout.header, layout.content)
+    } else {
+        let [tabbar, pane_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
+        (tabbar, pane_area)
+    };
+    // The interactive Commander has its own bottom strip, rather than
+    // painting over terminal cells. Passive clients keep their full viewport.
+    let commander_height = if interactive && app.commander.is_some() {
+        app.commander_height.min(
+            full_pane_area
+                .height
+                .saturating_sub(crate::layout::MIN_PANE),
+        )
+    } else {
+        0
+    };
+    let (pane_area, commander_area) = if commander_height >= crate::app::COMMANDER_MIN_HEIGHT {
+        let [panes, commander_strip] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(commander_height)])
+                .areas(full_pane_area);
+        (panes, Some(commander_strip))
+    } else {
+        (full_pane_area, None)
+    };
+
+    let focus = app.layout().focus;
+    // Compact mode shows a single full-screen pane (like zoom) — tiling is
+    // useless on a phone; the switcher handles navigation.
+    let rects: Vec<(PaneId, Rect)> = if app.zoomed || compact {
+        vec![(focus, pane_area)]
+    } else {
+        app.layout()
+            .panes(pane_area)
+            .into_iter()
+            .map(|p| (p.id, p.rect))
+            .collect()
+    };
+    // Only frame panes when the tab is split; a lone pane needs no border.
+    let bordered = rects.len() > 1;
+    // Title visibility is shared by lone and split panes. A zoomed split keeps
+    // its one-row header even when titles are hidden so the mouse/touch restore
+    // control remains available.
+    let lone_header = !bordered && !compact && (app.config.layout.show_titles || app.zoomed);
+
+    ViewportLayout {
+        compact,
+        main,
+        status,
+        sidebar_left,
+        sidebar_right,
+        left_seam,
+        right_seam,
+        mobile_layout,
+        tabbar,
+        pane_area,
+        commander_area,
+        focus,
+        rects,
+        bordered,
+        lone_header,
+    }
+}
+
 /// The actual UI render, over a buffer we own (`RenderTarget`). The server calls
 /// this directly with its frame buffer; `render` above adapts a `Frame` to it.
 pub fn render_into(f: &mut RenderTarget, app: &mut App) {
-    render_into_mode(f, app, true);
+    let area = f.area();
+    if area.width >= 24 && area.height >= 6 && !app.workspaces.is_empty() {
+        app.refresh_core_bar_widgets();
+        if app.ws_menu.is_some() && app.ws_menu_target_index().is_none() {
+            app.ws_menu = None;
+        }
+        if app
+            .worktree_delete
+            .as_deref()
+            .is_some_and(|id| !app.workspaces.iter().any(|w| w.id == id))
+        {
+            app.worktree_delete = None;
+        }
+        if app.named_session_menu.is_none() {
+            app.session_menu = None;
+        }
+        // Warm read caches ahead of the immutable draw pass.
+        if app.workspace_query.active() {
+            let _ = app.filtered_workspace_rows();
+        }
+        if app.agent_query.active() {
+            let _ = app.filtered_agent_targets();
+        }
+        let _ = app.file_tree.visible_rows();
+
+        let layout = compute_viewport_layout(area, app, true);
+        for (id, rect) in &layout.rects {
+            let Some(content) =
+                pane_content(*rect, layout.bordered, layout.compact, layout.lone_header)
+            else {
+                continue;
+            };
+            let resized = app
+                .panes
+                .get_mut(id)
+                .map(|p| p.resize(content.width, content.height))
+                .unwrap_or(false);
+            // A real resize (e.g. switching to a tab whose panes have a different
+            // geometry) repaints the agent; note it so detection freezes briefly
+            // and a reflowed spinner can't flip the pane to "working" (docs/07).
+            if resized {
+                if let Some(search) = app.pane_search.as_mut().filter(|search| search.pane == *id) {
+                    search.invalidate_matches();
+                }
+                if let Some(s) = app.status.get_mut(id) {
+                    s.last_resize = Some(std::time::Instant::now());
+                    s.force_detect = true;
+                }
+            }
+        }
+        if !app.active_is_orch() && !app.active_is_mission() && app.active_git().is_none() {
+            let preview_rects: Vec<(PaneId, Rect)> = layout
+                .rects
+                .iter()
+                .filter_map(|(id, rect)| {
+                    pane_content(*rect, layout.bordered, layout.compact, layout.lone_header)
+                        .map(|content| (*id, content))
+                })
+                .collect();
+            app.ensure_preview_layouts(&preview_rects);
+        }
+    }
+
+    let (geom, feedback) = render_frame(f, app, true);
+    feedback.commit(app, &geom);
+    app.active_frame = geom;
 }
 
 /// Render a secondary client's viewport without letting that projection become
-/// the interactive view or resize the shared PTYs.
+/// the interactive view, resize the shared PTYs, or mutate `App` state.
 ///
-/// Luvus deliberately keeps one server-owned application state. Multi-client
-/// displays may have different dimensions, though, so the server renders each
-/// secondary viewport independently. The renderer records hit-test geometry and
-/// clamps a handful of scroll offsets as part of an ordinary interactive draw;
-/// preserve those values here so a passive projection cannot move the active
-/// client's cursor, scroll position, compact mode, or click targets.
-/// Return the passive client's content geometry before restoring all active
-/// hit-test state. Each client owns this baseline, never the shared App.
+/// Taking `&App` makes passive-client geometry and scroll isolation a
+/// compile-time guarantee: the pass produces a fresh [`FrameGeometry`] and a
+/// disposable [`ViewportFeedback`], extracts the narrow [`ClientProjection`],
+/// and drops the rest.
 pub(crate) struct ClientProjection {
     pub pane_content: Vec<(PaneId, Rect)>,
     pub hyperlinks: Vec<crate::app::RenderedHyperlink>,
@@ -202,352 +398,9 @@ pub(crate) fn workspace_picker_modal_rect(area: Rect, mobile: bool) -> Rect {
     picker::workspace_picker_modal_rect(area, mobile)
 }
 
-pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientProjection {
-    let compact = app.compact;
-    let last_main_area = app.last_main_area;
-    let last_pane_area = app.last_pane_area;
-    let left_seam = app.left_seam;
-    let right_seam = app.right_seam;
-    let last_cursor = app.last_cursor;
-    let workspaces_scroll = app.workspaces_scroll;
-    let agents_scroll = app.agents_scroll;
-    let last_active_ws_shown = app.last_active_ws_shown;
-    let switcher_scroll = app.switcher_scroll;
-    let named_session_scroll = app.named_session_menu.as_ref().map(|menu| menu.scroll);
-    let orch_scroll = app.orch_scroll;
-    let orch_detail_scroll = app.orch_detail_scroll;
-    let orch_area = app.orch_area;
-    let orch_hits = std::mem::take(&mut app.orch_hits);
-    let mission_scroll = app.mission_scroll;
-    let mission_area = app.mission_area;
-    let mission_refresh_rect = app.mission_refresh_rect;
-    let changelog_scroll = app.changelog_scroll;
-    let file_tree_scroll = app.file_tree.scroll;
-    let dock_query_geometry = (
-        app.workspace_clear_rect,
-        app.workspace_clear_is_search,
-        app.agent_clear_rect,
-        app.agent_clear_is_search,
-        app.file_search_clear_rect,
-        app.file_filter_clear_rect,
-        app.file_clear_is_search,
-        app.diff_clear_rect,
-        app.diff_clear_is_search,
-    );
-    // Popup scroll offsets and geometry are recorded by an ordinary draw, and a
-    // projection renders at its own size — so keep them out of its way.
-    let menu_scroll = std::mem::take(&mut app.menu_scroll);
-
-    // Geometry collections are write-only outputs of a render. Move the active
-    // client's values aside instead of cloning them on every secondary frame.
-    let pane_rects = std::mem::take(&mut app.pane_rects);
-    let pane_content_rects = std::mem::take(&mut app.pane_content_rects);
-    let rendered_hyperlinks = std::mem::take(&mut app.rendered_hyperlinks);
-    let pane_title_rects = std::mem::take(&mut app.pane_title_rects);
-    let tab_rects = std::mem::take(&mut app.tab_rects);
-    let tab_close_rects = std::mem::take(&mut app.tab_close_rects);
-    let ws_rects = std::mem::take(&mut app.ws_rects);
-    let workspace_hit_ids = std::mem::take(&mut app.workspace_hit_ids);
-    let session_hit_ids = std::mem::take(&mut app.session_hit_ids);
-    let git_section_rects = std::mem::take(&mut app.git_section_rects);
-    let agents_filter_rects = std::mem::take(&mut app.agents_filter_rects);
-    let agents_elsewhere_rect = app.agents_elsewhere_rect;
-    let agent_rects = std::mem::take(&mut app.agent_rects);
-    let automation_rects = std::mem::take(&mut app.automation_rects);
-    let session_rects = std::mem::take(&mut app.session_rects);
-    let file_tree_rects = std::mem::take(&mut app.file_tree_rects);
-    let file_hit_paths = std::mem::take(&mut app.file_hit_paths);
-    let files_mode_rects = std::mem::take(&mut app.files_mode_rects);
-    let diff_row_rects = std::mem::take(&mut app.diff_row_rects);
-    let diff_hit_keys = std::mem::take(&mut app.diff_hit_keys);
-    let diff_source_rects = std::mem::take(&mut app.diff_source_rects);
-    let diff_note_rects = std::mem::take(&mut app.diff_note_rects);
-    let preview_link_rects = std::mem::take(&mut app.preview_link_rects);
-    let module_dock_rects = std::mem::take(&mut app.module_dock_rects);
-    let dock_dividers = std::mem::take(&mut app.dock_dividers);
-    let picker_rects = std::mem::take(&mut app.picker_rects);
-    let worktree_open_rects = std::mem::take(&mut app.worktree_open_rects);
-    let worktree_prompt_rect = app.worktree_prompt_rect;
-    let settings_tab_rects = std::mem::take(&mut app.settings_tab_rects);
-    let settings_ctl_rects = std::mem::take(&mut app.settings_ctl_rects);
-    let settings_theme_remove_rects = std::mem::take(&mut app.settings_theme_remove_rects);
-    let settings_arrow_rects = std::mem::take(&mut app.settings_arrow_rects);
-    let changelog_link_rects = std::mem::take(&mut app.changelog_link_rects);
-    let changelog_copy_rects = std::mem::take(&mut app.changelog_copy_rects);
-    let switcher_rects = std::mem::take(&mut app.switcher_rects);
-    let switcher_scope_rects = std::mem::take(&mut app.switcher_scope_rects);
-    let named_session_row_rects = std::mem::take(&mut app.named_session_row_rects);
-    let mission_rows = std::mem::take(&mut app.mission_rows);
-    let mission_scope_rects = std::mem::take(&mut app.mission_scope_rects);
-    let mission_automation_rects = std::mem::take(&mut app.mission_automation_rects);
-    let mission_row_rects = std::mem::take(&mut app.mission_row_rects);
-    let bar_hits = std::mem::take(&mut app.bar.hits);
-    let bar_overflow_hits = std::mem::take(&mut app.bar.overflow_hits);
-    let bar_overflow = app.bar.overflow.clone();
-    let search_geometry = app.search.as_mut().map(|search| {
-        (
-            std::mem::take(&mut search.rects),
-            std::mem::take(&mut search.scope_rects),
-        )
-    });
-    let ws_menu_state = app.ws_menu.as_mut().map(|menu| {
-        (
-            std::mem::take(&mut menu.items),
-            std::mem::take(&mut menu.quick_rects),
-            menu.quick_open,
-            menu.quick_selected,
-        )
-    });
-    let tab_menu_state = app.tab_menu.as_mut().map(|menu| {
-        (
-            std::mem::take(&mut menu.items),
-            std::mem::take(&mut menu.swap_rects),
-            menu.swap_open,
-        )
-    });
-    let pane_menu_state = app.pane_menu.as_mut().map(|menu| {
-        (
-            std::mem::take(&mut menu.items),
-            std::mem::take(&mut menu.tab_rects),
-            menu.move_open,
-        )
-    });
-    let agent_menu_items = app
-        .agent_menu
-        .as_mut()
-        .map(|menu| std::mem::take(&mut menu.items));
-    let file_menu_items = app
-        .file_menu
-        .as_mut()
-        .map(|menu| std::mem::take(&mut menu.items));
-    let diff_menu_items = app
-        .diff_menu
-        .as_mut()
-        .map(|menu| std::mem::take(&mut menu.items));
-    let orch_menu_items = app
-        .orch_menu
-        .as_mut()
-        .map(|menu| std::mem::take(&mut menu.items));
-    let dock_menu_rects = app
-        .dock_menu
-        .as_mut()
-        .map(|menu| std::mem::take(&mut menu.rects));
-
-    let settings_icon_rect = app.settings_icon_rect;
-    let sidebar_toggle_rect = app.sidebar_toggle_rect;
-    let right_sidebar_toggle_rect = app.right_sidebar_toggle_rect;
-    let client_shell_dock_rect = app.client_shell_dock_rect;
-    let version_rect = app.version_rect;
-    let files_area = app.files_area;
-    let workspaces_area = app.workspaces_area;
-    let agents_area = app.agents_area;
-    let pane_close_rect = app.pane_close_rect;
-    let pane_zoom_rect = app.pane_zoom_rect;
-    let tab_prev_rect = app.tab_prev_rect;
-    let tab_next_rect = app.tab_next_rect;
-    let new_ws_rect = app.new_ws_rect;
-    let switcher_button_rect = app.switcher_button_rect;
-    let mobile_pane_prev_rect = app.mobile_pane_prev_rect;
-    let mobile_pane_next_rect = app.mobile_pane_next_rect;
-    let switcher_close_rect = app.switcher_close_rect;
-    let named_session_slot_rect = app.named_session_slot_rect;
-    let named_session_button_rect = app.named_session_button_rect;
-    let named_session_menu_rect = app.named_session_menu_rect;
-    let named_session_close_rect = app.named_session_close_rect;
-    let settings_modal_rect = app.settings_modal_rect;
-    let settings_close_rect = app.settings_close_rect;
-    let changelog_modal_rect = app.changelog_modal_rect;
-    let changelog_close_rect = app.changelog_close_rect;
-    let changelog_check_rect = app.changelog_check_rect;
-    let modal_commit_rect = app.modal_commit_rect;
-    let modal_cancel_rect = app.modal_cancel_rect;
-
-    // Git rendering also stores its list viewport and clamps detail scroll.
-    let git_view = app.active_git_mut().map(|git| {
-        (
-            git.id,
-            git.scroll,
-            git.list_area,
-            git.contributors_more_rect,
-        )
-    });
-
-    render_into_mode(f, app, false);
-
-    let projected_shell_dock = app.client_shell_dock_rect;
-    let projected_left_seam = app.left_seam;
-    let projected_right_seam = app.right_seam;
-    let projected_main_area = app.last_main_area;
-    let projected_pane_area = app.last_pane_area;
-    let projected_shell_overlay = f.overlay();
-    let projected_session_slot = app.named_session_slot_rect;
-    let projected_session_button = app.named_session_button_rect;
-
-    app.compact = compact;
-    app.last_main_area = last_main_area;
-    app.last_pane_area = last_pane_area;
-    app.left_seam = left_seam;
-    app.right_seam = right_seam;
-    app.last_cursor = last_cursor;
-    app.workspaces_scroll = workspaces_scroll;
-    app.agents_scroll = agents_scroll;
-    app.last_active_ws_shown = last_active_ws_shown;
-    app.switcher_scroll = switcher_scroll;
-    if let (Some(scroll), Some(menu)) = (named_session_scroll, app.named_session_menu.as_mut()) {
-        menu.scroll = scroll;
-    }
-    app.orch_scroll = orch_scroll;
-    app.orch_detail_scroll = orch_detail_scroll;
-    app.orch_area = orch_area;
-    app.orch_hits = orch_hits;
-    app.mission_scroll = mission_scroll;
-    app.mission_area = mission_area;
-    app.mission_refresh_rect = mission_refresh_rect;
-    app.changelog_scroll = changelog_scroll;
-    app.file_tree.scroll = file_tree_scroll;
-    app.menu_scroll = menu_scroll;
-    app.pane_rects = pane_rects;
-    let projected_content = std::mem::replace(&mut app.pane_content_rects, pane_content_rects);
-    let projected_hyperlinks = std::mem::replace(&mut app.rendered_hyperlinks, rendered_hyperlinks);
-    app.pane_title_rects = pane_title_rects;
-    app.tab_rects = tab_rects;
-    app.tab_close_rects = tab_close_rects;
-    app.ws_rects = ws_rects;
-    app.workspace_hit_ids = workspace_hit_ids;
-    app.session_hit_ids = session_hit_ids;
-    app.git_section_rects = git_section_rects;
-    app.agents_filter_rects = agents_filter_rects;
-    app.agents_elsewhere_rect = agents_elsewhere_rect;
-    app.agent_rects = agent_rects;
-    app.automation_rects = automation_rects;
-    app.session_rects = session_rects;
-    app.file_tree_rects = file_tree_rects;
-    app.file_hit_paths = file_hit_paths;
-    app.files_mode_rects = files_mode_rects;
-    app.diff_row_rects = diff_row_rects;
-    app.diff_hit_keys = diff_hit_keys;
-    (
-        app.workspace_clear_rect,
-        app.workspace_clear_is_search,
-        app.agent_clear_rect,
-        app.agent_clear_is_search,
-        app.file_search_clear_rect,
-        app.file_filter_clear_rect,
-        app.file_clear_is_search,
-        app.diff_clear_rect,
-        app.diff_clear_is_search,
-    ) = dock_query_geometry;
-    app.diff_source_rects = diff_source_rects;
-    app.diff_note_rects = diff_note_rects;
-    app.preview_link_rects = preview_link_rects;
-    app.module_dock_rects = module_dock_rects;
-    app.dock_dividers = dock_dividers;
-    app.picker_rects = picker_rects;
-    app.worktree_open_rects = worktree_open_rects;
-    app.worktree_prompt_rect = worktree_prompt_rect;
-    app.settings_tab_rects = settings_tab_rects;
-    app.settings_ctl_rects = settings_ctl_rects;
-    app.settings_theme_remove_rects = settings_theme_remove_rects;
-    app.settings_arrow_rects = settings_arrow_rects;
-    app.changelog_link_rects = changelog_link_rects;
-    app.changelog_copy_rects = changelog_copy_rects;
-    app.switcher_rects = switcher_rects;
-    app.switcher_scope_rects = switcher_scope_rects;
-    app.named_session_row_rects = named_session_row_rects;
-    app.mission_rows = mission_rows;
-    app.mission_scope_rects = mission_scope_rects;
-    app.mission_automation_rects = mission_automation_rects;
-    app.mission_row_rects = mission_row_rects;
-    app.bar.hits = bar_hits;
-    app.bar.overflow_hits = bar_overflow_hits;
-    app.bar.overflow = bar_overflow;
-    app.named_session_slot_rect = named_session_slot_rect;
-    app.named_session_button_rect = named_session_button_rect;
-    app.named_session_menu_rect = named_session_menu_rect;
-    app.named_session_close_rect = named_session_close_rect;
-    if let (Some(geometry), Some(search)) = (search_geometry, app.search.as_mut()) {
-        (search.rects, search.scope_rects) = geometry;
-    }
-    if let (Some(state), Some(menu)) = (ws_menu_state, app.ws_menu.as_mut()) {
-        (
-            menu.items,
-            menu.quick_rects,
-            menu.quick_open,
-            menu.quick_selected,
-        ) = state;
-    }
-    if let (Some((items, swap_rects, swap_open)), Some(menu)) =
-        (tab_menu_state, app.tab_menu.as_mut())
-    {
-        menu.items = items;
-        menu.swap_rects = swap_rects;
-        menu.swap_open = swap_open;
-    }
-    if let (Some((items, tab_rects, move_open)), Some(menu)) =
-        (pane_menu_state, app.pane_menu.as_mut())
-    {
-        menu.items = items;
-        menu.tab_rects = tab_rects;
-        menu.move_open = move_open;
-    }
-    if let (Some(items), Some(menu)) = (agent_menu_items, app.agent_menu.as_mut()) {
-        menu.items = items;
-    }
-    if let (Some(items), Some(menu)) = (file_menu_items, app.file_menu.as_mut()) {
-        menu.items = items;
-    }
-    if let (Some(items), Some(menu)) = (diff_menu_items, app.diff_menu.as_mut()) {
-        menu.items = items;
-    }
-    if let (Some(items), Some(menu)) = (orch_menu_items, app.orch_menu.as_mut()) {
-        menu.items = items;
-    }
-    if let (Some(rects), Some(menu)) = (dock_menu_rects, app.dock_menu.as_mut()) {
-        menu.rects = rects;
-    }
-    app.settings_icon_rect = settings_icon_rect;
-    app.sidebar_toggle_rect = sidebar_toggle_rect;
-    app.right_sidebar_toggle_rect = right_sidebar_toggle_rect;
-    app.client_shell_dock_rect = client_shell_dock_rect;
-    app.version_rect = version_rect;
-    app.files_area = files_area;
-    app.workspaces_area = workspaces_area;
-    app.agents_area = agents_area;
-    app.pane_close_rect = pane_close_rect;
-    app.pane_zoom_rect = pane_zoom_rect;
-    app.tab_prev_rect = tab_prev_rect;
-    app.tab_next_rect = tab_next_rect;
-    app.new_ws_rect = new_ws_rect;
-    app.switcher_button_rect = switcher_button_rect;
-    app.mobile_pane_prev_rect = mobile_pane_prev_rect;
-    app.mobile_pane_next_rect = mobile_pane_next_rect;
-    app.switcher_close_rect = switcher_close_rect;
-    app.settings_modal_rect = settings_modal_rect;
-    app.settings_close_rect = settings_close_rect;
-    app.changelog_modal_rect = changelog_modal_rect;
-    app.changelog_close_rect = changelog_close_rect;
-    app.changelog_check_rect = changelog_check_rect;
-    app.modal_commit_rect = modal_commit_rect;
-    app.modal_cancel_rect = modal_cancel_rect;
-    if let Some((id, scroll, list_area, contributors_more_rect)) = git_view {
-        if let Some(git) = app.active_git_mut().filter(|git| git.id == id) {
-            git.scroll = scroll;
-            git.list_area = list_area;
-            git.contributors_more_rect = contributors_more_rect;
-        }
-    }
-    ClientProjection {
-        pane_content: projected_content,
-        hyperlinks: projected_hyperlinks,
-        shell_dock: projected_shell_dock,
-        left_seam: projected_left_seam,
-        right_seam: projected_right_seam,
-        main_area: projected_main_area,
-        pane_area: projected_pane_area,
-        shell_overlay: projected_shell_overlay,
-        session_slot: projected_session_slot,
-        session_button: projected_session_button,
-    }
+pub(crate) fn render_projection(f: &mut RenderTarget, app: &App) -> ClientProjection {
+    let (geom, _feedback) = render_frame(f, app, false);
+    geom.into_client_projection(f.overlay())
 }
 
 /// Whether a PTY-only frame may reuse a client's complete UI buffer.
@@ -611,7 +464,11 @@ pub(crate) fn patch_terminal_damage(
     panes::patch_terminal_damage(target, app, content_rects, snapshots, hyperlinks)
 }
 
-fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
+fn render_frame(
+    f: &mut RenderTarget,
+    app: &App,
+    interactive: bool,
+) -> (FrameGeometry, ViewportFeedback) {
     f.overlay = None;
     f.overlay_owns_input = false;
     f.overlay_dims_background = false;
@@ -623,39 +480,20 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     if app.search_flash.is_some() || app.pane_search.is_some() {
         f.cover_graphics(f.area());
     }
-    let t = app.theme.clone();
+    let t = &app.theme;
     // The active i18n catalog (Copy `&'static`), passed to draw fns that don't
     // get the whole `App` (picker, git tab) so all chrome is localized (docs/21).
     let cat = app.catalog;
     let area = f.area();
     f.render_widget(Block::new().style(Style::new().bg(t.mantle)), area);
-    app.bar.hits.clear();
-    app.bar.overflow_hits.clear();
-    app.menu_scroll.begin_frame();
-    app.mission_row_rects.clear();
-    app.mission_automation_rects.clear();
-    app.automation_rects.clear();
-    app.orch_hits.clear();
-    app.rendered_hyperlinks.clear();
-    // Cleared with the other per-frame hit geometry, above every early return:
-    // a frame that bails out (window too small, no workspace yet) must not
-    // leave a dock divider behind as a live drag target.
-    app.dock_dividers.clear();
-    app.workspace_clear_rect = None;
-    app.agent_clear_rect = None;
-    app.file_search_clear_rect = None;
-    app.file_filter_clear_rect = None;
-    app.diff_clear_rect = None;
-    app.agents_elsewhere_rect = None;
-    app.client_shell_dock_rect = None;
-    app.left_seam = None;
-    app.right_seam = None;
-    app.last_main_area = Rect::ZERO;
-    app.last_pane_area = Rect::ZERO;
-    app.named_session_slot_rect = None;
-    app.named_session_button_rect = None;
-    app.mobile_pane_prev_rect = None;
-    app.mobile_pane_next_rect = None;
+
+    // Every render starts from a fresh FrameGeometry — early returns leave zero
+    // stale hit targets without manual clearing lists.
+    let mut geom = FrameGeometry {
+        bar_generation: app.bar.geometry_generation,
+        ..FrameGeometry::default()
+    };
+    let mut feedback = ViewportFeedback::from_app(app);
 
     // An absurdly small window can't hold the chrome — say so instead of
     // drawing degraded fragments. (Every draw fn is underflow-safe regardless;
@@ -670,7 +508,7 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
                 Rect::new(area.x, y, area.width, 1),
             );
         }
-        return;
+        return (geom, feedback);
     }
 
     // Restore or shell startup can fail before a workspace exists. Keep this
@@ -678,196 +516,32 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     // immediately create a real home terminal and never use this surface.
     if app.workspaces.is_empty() {
         f.render_widget(Block::new().style(Style::new().bg(t.mantle)), area);
-        app.pane_rects.clear();
-        app.pane_content_rects.clear();
-        app.pane_title_rects.clear();
-        app.tab_rects.clear();
-        app.tab_close_rects.clear();
-        app.ws_rects.clear();
-        app.agents_filter_rects.clear();
-        app.agents_elsewhere_rect = None;
-        app.agent_rects.clear();
-        app.automation_rects.clear();
-        app.session_rects.clear();
-        app.new_ws_rect = None;
-        app.last_cursor = None;
         if let Some((text, _)) = &app.toast {
-            draw_toast(f, area, text, &t, app);
+            draw_toast(f, area, text, t, &geom);
         }
-        return;
+        return (geom, feedback);
     }
 
-    // Automatic mobile presentation is derived from this client's viewport.
-    // `app.compact` remains a compatibility flag for existing compact renderers,
-    // but it is never persisted and projection rendering restores it afterward.
-    app.compact = matches!(
-        mobile::resolve_profile(area.width, app.config.layout.mobile_width),
-        mobile::MobileProfile::Mobile
-    );
-    app.refresh_core_bar_widgets();
-    let status_h = if app.compact { 0 } else { 1 };
-    let [main, status] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(status_h)]).areas(area);
-    // Stored so an in-flight sidebar-edge drag can map a cursor column to a width
-    // off the correct edge (docs/29).
-    app.last_main_area = main;
+    let layout = compute_viewport_layout(area, app, interactive);
+    geom.compact = layout.compact;
+    geom.main_area = layout.main;
+    geom.left_seam = layout.left_seam;
+    geom.right_seam = layout.right_seam;
+    geom.pane_area = layout.pane_area;
+    geom.commander_area = layout.commander_area;
 
-    // Two sidebars flank the content (docs/29). Each is shown only if visible,
-    // non-empty, and it (with the other) leaves the panes at least 24 columns —
-    // the right yields space first, then the left. A width that would fall below
-    // the minimum drops the sidebar entirely (matching the original behavior).
-    let min = crate::app::SIDEBAR_WIDTH_MIN;
-    let fit = |w: u16, budget: u16| -> u16 {
-        let w = w.min(budget.saturating_sub(24));
-        if w >= min {
-            w
-        } else {
-            0
-        }
-    };
-    let lw = if app.compact || !app.sidebars.left.shown() {
-        0
-    } else {
-        fit(app.sidebars.left.width, main.width)
-    };
-    let rw = if app.compact || !app.sidebars.right.shown() {
-        0
-    } else {
-        fit(app.sidebars.right.width, main.width.saturating_sub(lw))
-    };
-    let [left_area, content, right_area] = Layout::horizontal([
-        Constraint::Length(lw),
-        Constraint::Min(0),
-        Constraint::Length(rw),
-    ])
-    .areas(main);
-    let sidebar_left = (lw > 0).then_some(left_area);
-    let sidebar_right = (rw > 0).then_some(right_area);
-    // The draggable edge seam of each shown sidebar — the `│` column drawn by
-    // `draw_sidebar` (left sidebar's right edge, right sidebar's left edge).
-    // Recomputed every frame, so a hidden sidebar leaves `None` and its drag can
-    // never fire (docs/29).
-    app.left_seam = sidebar_left.map(|a| Rect::new(a.right().saturating_sub(1), a.y, 1, a.height));
-    app.right_seam = sidebar_right.map(|a| Rect::new(a.x, a.y, 1, a.height));
-
-    let mobile_layout = app.compact.then(|| mobile::compute_layout(content));
-    let (tabbar, full_pane_area) = if let Some(layout) = mobile_layout {
-        (layout.header, layout.content)
-    } else {
-        let [tabbar, pane_area] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
-        (tabbar, pane_area)
-    };
-    // The interactive Commander has its own bottom strip, rather than
-    // painting over terminal cells. Passive clients keep their full viewport.
-    let commander_height = if resize_panes && app.commander.is_some() {
-        app.commander_height.min(
-            full_pane_area
-                .height
-                .saturating_sub(crate::layout::MIN_PANE),
-        )
-    } else {
-        0
-    };
-    let (pane_area, commander_area) = if commander_height >= crate::app::COMMANDER_MIN_HEIGHT {
-        let [panes, commander_strip] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(commander_height)])
-                .areas(full_pane_area);
-        (panes, Some(commander_strip))
-    } else {
-        (full_pane_area, None)
-    };
-    if resize_panes {
-        app.commander_area = commander_area;
-    }
-
-    app.last_pane_area = pane_area;
-
-    let focus = app.layout().focus;
-    // Compact mode shows a single full-screen pane (like zoom) — tiling is
-    // useless on a phone; the switcher handles navigation.
-    let rects: Vec<(PaneId, Rect)> = if app.zoomed || app.compact {
-        vec![(focus, pane_area)]
-    } else {
-        app.layout()
-            .panes(pane_area)
-            .into_iter()
-            .map(|p| (p.id, p.rect))
-            .collect()
-    };
-    // Only frame panes when the tab is split; a lone pane needs no border.
-    let bordered = rects.len() > 1;
-    // Title visibility is shared by lone and split panes. A zoomed split keeps
-    // its one-row header even when titles are hidden so the mouse/touch restore
-    // control remains available.
-    let lone_header = !bordered && !app.compact && (app.config.layout.show_titles || app.zoomed);
-    if resize_panes {
-        for (id, rect) in &rects {
-            let Some(content) = pane_content(*rect, bordered, app.compact, lone_header) else {
-                continue;
-            };
-            let resized = app
-                .panes
-                .get_mut(id)
-                .map(|p| p.resize(content.width, content.height))
-                .unwrap_or(false);
-            // A real resize (e.g. switching to a tab whose panes have a different
-            // geometry) repaints the agent; note it so detection freezes briefly
-            // and a reflowed spinner can't flip the pane to "working" (docs/07).
-            if resized {
-                if let Some(search) = app.pane_search.as_mut().filter(|search| search.pane == *id) {
-                    search.invalidate_matches();
-                }
-                if let Some(s) = app.status.get_mut(id) {
-                    s.last_resize = Some(std::time::Instant::now());
-                    s.force_detect = true;
-                }
-            }
-        }
-    }
-
-    // Clear every dock/sidebar hit-geometry up front, then let each drawn dock
-    // set its own. A dock mounted nowhere (or a hidden sidebar) leaves its rects
-    // zeroed, so nothing fires from under a widened pane area (docs/29).
-    app.settings_icon_rect = None;
-    app.named_session_slot_rect = None;
-    app.named_session_button_rect = None;
-    app.sidebar_toggle_rect = None;
-    app.right_sidebar_toggle_rect = None;
-    app.version_rect = None;
-    app.workspaces_area = Rect::ZERO;
-    app.agents_area = Rect::ZERO;
-    app.workspace_clear_rect = None;
-    app.agent_clear_rect = None;
-    app.file_search_clear_rect = None;
-    app.file_filter_clear_rect = None;
-    app.diff_clear_rect = None;
-    app.file_hit_paths.clear();
-    app.workspace_hit_ids.clear();
-    app.session_hit_ids.clear();
-    app.diff_hit_keys.clear();
-    app.agents_filter_rects.clear();
-    app.agents_elsewhere_rect = None;
-    app.module_dock_rects.clear();
-    // The FILES dock's geometry must be zeroed here too, or its row rects go stale
-    // when it isn't drawn this frame (its sidebar hidden, or the dock moved/off as
-    // the user rearranges docks). A left click checks `file_tree_rects` before
-    // `ws_rects`, so a stale file rect left over a relocated WORKSPACES row opens a
-    // file instead of switching workspace (docs/29 + docs/38).
-    app.files_area = Rect::ZERO;
-    app.file_tree_rects.clear();
-    app.files_mode_rects.clear();
-    app.diff_row_rects.clear();
-    app.diff_source_rects.clear();
-    app.diff_note_rects.clear();
     let mut ws_rects = Vec::new();
     let mut agent_rects = Vec::new();
     let mut automation_rects = Vec::new();
     let mut session_rects = Vec::new();
     let mut new_ws_rect = None;
-    for (opt, side) in [(sidebar_left, Side::Left), (sidebar_right, Side::Right)] {
+    for (opt, side) in [
+        (layout.sidebar_left, Side::Left),
+        (layout.sidebar_right, Side::Right),
+    ] {
         if let Some(s) = opt {
-            let (w, a, scheduled, se, n) = sidebar::draw_sidebar(f, side, s, app, &t);
+            let (w, a, scheduled, se, n) =
+                sidebar::draw_sidebar(f, side, s, app, &mut geom, &mut feedback, t);
             ws_rects.extend(w);
             agent_rects.extend(a);
             automation_rects.extend(scheduled);
@@ -875,46 +549,56 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
             new_ws_rect = new_ws_rect.or(n);
         }
     }
-    let (tab_rects, tab_close_rects, tab_prev, tab_next) = if let Some(layout) = mobile_layout {
-        app.sidebar_toggle_rect = None;
-        app.right_sidebar_toggle_rect = None;
-        mobile::render_header(f, layout, app, &t);
-        (Vec::new(), Vec::new(), None, None)
-    } else {
-        tabbar::draw_tabbar(f, tabbar, app, &t)
-    };
+    let (tab_rects, tab_close_rects, tab_prev, tab_next) =
+        if let Some(mobile_layout) = layout.mobile_layout {
+            geom.sidebar_toggle_rect = None;
+            geom.right_sidebar_toggle_rect = None;
+            mobile::render_header(f, mobile_layout, app, &mut geom, t);
+            (Vec::new(), Vec::new(), None, None)
+        } else {
+            tabbar::draw_tabbar(f, layout.tabbar, app, &mut geom, t)
+        };
     // Behind the panes, use the (dark) pane background.
-    f.render_widget(Block::new().style(Style::new().bg(t.mantle)), pane_area);
+    f.render_widget(
+        Block::new().style(Style::new().bg(t.mantle)),
+        layout.pane_area,
+    );
     // The focused pane's ✕ close and ⤢ zoom buttons, for mouse hit-testing.
-    let focused_rect = bordered
-        .then(|| rects.iter().find(|(id, _)| *id == focus).map(|(_, r)| *r))
+    let focused_rect = layout
+        .bordered
+        .then(|| {
+            layout
+                .rects
+                .iter()
+                .find(|(id, _)| *id == layout.focus)
+                .map(|(_, r)| *r)
+        })
         .flatten();
-    app.pane_close_rect = focused_rect.and_then(|r| pane_close_rect(r, bordered));
+    geom.pane_close_rect = focused_rect.and_then(|r| pane_close_rect(r, layout.bordered));
     // Zoom button: the split-title ⤢ when bordered, else the lone-header ⤡ that
     // restores a *zoomed* single pane (so a phone can un-zoom).
-    app.pane_zoom_rect = if bordered {
-        focused_rect.and_then(|r| pane_zoom_rect(r, bordered))
+    geom.pane_zoom_rect = if layout.bordered {
+        focused_rect.and_then(|r| pane_zoom_rect(r, layout.bordered))
     } else if app.zoomed {
-        rects
+        layout
+            .rects
             .iter()
-            .find(|(id, _)| *id == focus)
+            .find(|(id, _)| *id == layout.focus)
             .map(|(_, r)| lone_zoom_rect(*r))
             .filter(|r| r.width >= 3)
     } else {
         None
     };
+
     // A git tab / orchestration board fills the pane area with a dashboard
     // instead of terminals.
     let mut git_section_rects = Vec::new();
     let mut title_rects: Vec<(PaneId, Rect)> = Vec::new();
-    // Captured before the `active_git_mut` borrow below; the dashboards drop
-    // their keyboard-hint footer on a phone (docs/18) and give it to the list.
-    let compact = app.compact;
     let cursor = if app.active_is_orch() {
-        app.orch_area = pane_area;
+        geom.orch_area = layout.pane_area;
         let rendered = board::render(
             f,
-            pane_area,
+            layout.pane_area,
             &app.orch,
             &app.automation,
             app.orch_scroll,
@@ -922,25 +606,24 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
             app.orch_automation_cursor,
             app.orch_view,
             app.orch_flow_mode,
-            compact,
+            layout.compact,
             app.hover,
             cat,
-            &t,
+            t,
         );
-        app.orch_scroll = rendered.scroll;
-        app.orch_hits = rendered.hits;
+        feedback.orch_scroll = rendered.scroll;
+        geom.orch_hits = rendered.hits;
         None
     } else if app.active_is_mission() {
-        // Mission Control (docs/54): rows are precomputed from `App` first (so the
-        // render borrows nothing mutable), stashed for keyboard activation, then
-        // drawn; the scroll offset is written back.
-        app.mission_area = pane_area;
+        // Mission Control (docs/54): rows are precomputed from `App`, stashed in
+        // `ViewportFeedback` for keyboard activation, then drawn.
+        geom.mission_area = layout.pane_area;
         let rows = app.build_mission_rows();
         let automation_health = app.automation.health();
         let automation_rows = app.automation_views();
         let rendered = mission::render(
             f,
-            pane_area,
+            layout.pane_area,
             &rows,
             app.mission_scroll,
             app.mission_cursor,
@@ -950,35 +633,35 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
             app.config.mission_budget,
             automation_health,
             &automation_rows,
-            compact,
+            layout.compact,
             cat,
-            &t,
+            t,
         );
-        app.mission_scroll = rendered.scroll;
-        app.mission_scope_rects = rendered.scope_rects;
-        app.mission_refresh_rect = rendered.refresh_rect;
-        app.mission_automation_rects = rendered.automation_rects;
-        app.mission_row_rects = rendered.row_rects;
-        app.mission_rows = rows;
+        feedback.mission_scroll = rendered.scroll;
+        geom.mission_scope_rects = rendered.scope_rects;
+        geom.mission_refresh_rect = rendered.refresh_rect;
+        geom.mission_automation_rects = rendered.automation_rects;
+        geom.mission_row_rects = rendered.row_rects;
+        feedback.mission_rows = Some(rows);
         None
-    } else if let Some(g) = app.active_git_mut() {
-        git_section_rects = git::render(f, pane_area, g, compact, cat, &t);
+    } else if let Some(g) = app.active_git() {
+        let rendered = git::render(f, layout.pane_area, g, layout.compact, cat, t);
+        git_section_rects = rendered.section_rects;
+        feedback.git = Some(rendered.feedback);
         None
     } else {
-        let preview_rects: Vec<(PaneId, Rect)> = rects
-            .iter()
-            .filter_map(|(id, rect)| {
-                pane_content(*rect, bordered, app.compact, lone_header)
-                    .map(|content| (*id, content))
-            })
-            .collect();
-        if resize_panes {
-            app.ensure_preview_layouts(&preview_rects);
-        }
-        let cursor = panes::draw_panes(f, &rects, bordered, lone_header, app, &t);
+        let cursor = panes::draw_panes(
+            f,
+            &layout.rects,
+            layout.bordered,
+            layout.lone_header,
+            app,
+            &mut geom,
+            t,
+        );
         // Draw all pane borders in one overlay pass (manual cell-by-cell), then
         // the dot+path+close titles ON each top border row.
-        if bordered {
+        if layout.bordered {
             let border_focus = app
                 .pane_navigation
                 .filter(|navigation| {
@@ -986,201 +669,198 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
                         && navigation.workspace == app.active_ws
                         && navigation.tab == app.ws().active_tab
                 })
-                .map_or(Some(focus), |navigation| match navigation.candidate {
-                    PaneNavigationTarget::Pane(pane) if rects.iter().any(|(id, _)| *id == pane) => {
-                        Some(pane)
+                .map_or(Some(layout.focus), |navigation| {
+                    match navigation.candidate {
+                        PaneNavigationTarget::Pane(pane)
+                            if layout.rects.iter().any(|(id, _)| *id == pane) =>
+                        {
+                            Some(pane)
+                        }
+                        PaneNavigationTarget::Pane(_) => Some(layout.focus),
+                        PaneNavigationTarget::Commander => None,
                     }
-                    PaneNavigationTarget::Pane(_) => Some(focus),
-                    PaneNavigationTarget::Commander => None,
                 });
             let hover_divider = if app.mode == Mode::PaneNavigate {
                 None
             } else {
                 app.hover_divider.as_ref()
             };
-            borders::render_pane_borders(f, &rects, border_focus, hover_divider, &t);
+            borders::render_pane_borders(f, &layout.rects, border_focus, hover_divider, t);
             if app.config.layout.show_titles {
-                title_rects = panes::draw_pane_titles(f, &rects, focus, app, &t);
+                title_rects = panes::draw_pane_titles(f, &layout.rects, layout.focus, app, t);
             }
         }
         cursor
     };
-    app.git_section_rects = git_section_rects;
-    app.pane_title_rects = title_rects;
+    geom.git_section_rects = git_section_rects;
+    geom.pane_title_rects = title_rects;
     // Per-pane content rects so mouse drags map to grid cells for text selection
     // (a git tab has no selectable terminal panes).
-    app.pane_content_rects =
+    geom.pane_content_rects =
         if app.active_is_git() || app.active_is_orch() || app.active_is_mission() {
             Vec::new()
         } else {
-            rects
+            layout
+                .rects
                 .iter()
                 .filter_map(|(id, r)| {
-                    pane_content(*r, bordered, app.compact, lone_header).map(|c| (*id, c))
+                    pane_content(*r, layout.bordered, layout.compact, layout.lone_header)
+                        .map(|c| (*id, c))
                 })
                 .collect()
         };
-    status::draw_status(f, status, app, &t);
+    status::draw_status(f, layout.status, app, &mut geom, t);
     // The strip is pane chrome. Menus, modals, and toasts must paint over it.
-    let commander_cursor = match (commander_area, app.commander.as_ref()) {
-        (Some(commander_area), Some(commander)) => {
-            draw_commander(f, commander_area, app, commander, cat, &t)
-                .filter(|_| commander.focused && app.commander_accepts_input())
-        }
+    let commander_cursor = match (layout.commander_area, app.commander.as_ref()) {
+        (Some(commander_area), Some(commander)) => draw_commander(
+            f,
+            commander_area,
+            layout.pane_area.y,
+            app,
+            commander,
+            cat,
+            t,
+        )
+        .filter(|_| commander.focused && app.commander_accepts_input()),
         _ => None,
     };
 
     // Read-only overflow is attachment-local geometry over server-owned bar
     // content. Draw it above chrome and panes, below modal workflows.
-    crate::bar::render::draw_overflow(f, area, &mut app.bar, &t);
+    geom.bar_overflow_rect = crate::bar::render::draw_overflow(f, area, &app.bar, t);
 
     // The Settings modal draws last, on top of everything, and owns the cursor.
     let settings_hits = app
         .settings
         .is_some()
-        .then(|| settings::draw_settings(f, area, app, &t));
+        .then(|| settings::draw_settings(f, area, app, layout.compact, t));
     if let Some(h) = &settings_hits {
-        app.settings_modal_rect = Some(h.modal);
-        app.settings_close_rect = Some(h.close);
-        app.settings_tab_rects = h.tabs.clone();
-        app.settings_ctl_rects = h.ctls.clone();
-        app.settings_theme_remove_rects = h.theme_remove.clone();
-        app.settings_arrow_rects = h.arrows.clone();
-        if let Some(settings) = app.settings.as_mut() {
-            settings.list_scroll = h.list_scroll;
-        }
-    } else {
-        app.settings_modal_rect = None;
-        app.settings_close_rect = None;
-        app.settings_tab_rects.clear();
-        app.settings_ctl_rects.clear();
-        app.settings_theme_remove_rects.clear();
-        app.settings_arrow_rects.clear();
+        geom.settings_modal_rect = Some(h.modal);
+        geom.settings_close_rect = Some(h.close);
+        geom.settings_tab_rects = h.tabs.clone();
+        geom.settings_ctl_rects = h.ctls.clone();
+        geom.settings_theme_remove_rects = h.theme_remove.clone();
+        geom.settings_arrow_rects = h.arrows.clone();
+        feedback.settings_list_scroll = Some(h.list_scroll);
     }
     // A module-setting prompt sits above the modal it was opened from.
-    settings::draw_module_setting_prompt(f, area, app, &t);
+    settings::draw_module_setting_prompt(f, area, app, t);
 
     // The folder picker also draws last (over everything) when open.
     let picker_open = app.picker.is_some();
-    let mut picker_rects = Vec::new();
     if let Some(p) = &app.picker {
-        picker_rects =
-            picker::draw_picker(f, area, p, app.client_machine_capable, app.compact, cat, &t);
+        geom.picker_rects = picker::draw_picker(
+            f,
+            area,
+            p,
+            app.client_machine_capable,
+            layout.compact,
+            cat,
+            t,
+        );
     }
-    app.picker_rects = picker_rects;
 
     // The keyboard cheat-sheet overlay draws on top of everything.
     if app.help_open {
-        help::draw_help(f, area, app, &t);
+        help::draw_help(f, area, app, &mut geom, &mut feedback, t);
     }
-    // The changelog modal (click the version number) draws on top too. Clear its
-    // close-button geometry when shut so a stale rect can't fire.
+    // The changelog modal (click the version number) draws on top too.
     if app.changelog_open {
-        changelog::draw_changelog(f, area, app, &t);
-    } else {
-        app.changelog_modal_rect = None;
-        app.changelog_close_rect = None;
-        app.changelog_check_rect = None;
-        app.changelog_link_rects.clear();
-        app.changelog_copy_rects.clear();
+        changelog::draw_changelog(f, area, app, &mut geom, &mut feedback, t);
     }
     // The running-command overlay from the pane context menu draws above that.
     if let Some(c) = app.cmd_inspect.as_ref() {
-        cmdinfo::draw(f, area, c, &t);
+        cmdinfo::draw(f, area, c, t);
     }
     // Text-input modals: each returns the rects of its clickable ⏎/esc footer
     // hints (or `None` while an error occupies the line), stashed so the mouse
-    // layer can act on them. Only one is ever open; clear first so a closed modal
-    // leaves nothing behind.
+    // layer can act on them.
     let hover = app.hover;
-    app.modal_commit_rect = None;
-    app.modal_cancel_rect = None;
     // The new-worktree branch prompt (docs/18 WT).
-    app.worktree_prompt_rect = None;
-    if let Some(buf) = app.worktree_prompt.clone() {
-        let err = app.worktree_error.clone();
-        let (c, x, modal) =
-            picker::draw_worktree_prompt(f, area, &buf, err.as_deref(), hover, cat, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
-        app.worktree_prompt_rect = Some(modal);
+    if let Some(buf) = app.worktree_prompt.as_deref() {
+        let (c, x, modal) = picker::draw_worktree_prompt(
+            f,
+            area,
+            buf,
+            app.worktree_error.as_deref(),
+            hover,
+            cat,
+            t,
+        );
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
+        geom.worktree_prompt_rect = Some(modal);
     }
     // The open-worktree list modal (docs/18 WT).
-    let mut worktree_open_rects = Vec::new();
     if let Some(list) = app.worktree_open.as_ref() {
-        let (c, x, rects) = picker::draw_worktree_open(f, area, list, hover, cat, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
-        worktree_open_rects = rects;
+        let (c, x, rects) = picker::draw_worktree_open(f, area, list, hover, cat, t);
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
+        geom.worktree_open_rects = rects;
     }
-    app.worktree_open_rects = worktree_open_rects;
     // The tab-rename modal (docs/28).
-    if let Some((buf, cursor)) = app
-        .tab_rename
-        .as_ref()
-        .map(|r| (r.buffer.clone(), r.cursor))
-    {
-        let (c, x) = picker::draw_tab_rename(f, area, &buf, cursor, hover, cat, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
+    if let Some(r) = app.tab_rename.as_ref() {
+        let (c, x) = picker::draw_tab_rename(f, area, &r.buffer, r.cursor, hover, cat, t);
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
     }
     // The workspace-rename modal, then the right-click context menu (on top).
-    if let Some((buf, cursor)) = app.ws_rename.as_ref().map(|r| (r.buffer.clone(), r.cursor)) {
-        let (c, x) = picker::draw_ws_rename(f, area, &buf, cursor, hover, cat, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
+    if let Some(r) = app.ws_rename.as_ref() {
+        let (c, x) = picker::draw_ws_rename(f, area, &r.buffer, r.cursor, hover, cat, t);
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
     }
     // The pane-rename modal (same look), from the pane / AGENTS right-click menu.
-    if let Some((buf, cursor)) = app
-        .pane_rename
-        .as_ref()
-        .map(|r| (r.buffer.clone(), r.cursor))
-    {
-        let (c, x) = picker::draw_pane_rename(f, area, &buf, cursor, hover, cat, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
+    if let Some(r) = app.pane_rename.as_ref() {
+        let (c, x) = picker::draw_pane_rename(f, area, &r.buffer, r.cursor, hover, cat, t);
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
     }
     if app.tab_menu.is_some() {
-        menu::draw_tab_menu(f, area, app, cat, &t);
+        menu::draw_tab_menu(f, area, app, &mut geom, &mut feedback, interactive, cat, t);
     }
     if app.pane_menu.is_some() {
-        menu::draw_pane_menu(f, area, app, cat, &t);
+        menu::draw_pane_menu(f, area, app, &mut geom, &mut feedback, interactive, cat, t);
     }
     if app.agent_menu.is_some() {
-        menu::draw_agent_menu(f, area, app, cat, &t);
+        menu::draw_agent_menu(f, area, app, &mut geom, &mut feedback, cat, t);
     }
     if app.ws_menu.is_some() {
-        menu::draw_ws_menu(f, area, app, cat, &t);
+        menu::draw_ws_menu(f, area, app, &mut geom, &mut feedback, interactive, cat, t);
     }
     // The FILES-dock context menu + its create/rename/delete modals (docs/38).
     if app.file_menu.is_some() && app.search.is_none() {
-        menu::draw_file_menu(f, area, app, cat, &t);
+        menu::draw_file_menu(f, area, app, &mut geom, &mut feedback, cat, t);
     }
     if app.diff_menu.is_some() {
-        menu::draw_diff_menu(f, area, app, &t);
+        menu::draw_diff_menu(f, area, app, &mut geom, &mut feedback, t);
     }
     if app.orch_menu.is_some() {
-        menu::draw_orch_menu(f, area, app, cat, &t);
+        menu::draw_orch_menu(f, area, app, &mut geom, &mut feedback, cat, t);
     }
     // A module dock row's own context menu (docs/52).
     if app.dock_menu.is_some() {
-        menu::draw_dock_menu(f, area, app, &t);
+        menu::draw_dock_menu(f, area, app, &mut geom, &mut feedback, t);
     }
     if let Some(p) = &app.file_prompt {
-        let (title, buf, err) = (
-            files::file_prompt_title(p),
-            p.buffer.clone(),
-            p.error.clone(),
+        let title = files::file_prompt_title(p);
+        let (c, x) = picker::draw_rename_titled(
+            f,
+            area,
+            title,
+            &p.buffer,
+            p.error.as_deref(),
+            hover,
+            cat,
+            t,
         );
-        let (c, x) =
-            picker::draw_rename_titled(f, area, title, &buf, err.as_deref(), hover, cat, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
     }
     if let Some(path) = &app.file_delete {
-        let (c, x) = files::draw_delete_confirm(f, area, path, None, hover, &t);
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
+        let (c, x) = files::draw_delete_confirm(f, area, path, None, hover, t);
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
     }
     // Worktree-delete confirm (docs/18 WT): reuses the delete modal, worded for a
     // worktree since it also removes the git worktree, not just a folder.
@@ -1188,29 +868,26 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
         .worktree_delete
         .as_deref()
         .and_then(|id| app.workspaces.iter().find(|workspace| workspace.id == id))
-        .map(|w| w.cwd.clone());
-    if app.worktree_delete.is_some() && worktree_path.is_none() {
-        app.worktree_delete = None;
-    }
+        .map(|w| &w.cwd);
     if let Some(path) = worktree_path {
         let (c, x) = files::draw_delete_confirm(
             f,
             area,
-            &path,
+            path,
             Some("Delete worktree and its files?"),
             hover,
-            &t,
+            t,
         );
-        app.modal_commit_rect = c;
-        app.modal_cancel_rect = x;
+        geom.modal_commit_rect = c;
+        geom.modal_cancel_rect = x;
     }
     // The board's new-task form (docs/22 ORCH-7).
     if let Some(form) = &app.orch_form {
-        app.orch_hits = board::draw_form(f, area, form, cat, &t);
+        geom.orch_hits = board::draw_form(f, area, form, cat, t);
     }
     // The board's start-worker picker and task detail overlay.
     if let Some(start) = &app.orch_start {
-        app.orch_hits = board::draw_start(f, area, start, cat, &t);
+        geom.orch_hits = board::draw_start(f, area, start, cat, t);
     }
     if let Some(id) = &app.orch_detail {
         let clamped = app
@@ -1218,7 +895,7 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
             .tasks
             .iter()
             .find(|task| &task.id == id)
-            .map(|task| board::draw_detail(f, area, task, app.orch_detail_scroll, cat, &t))
+            .map(|task| board::draw_detail(f, area, task, app.orch_detail_scroll, cat, t))
             .or_else(|| {
                 app.automation.automation(id).map(|automation| {
                     board::draw_automation_detail(
@@ -1231,43 +908,42 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
                         },
                         app.orch_detail_scroll,
                         cat,
-                        &t,
+                        t,
                     )
                 })
             });
         if let Some(rendered) = clamped {
-            app.orch_detail_scroll = rendered.scroll;
-            app.orch_hits = rendered.hits;
+            feedback.orch_detail_scroll = rendered.scroll;
+            geom.orch_hits = rendered.hits;
         }
     }
     // Mission Control's row-detail overlay and inline answer input (docs/54).
     if app.active_is_mission() {
+        let mission_rows = feedback
+            .mission_rows
+            .as_deref()
+            .unwrap_or(&app.mission_rows);
         if let Some(idx) = app.mission_detail {
-            if let Some(row) = app.mission_rows.get(idx) {
-                mission::draw_detail(f, area, row, cat, &t);
+            if let Some(row) = mission_rows.get(idx) {
+                mission::draw_detail(f, area, row, cat, t);
             }
         }
         if let Some(text) = &app.mission_answer {
-            mission::draw_answer(f, area, text, cat, &t);
+            mission::draw_answer(f, area, text, cat, t);
         }
     }
     // The touch switcher overlay (docs/18), above the chrome but below a toast.
     if app.switcher {
-        if app.compact {
-            mobile::render_navigator(f, area, app, &t);
+        if layout.compact {
+            mobile::render_navigator(f, area, app, &mut geom, &mut feedback, t);
         } else {
-            app.switcher_close_rect = None;
-            switcher::draw_switcher(f, area, app, &t);
+            switcher::draw_switcher(f, area, app, &mut geom, &mut feedback, t);
         }
-    } else {
-        app.switcher_rects.clear();
-        app.switcher_scope_rects.clear();
-        app.switcher_close_rect = None;
     }
     if app.named_session_menu.is_some() {
-        session_menu::draw_session_menu(f, area, app, &t);
+        session_menu::draw_session_menu(f, area, app, &mut geom, &mut feedback, t);
         if app.session_menu.is_some() {
-            menu::draw_session_menu(f, area, app, cat, &t);
+            menu::draw_session_menu(f, area, app, &mut geom, &mut feedback, cat, t);
         }
         if let Some(name) = app.session_delete_confirm.as_deref() {
             let (commit, cancel) = files::draw_named_delete_confirm(
@@ -1276,32 +952,27 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
                 name,
                 cat.session_delete_confirm,
                 app.hover,
-                &t,
+                t,
             );
-            app.modal_commit_rect = commit;
-            app.modal_cancel_rect = cancel;
+            geom.modal_commit_rect = commit;
+            geom.modal_cancel_rect = cancel;
         }
-    } else {
-        app.named_session_menu_rect = None;
-        app.named_session_close_rect = None;
-        app.named_session_row_rects.clear();
-        app.session_menu = None;
     }
     // The global scrollback-search overlay (docs/63), above the chrome.
     if app.search.is_some() {
-        search::draw_search(f, area, app, &t);
+        search::draw_search(f, area, app, &mut geom, t);
         if app.file_menu.is_some() {
-            menu::draw_file_menu(f, area, app, cat, &t);
+            menu::draw_file_menu(f, area, app, &mut geom, &mut feedback, cat, t);
         }
     }
     // A transient toast (e.g. "Copied") flashes on top of everything.
     if let Some((text, _)) = &app.toast {
-        draw_toast(f, area, text, &t, app);
+        draw_toast(f, area, text, t, &geom);
     }
 
     let cursor = if app.mode == Mode::PaneNavigate
         || settings_hits.is_some()
-        || (resize_panes
+        || (interactive
             && app
                 .commander
                 .as_ref()
@@ -1341,28 +1012,31 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     if let Some((x, y, visible, style)) = cursor {
         f.set_cursor_anchor(x, y, visible, style);
     }
-    app.last_cursor = cursor.map(|(x, y, _, _)| (x, y));
+    geom.last_cursor = cursor.map(|(x, y, _, _)| (x, y));
     if app.commander_accepts_input() {
         if let Some((x, y)) = commander_cursor {
             f.set_cursor_anchor(x, y, true, crate::terminal::vt::CursorAppearance::default());
-            app.last_cursor = Some((x, y));
+            geom.last_cursor = Some((x, y));
         }
     }
-    app.pane_rects = rects;
-    app.tab_rects = tab_rects;
-    app.tab_close_rects = tab_close_rects;
-    app.tab_prev_rect = tab_prev;
-    app.tab_next_rect = tab_next;
-    app.ws_rects = ws_rects;
-    app.agent_rects = agent_rects;
-    app.automation_rects = automation_rects;
-    app.session_rects = session_rects;
-    app.new_ws_rect = new_ws_rect;
+    geom.pane_rects = layout.rects;
+    geom.tab_rects = tab_rects;
+    geom.tab_close_rects = tab_close_rects;
+    geom.tab_prev_rect = tab_prev;
+    geom.tab_next_rect = tab_next;
+    geom.ws_rects = ws_rects;
+    geom.agent_rects = agent_rects;
+    geom.automation_rects = automation_rects;
+    geom.session_rects = session_rects;
+    geom.new_ws_rect = new_ws_rect;
+
+    (geom, feedback)
 }
 
 fn draw_commander(
     f: &mut RenderTarget,
     rect: Rect,
+    pane_top: u16,
     app: &App,
     commander: &crate::commander::Commander,
     cat: &crate::i18n::Catalog,
@@ -1502,8 +1176,8 @@ fn draw_commander(
         );
     }
     if commander.focused && app.commander_accepts_input() {
-        draw_commander_slash_preview(f, rect, app.last_pane_area.y, commander, cat, t);
-        draw_commander_module_preview(f, rect, app.last_pane_area.y, commander, cat, t);
+        draw_commander_slash_preview(f, rect, pane_top, commander, cat, t);
+        draw_commander_module_preview(f, rect, pane_top, commander, cat, t);
     }
     Some((
         inner.x + (2 + cursor_column).min(inner.width.saturating_sub(1) as usize) as u16,
@@ -2027,7 +1701,7 @@ pub(crate) fn clip_columns(s: &str, max: usize) -> String {
 
 /// A small centered toast box near the bottom (e.g. "✓ Copied"). Drawn last, so
 /// it floats over everything; the loop clears it after ~1.4s.
-fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, app: &App) {
+fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, geom: &FrameGeometry) {
     use ratatui::widgets::Borders;
     let w = display_width(text)
         .saturating_add(6)
@@ -2038,7 +1712,7 @@ fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, app: &App
     }
     let y = area.bottom().saturating_sub(h + 2); // just above the status line
     let mut rect = Rect::new(area.x + (area.width - w) / 2, y, w, h);
-    if let Some(dock) = app.client_shell_dock_rect {
+    if let Some(dock) = geom.client_shell_dock_rect {
         if f.overlay_owns_input() && !rect.intersection(dock).is_empty() {
             // One wire rectangle can't describe both a popup and a separate
             // toast without hiding the dock rows between them. Fit the toast
@@ -2059,10 +1733,10 @@ fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme, app: &App
         f.record_dock_occlusion(rect.intersection(dock));
         if !f.overlay_owns_input() {
             // The dock's resize seam can extend below its rows.
-            let seam = app
+            let seam = geom
                 .left_seam
                 .filter(|seam| seam.x == dock.right().saturating_sub(1))
-                .or(app.right_seam);
+                .or(geom.right_seam);
             if let Some(seam) = seam {
                 f.record_dock_occlusion(rect.intersection(seam));
             }
@@ -2212,17 +1886,23 @@ mod path_tests {
         use crate::app::App;
         let _env = crate::persist::test_env("small-window-clear-targets");
         let mut app = App::new(80, 24, std::sync::mpsc::channel().0).unwrap();
-        app.workspace_clear_rect = Some(Rect::new(4, 4, 8, 1));
-        app.agent_clear_rect = Some(Rect::new(4, 5, 8, 1));
-        app.file_search_clear_rect = Some(Rect::new(4, 6, 8, 1));
-        app.file_filter_clear_rect = Some(Rect::new(4, 7, 8, 1));
-        app.diff_clear_rect = Some(Rect::new(4, 8, 8, 1));
+        app.active_frame.workspace_clear_rect = Some(Rect::new(4, 4, 8, 1));
+        app.active_frame.agent_clear_rect = Some(Rect::new(4, 5, 8, 1));
+        app.active_frame.file_search_clear_rect = Some(Rect::new(4, 6, 8, 1));
+        app.active_frame.file_filter_clear_rect = Some(Rect::new(4, 7, 8, 1));
+        app.active_frame.diff_clear_rect = Some(Rect::new(4, 8, 8, 1));
         let area = Rect::new(0, 0, 20, 5);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
-        render_into_mode(&mut RenderTarget::new(&mut buffer, area), &mut app, false);
-        assert!(app.workspace_clear_rect.is_none() && app.agent_clear_rect.is_none());
-        assert!(app.file_search_clear_rect.is_none() && app.file_filter_clear_rect.is_none());
-        assert!(app.diff_clear_rect.is_none());
+        render_into(&mut RenderTarget::new(&mut buffer, area), &mut app);
+        assert!(
+            app.active_frame.workspace_clear_rect.is_none()
+                && app.active_frame.agent_clear_rect.is_none()
+        );
+        assert!(
+            app.active_frame.file_search_clear_rect.is_none()
+                && app.active_frame.file_filter_clear_rect.is_none()
+        );
+        assert!(app.active_frame.diff_clear_rect.is_none());
     }
 
     #[test]
@@ -2476,7 +2156,7 @@ mod retained_render_tests {
         let area = Rect::new(0, 0, 100, 30);
         let mut retained = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut retained, area), &mut app);
-        let content_rects = app.pane_content_rects.clone();
+        let content_rects = app.active_frame.pane_content_rects.clone();
         let patch = |app: &App, retained: &mut Buffer| {
             let snapshot = {
                 let mut engine = engine.lock().unwrap();
@@ -2488,7 +2168,7 @@ mod retained_render_tests {
             };
             assert_eq!(snapshot.kind, crate::terminal::vt::DamageKind::Partial);
             let snapshots = HashMap::from([(focus, snapshot)]);
-            let mut hyperlinks = app.rendered_hyperlinks.clone();
+            let mut hyperlinks = app.active_frame.rendered_hyperlinks.clone();
             let patched = patch_terminal_damage(
                 &mut RenderTarget::new(retained, area),
                 app,
@@ -2571,7 +2251,7 @@ mod retained_render_tests {
         let mut retained = Buffer::empty(area);
         let mut initial_target = RenderTarget::new(&mut retained, area);
         render_into(&mut initial_target, &mut app);
-        let content_rects = app.pane_content_rects.clone();
+        let content_rects = app.active_frame.pane_content_rects.clone();
         {
             let mut engine = engine.lock().expect("engine lock");
             let initial = engine.damage_snapshot();
@@ -2584,7 +2264,7 @@ mod retained_render_tests {
         let snapshot = engine.lock().expect("engine lock").damage_snapshot();
         assert_eq!(snapshot.kind, crate::terminal::vt::DamageKind::Partial);
         let snapshots = HashMap::from([(focus, snapshot)]);
-        let mut hyperlinks = app.rendered_hyperlinks.clone();
+        let mut hyperlinks = app.active_frame.rendered_hyperlinks.clone();
 
         let partial_cursor = {
             let mut target = RenderTarget::new(&mut retained, area);
@@ -2606,7 +2286,7 @@ mod retained_render_tests {
             (target.cursor(), target.cursor_visible())
         };
         assert_eq!(retained, forced);
-        assert_eq!(hyperlinks, app.rendered_hyperlinks);
+        assert_eq!(hyperlinks, app.active_frame.rendered_hyperlinks);
         assert_eq!(partial_cursor, full_cursor);
         let snapshot = snapshots.into_values().next().expect("damage snapshot");
         engine
@@ -2638,7 +2318,7 @@ mod retained_render_tests {
         let mut retained = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut retained, area);
         render_into(&mut target, &mut app);
-        let content_rects = app.pane_content_rects.clone();
+        let content_rects = app.active_frame.pane_content_rects.clone();
         let initial = engine.lock().expect("engine lock").damage_snapshot();
         assert!(engine
             .lock()
@@ -2650,7 +2330,7 @@ mod retained_render_tests {
             .recycle_damage_snapshot(initial);
 
         const ITERATIONS: usize = 2_000;
-        let mut hyperlinks = app.rendered_hyperlinks.clone();
+        let mut hyperlinks = app.active_frame.rendered_hyperlinks.clone();
         let partial_started = std::time::Instant::now();
         for index in 0..ITERATIONS {
             engine
@@ -2709,64 +2389,112 @@ mod bar_projection_tests {
     use super::*;
 
     #[test]
-    fn secondary_viewport_preserves_active_bar_geometry_and_popup() {
-        let _env = crate::persist::test_env("bar-projection");
+    fn passive_projection_is_read_only_and_isolates_active_frame_and_scrolls() {
+        let _env = crate::persist::test_env("passive-projection-isolation");
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(100, 30, tx).unwrap();
-        let hit = crate::bar::BarHit {
-            key: crate::bar::BarWidgetKey::new("module", "status"),
-            segment: 0,
-            rect: Rect::new(90, 29, 4, 1),
-            action: "open".into(),
-            value: Some("active".into()),
-        };
-        app.bar.hits = vec![hit.clone()];
+        let mut app = App::new(140, 44, tx).unwrap();
+        app.config.layout.mobile_width = 80;
+        app.sidebars.left.docks = vec![DockKind::Workspaces, DockKind::Agents];
+        app.sidebars.left.visible = true;
+        app.sidebars.left.weights = Vec::new();
+        app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
+            .unwrap();
+        app.open_switcher();
+        app.help_scroll = 3;
+        app.file_tree.scroll = 2;
+        app.diff.scroll = 4;
+        let desktop_area = Rect::new(0, 0, 140, 44);
+        let mut desktop_buffer = Buffer::empty(desktop_area);
+        render_into(
+            &mut RenderTarget::new(&mut desktop_buffer, desktop_area),
+            &mut app,
+        );
         app.bar.overflow = Some(crate::bar::OverflowPopup {
             region: crate::bar::BarRegion::BottomRight,
             keys: vec!["module:hidden".into()],
             rect: Rect::new(70, 20, 24, 6),
         });
-        let expected_popup = app.bar.overflow.as_ref().unwrap().rect;
+        render_into(
+            &mut RenderTarget::new(&mut desktop_buffer, desktop_area),
+            &mut app,
+        );
 
-        let area = Rect::new(0, 0, 60, 20);
-        let mut buffer = Buffer::empty(area);
-        let mut target = RenderTarget::new(&mut buffer, area);
-        render_projection(&mut target, &mut app);
-
-        assert_eq!(app.bar.hits, vec![hit]);
-        assert_eq!(app.bar.overflow.as_ref().unwrap().rect, expected_popup);
-    }
-
-    #[test]
-    fn mobile_projection_does_not_leak_profile_or_mobile_hits() {
-        let _env = crate::persist::test_env("mobile-projection");
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(120, 40, tx).unwrap();
-        app.config.layout.mobile_width = 80;
-        app.open_switcher();
-
-        let desktop_area = Rect::new(0, 0, 120, 40);
-        let mut desktop_buffer = Buffer::empty(desktop_area);
-        let mut desktop = RenderTarget::new(&mut desktop_buffer, desktop_area);
-        render_into(&mut desktop, &mut app);
-        assert!(!app.compact);
-        assert!(app.switcher_close_rect.is_none());
-        let desktop_content = app.pane_content_rects.clone();
         let focus = app.layout().focus;
         let pty_size = app.panes[&focus].size();
-
-        let phone_area = Rect::new(0, 0, 79, 35);
-        let mut phone_buffer = Buffer::empty(phone_area);
-        let mut phone = RenderTarget::new(&mut phone_buffer, phone_area);
-        render_projection(&mut phone, &mut app);
-
-        assert!(
-            !app.compact,
-            "passive phone projection cannot replace desktop profile"
+        let active_pane_rect = app.active_frame.pane_rect(focus).expect("focused pane");
+        let active_content = app.active_frame.pane_content(focus).expect("pane content");
+        let active_left_seam = app.active_frame.left_seam.expect("left seam");
+        let active_divider = app.active_frame.dock_dividers[0];
+        let active_bar_gen = app.active_frame.bar_generation;
+        let active_overflow_rect = app.bar.overflow.as_ref().unwrap().rect;
+        let scrolls_before = (
+            app.workspaces_scroll,
+            app.agents_scroll,
+            app.switcher_scroll,
+            app.help_scroll,
+            app.file_tree.scroll,
+            app.diff.scroll,
         );
-        assert!(app.switcher_close_rect.is_none());
-        assert_eq!(app.pane_content_rects, desktop_content);
+
+        // Compile-time immutability: passive rendering takes `&App` only.
+        let shared: &App = &app;
+        let phone_area = Rect::new(0, 0, 64, 24);
+        let mut phone_buffer = Buffer::empty(phone_area);
+        let phone_proj = render_projection(
+            &mut RenderTarget::new(&mut phone_buffer, phone_area),
+            shared,
+        );
+        assert_eq!(
+            phone_proj.left_seam, None,
+            "mobile projection hides sidebar"
+        );
+        assert_ne!(phone_proj.pane_area, app.active_frame.pane_area);
+
+        let wide_area = Rect::new(0, 0, 200, 60);
+        let mut wide_buffer = Buffer::empty(wide_area);
+        let wide_proj =
+            render_projection(&mut RenderTarget::new(&mut wide_buffer, wide_area), shared);
+        assert_ne!(wide_proj.pane_area, app.active_frame.pane_area);
+
+        assert!(!app.active_frame.compact);
+        assert!(app.active_frame.switcher_close_rect.is_none());
+        assert_eq!(
+            app.active_frame
+                .pane_at(active_pane_rect.x, active_pane_rect.y),
+            Some(focus)
+        );
+        assert_eq!(
+            app.active_frame
+                .pane_content_at(active_content.x, active_content.y),
+            Some((focus, active_content))
+        );
+        assert_eq!(
+            app.active_frame
+                .sidebar_seam_at(active_left_seam.x, active_left_seam.y),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            app.active_frame
+                .dock_divider_at(active_left_seam.x, active_divider.2),
+            Some((active_divider.0, active_divider.1))
+        );
+        assert_eq!(app.active_frame.bar_generation, active_bar_gen);
+        assert_eq!(
+            app.bar.overflow.as_ref().unwrap().rect,
+            active_overflow_rect
+        );
         assert_eq!(app.panes[&focus].size(), pty_size);
+        assert_eq!(
+            (
+                app.workspaces_scroll,
+                app.agents_scroll,
+                app.switcher_scroll,
+                app.help_scroll,
+                app.file_tree.scroll,
+                app.diff.scroll,
+            ),
+            scrolls_before
+        );
     }
 }
 
@@ -2791,32 +2519,42 @@ mod dock_projection_tests {
         let mut target = RenderTarget::new(&mut buffer, area);
         render_into(&mut target, &mut app);
 
-        let recorded = app.dock_dividers.clone();
+        let recorded = app.active_frame.dock_dividers.clone();
         assert!(
             !recorded.is_empty(),
             "two stacked docks publish a divider hit target"
         );
         let (side, _, dy) = recorded[0];
         let col = match side {
-            Side::Left => app.left_seam.expect("left seam after render").x,
-            Side::Right => app.right_seam.expect("right seam after render").x,
+            Side::Left => {
+                app.active_frame
+                    .left_seam
+                    .expect("left seam after render")
+                    .x
+            }
+            Side::Right => {
+                app.active_frame
+                    .right_seam
+                    .expect("right seam after render")
+                    .x
+            }
         };
 
         let small = Rect::new(0, 0, 40, 12);
         let mut small_buffer = Buffer::empty(small);
         let mut small_target = RenderTarget::new(&mut small_buffer, small);
-        render_projection(&mut small_target, &mut app);
+        render_projection(&mut small_target, &app);
         assert_eq!(
-            app.dock_dividers, recorded,
+            app.active_frame.dock_dividers, recorded,
             "a smaller projection cannot replace the active divider hits"
         );
 
         let large = Rect::new(0, 0, 200, 80);
         let mut large_buffer = Buffer::empty(large);
         let mut large_target = RenderTarget::new(&mut large_buffer, large);
-        render_projection(&mut large_target, &mut app);
+        render_projection(&mut large_target, &app);
         assert_eq!(
-            app.dock_dividers, recorded,
+            app.active_frame.dock_dividers, recorded,
             "a larger projection cannot replace the active divider hits"
         );
 
@@ -2827,13 +2565,28 @@ mod dock_projection_tests {
     }
 
     #[test]
-    fn early_projection_returns_do_not_export_stale_geometry() {
+    fn early_returns_produce_empty_frame_geometry_and_projection() {
         let _env = crate::persist::test_env("early-projection-geometry");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(120, 40, tx).unwrap();
+        app.sidebars.left.docks = vec![DockKind::Workspaces, DockKind::Agents];
+        app.sidebars.left.visible = true;
+        app.server_mode = true;
         app.open_settings();
 
-        let stale = Rect::new(5, 4, 12, 3);
+        let desktop = Rect::new(0, 0, 120, 40);
+        let mut desktop_buffer = Buffer::empty(desktop);
+        render_into(
+            &mut RenderTarget::new(&mut desktop_buffer, desktop),
+            &mut app,
+        );
+        let active_seam = app.active_frame.left_seam.expect("active left seam");
+        let active_button = app
+            .active_frame
+            .named_session_button_rect
+            .expect("active session button");
+        assert!(!app.active_frame.dock_dividers.is_empty());
+
         let assert_empty_projection = |projection: ClientProjection| {
             assert!(projection.pane_content.is_empty());
             assert_eq!(projection.shell_dock, None);
@@ -2845,35 +2598,48 @@ mod dock_projection_tests {
             assert_eq!(projection.session_slot, None);
             assert_eq!(projection.session_button, None);
         };
-        let seed_stale_geometry = |app: &mut App| {
-            app.client_shell_dock_rect = Some(stale);
-            app.left_seam = Some(stale);
-            app.right_seam = Some(stale);
-            app.last_main_area = stale;
-            app.last_pane_area = stale;
-            app.named_session_slot_rect = Some(stale);
-            app.named_session_button_rect = Some(stale);
-            app.settings_modal_rect = Some(stale);
-        };
 
-        seed_stale_geometry(&mut app);
+        // Passive too-small viewport returns empty projection and leaves active_frame intact.
         let small = Rect::new(0, 0, 20, 5);
         let mut small_buffer = Buffer::empty(small);
         assert_empty_projection(render_projection(
             &mut RenderTarget::new(&mut small_buffer, small),
-            &mut app,
+            &app,
         ));
-        assert_eq!(app.left_seam, Some(stale));
+        assert_eq!(app.active_frame.left_seam, Some(active_seam));
+        assert_eq!(
+            app.active_frame.named_session_button_rect,
+            Some(active_button)
+        );
 
+        // Interactive too-small viewport replaces active_frame with a fresh empty FrameGeometry.
+        render_into(&mut RenderTarget::new(&mut small_buffer, small), &mut app);
+        assert!(app.active_frame.pane_rects.is_empty());
+        assert!(app.active_frame.dock_dividers.is_empty());
+        assert_eq!(app.active_frame.left_seam, None);
+        assert_eq!(app.active_frame.main_area, Rect::ZERO);
+
+        // Restore a populated frame, then clear workspaces: passive & interactive early returns
+        // produce empty geometry without manual clearing lists.
+        render_into(
+            &mut RenderTarget::new(&mut desktop_buffer, desktop),
+            &mut app,
+        );
+        assert!(app.active_frame.left_seam.is_some());
         app.workspaces.clear();
-        seed_stale_geometry(&mut app);
         let normal = Rect::new(0, 0, 80, 24);
         let mut normal_buffer = Buffer::empty(normal);
         assert_empty_projection(render_projection(
             &mut RenderTarget::new(&mut normal_buffer, normal),
-            &mut app,
+            &app,
         ));
-        assert_eq!(app.named_session_button_rect, Some(stale));
+        assert!(app.active_frame.left_seam.is_some());
+
+        render_into(&mut RenderTarget::new(&mut normal_buffer, normal), &mut app);
+        assert!(app.active_frame.pane_rects.is_empty());
+        assert!(app.active_frame.ws_rects.is_empty());
+        assert_eq!(app.active_frame.left_seam, None);
+        assert_eq!(app.active_frame.named_session_button_rect, None);
     }
 
     #[test]
@@ -2897,11 +2663,11 @@ mod dock_projection_tests {
         );
         let area = Rect::new(0, 0, 120, 40);
         let mut before = Buffer::empty(area);
-        render_projection(&mut RenderTarget::new(&mut before, area), &mut app);
+        render_projection(&mut RenderTarget::new(&mut before, area), &app);
         app.client_machine_capable = true;
         app.client_shell_owns_workspaces = false;
         let mut after = Buffer::empty(area);
-        let projection = render_projection(&mut RenderTarget::new(&mut after, area), &mut app);
+        let projection = render_projection(&mut RenderTarget::new(&mut after, area), &app);
         assert_eq!(
             before, after,
             "machine capability must not redesign the ordinary workspace dock"
@@ -2925,9 +2691,11 @@ mod dock_projection_tests {
             &mut app,
         );
         let active = app
+            .active_frame
             .named_session_button_rect
             .expect("active server publishes its named-session control");
         let active_slot = app
+            .active_frame
             .named_session_slot_rect
             .expect("active server publishes the complete session slot");
 
@@ -2935,7 +2703,7 @@ mod dock_projection_tests {
         let mut secondary_buffer = Buffer::empty(secondary);
         let projection = render_projection(
             &mut RenderTarget::new(&mut secondary_buffer, secondary),
-            &mut app,
+            &app,
         );
 
         assert!(
@@ -2947,12 +2715,12 @@ mod dock_projection_tests {
             "machine shell receives the complete owner-local session slot"
         );
         assert_eq!(
-            app.named_session_button_rect,
+            app.active_frame.named_session_button_rect,
             Some(active),
             "a passive machine projection cannot replace active-client input geometry"
         );
         assert_eq!(
-            app.named_session_slot_rect,
+            app.active_frame.named_session_slot_rect,
             Some(active_slot),
             "a passive machine projection cannot replace the active session slot"
         );
@@ -2970,7 +2738,7 @@ mod dock_projection_tests {
 
         let area = Rect::new(0, 0, 120, 40);
         let mut buffer = Buffer::empty(area);
-        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &app);
 
         let slot = projection
             .session_slot
@@ -2998,7 +2766,7 @@ mod dock_projection_tests {
         let area = Rect::new(0, 0, 120, 40);
         let mut buffer = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut buffer, area);
-        let projection = render_projection(&mut target, &mut app);
+        let projection = render_projection(&mut target, &app);
         let slot = projection
             .shell_dock
             .expect("machine-aware client owns the right Workspaces dock");
@@ -3007,12 +2775,12 @@ mod dock_projection_tests {
         assert_eq!(slot.height, expected_height);
         assert!(slot.x > area.width / 2);
         assert_eq!(app.panes[&pane].size(), pty_size);
-        assert!(app.client_shell_dock_rect.is_none());
+        assert!(app.active_frame.client_shell_dock_rect.is_none());
 
         app.config.layout.workspace_paths = false;
         let mut compact = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut compact, area);
-        let projection = render_projection(&mut target, &mut app);
+        let projection = render_projection(&mut target, &app);
         assert_eq!(
             projection
                 .shell_dock
@@ -3023,7 +2791,7 @@ mod dock_projection_tests {
 
         let mut remote = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut remote, area);
-        let projection = render_projection(&mut target, &mut app);
+        let projection = render_projection(&mut target, &app);
         let dock = projection
             .shell_dock
             .expect("projection keeps the complete client-owned dock");
@@ -3043,7 +2811,7 @@ mod dock_projection_tests {
 
         let area = Rect::new(0, 0, 120, 40);
         let mut buffer = Buffer::empty(area);
-        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &app);
         let overlay = projection
             .shell_overlay
             .expect("open settings publishes an overlay rectangle");
@@ -3074,7 +2842,7 @@ mod dock_projection_tests {
         app.session_delete_confirm = Some("review".into());
         let mut buffer = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut buffer, area);
-        let projection = render_projection(&mut target, &mut app);
+        let projection = render_projection(&mut target, &app);
         let dock = projection.shell_dock.unwrap();
         let modal = projection.shell_overlay.unwrap();
         assert!(modal.width > 0 && modal.height > 0);
@@ -3095,7 +2863,7 @@ mod dock_projection_tests {
 
         let area = Rect::new(0, 0, 120, 40);
         let mut buffer = Buffer::empty(area);
-        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &app);
         assert_eq!(
             projection.shell_overlay,
             Some(workspace_picker_modal_rect(area, false)),
@@ -3115,13 +2883,13 @@ mod dock_projection_tests {
         app.open_ws_menu(0, 2, 4);
         let mut buffer = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut buffer, area);
-        let menu_only = render_projection(&mut target, &mut app);
+        let menu_only = render_projection(&mut target, &app);
         let menu = menu_only.shell_overlay.unwrap();
         let dock = menu_only.shell_dock.unwrap();
         assert!(!menu.intersection(dock).is_empty());
 
         app.show_toast("Copied");
-        let with_toast = render_projection(&mut target, &mut app);
+        let with_toast = render_projection(&mut target, &app);
         assert!(target.overlay_owns_input());
         assert_eq!(with_toast.shell_overlay, Some(menu));
         assert!(buffer.content.iter().any(|cell| cell.symbol() == "✓"));
@@ -3144,7 +2912,7 @@ mod dock_projection_tests {
             app.sidebars = crate::app::Sidebars::from_config(&layout);
             app.open_ws_menu(0, if right { 137 } else { 2 }, 4);
             let mut buffer = Buffer::empty(area);
-            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &app);
             let menu = projection.shell_overlay.unwrap();
             let dock = projection.shell_dock.unwrap();
             assert!(!menu.intersection(dock).is_empty());
@@ -3157,7 +2925,7 @@ mod dock_projection_tests {
             app.show_toast(format!("Copied {}", "x".repeat(160)));
             buffer.reset();
             let mut target = RenderTarget::new(&mut buffer, area);
-            let with_toast = render_projection(&mut target, &mut app);
+            let with_toast = render_projection(&mut target, &app);
             assert!(target.overlay_owns_input());
             assert_eq!(with_toast.shell_overlay, Some(menu));
             assert!((dock.x..dock.right())
@@ -3194,7 +2962,7 @@ mod dock_projection_tests {
             )));
             app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Char(key))));
             let mut target = RenderTarget::new(&mut buffer, area);
-            let projection = render_projection(&mut target, &mut app);
+            let projection = render_projection(&mut target, &app);
             assert_eq!(projection.shell_overlay, Some(expected), "prefix+{key}");
             assert!(target.overlay_dims_background(), "prefix+{key}");
             let dock = projection
@@ -3204,7 +2972,7 @@ mod dock_projection_tests {
             assert_eq!(buffer[(expected.x, expected.y)].symbol(), "┌");
             app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Esc)));
             let mut target = RenderTarget::new(&mut buffer, area);
-            let closed = render_projection(&mut target, &mut app);
+            let closed = render_projection(&mut target, &app);
             assert_eq!(closed.shell_overlay, None, "closed prefix+{key}");
             assert!(!target.overlay_dims_background());
         }
@@ -3221,22 +2989,22 @@ mod dock_projection_tests {
         let mut buffer = Buffer::empty(area);
         let mut target = RenderTarget::new(&mut buffer, area);
         render_into(&mut target, &mut app);
-        let scope_hits = app.search.as_ref().unwrap().scope_rects.clone();
+        let scope_hits = app.active_frame.search_scope_rects.clone();
         let search_rect = Rect::new(30, 3, 100, 40);
         let menu = app
-            .menu_scroll
-            .popup_rect(crate::app::PopupId::File)
+            .active_frame
+            .menu_popup_rect(crate::app::PopupId::File)
             .unwrap();
         assert!(menu.right() > search_rect.right());
         assert_eq!(target.overlay(), Some(search_rect.union(menu)));
 
         let passive = Rect::new(0, 0, 100, 30);
         let mut buffer = Buffer::empty(passive);
-        let projection = render_projection(&mut RenderTarget::new(&mut buffer, passive), &mut app);
+        let projection = render_projection(&mut RenderTarget::new(&mut buffer, passive), &app);
         assert_ne!(projection.shell_overlay, Some(search_rect.union(menu)));
-        assert_eq!(app.search.as_ref().unwrap().scope_rects, scope_hits);
+        assert_eq!(app.active_frame.search_scope_rects, scope_hits);
         assert_eq!(
-            app.menu_scroll.popup_rect(crate::app::PopupId::File),
+            app.active_frame.menu_popup_rect(crate::app::PopupId::File),
             Some(menu)
         );
     }
@@ -3263,7 +3031,7 @@ mod dock_projection_tests {
             open(&mut app);
             let mut buffer = Buffer::empty(area);
             let mut target = RenderTarget::new(&mut buffer, area);
-            let projection = render_projection(&mut target, &mut app);
+            let projection = render_projection(&mut target, &app);
             assert!(target.overlay_dims_background());
             let dock = projection.shell_dock.unwrap();
             let modal = projection.shell_overlay.unwrap();
@@ -3275,7 +3043,7 @@ mod dock_projection_tests {
             );
             app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Esc)));
             let mut target = RenderTarget::new(&mut buffer, area);
-            let closed = render_projection(&mut target, &mut app);
+            let closed = render_projection(&mut target, &app);
             assert_eq!(closed.shell_overlay, None);
             assert!(!target.overlay_dims_background());
         }
@@ -3386,7 +3154,7 @@ mod dock_projection_tests {
             app.open_ws_menu(0, 2, 4);
             app.ws_menu_action(action);
             let mut buffer = Buffer::empty(area);
-            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
+            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &app);
             let overlay = projection.shell_overlay.expect("dialog owns a rectangle");
             assert!(
                 overlay.x > 0 && overlay.y > 0,
@@ -3428,7 +3196,8 @@ mod pane_navigation_tests {
         let mut preview = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut preview, area), &mut app);
         let rect = |id| {
-            app.pane_rects
+            app.active_frame
+                .pane_rects
                 .iter()
                 .find(|(pane, _)| *pane == id)
                 .unwrap()
@@ -3442,7 +3211,7 @@ mod pane_navigation_tests {
             "the candidate border is distinct from the still-active pane"
         );
         assert_eq!(app.layout().focus, left);
-        assert_eq!(app.last_cursor, None);
+        assert_eq!(app.active_frame.last_cursor, None);
     }
 
     #[test]
@@ -3457,7 +3226,7 @@ mod pane_navigation_tests {
         let area = Rect::new(0, 0, 100, 30);
         let mut initial = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut initial, area), &mut app);
-        let strip = app.commander_area.unwrap();
+        let strip = app.active_frame.commander_area.unwrap();
 
         app.handle_event(crate::event::AppEvent::Key(app.prefix.key_event()));
         app.handle_event(crate::event::AppEvent::Key(
@@ -3478,7 +3247,7 @@ mod pane_navigation_tests {
             "the strip border highlights before Commander receives focus"
         );
         assert!(!app.commander.as_ref().unwrap().focused);
-        assert_eq!(app.last_cursor, None);
+        assert_eq!(app.active_frame.last_cursor, None);
     }
 }
 
@@ -3519,7 +3288,7 @@ mod commander_tests {
         let mut initial = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut initial, area), &mut app);
         let size = app.panes[&pane].size();
-        let content = app.pane_content_rects.clone();
+        let content = app.active_frame.pane_content_rects.clone();
 
         app.open_commander();
         let commander = app.commander.as_mut().unwrap();
@@ -3527,23 +3296,35 @@ mod commander_tests {
         commander.cursor = commander.draft.len();
         let mut active = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut active, area), &mut app);
-        let row = app.last_pane_area.bottom() + 1;
+        let row = app.active_frame.pane_area.bottom() + 1;
         let active_line: String = (0..area.width).map(|x| active[(x, row)].symbol()).collect();
         assert!(active_line.contains("private prompt"));
         assert!(app.panes[&pane].size().1 < size.1);
-        assert!(app.pane_content_rects[0].1.bottom() <= app.last_pane_area.bottom());
-        assert_ne!(app.pane_content_rects, content);
-        let strip = app.commander_area.expect("interactive strip hitbox");
+        assert!(
+            app.active_frame.pane_content_rects[0].1.bottom()
+                <= app.active_frame.pane_area.bottom()
+        );
+        assert_ne!(app.active_frame.pane_content_rects, content);
+        let strip = app
+            .active_frame
+            .commander_area
+            .expect("interactive strip hitbox");
         assert_eq!(strip.height, 5);
-        assert!(app.last_cursor.is_some_and(|(_, y)| y >= strip.y));
+        assert!(app
+            .active_frame
+            .last_cursor
+            .is_some_and(|(_, y)| y >= strip.y));
 
         app.commander.as_mut().unwrap().focused = false;
         let mut unfocused = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut unfocused, area), &mut app);
-        assert!(app.last_cursor.is_none_or(|(_, y)| y < strip.y));
+        assert!(app
+            .active_frame
+            .last_cursor
+            .is_none_or(|(_, y)| y < strip.y));
 
         let mut passive = Buffer::empty(area);
-        render_projection(&mut RenderTarget::new(&mut passive, area), &mut app);
+        render_projection(&mut RenderTarget::new(&mut passive, area), &app);
         let passive_line: String = (0..area.width)
             .map(|x| passive[(x, row)].symbol())
             .collect();
@@ -3556,7 +3337,7 @@ mod commander_tests {
         render_into(&mut RenderTarget::new(&mut help, area), &mut app);
         let help_line: String = (0..area.width).map(|x| help[(x, row)].symbol()).collect();
         assert!(!help_line.contains("private prompt"));
-        assert!(app.last_cursor.is_none());
+        assert!(app.active_frame.last_cursor.is_none());
     }
 
     #[test]
@@ -3570,8 +3351,8 @@ mod commander_tests {
         let area = Rect::new(0, 0, 100, 30);
         let mut initial = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut initial, area), &mut app);
-        let strip = app.commander_area.unwrap();
-        let pane_height = app.last_pane_area.height;
+        let strip = app.active_frame.commander_area.unwrap();
+        let pane_height = app.active_frame.pane_area.height;
         let mouse = |kind, row| {
             crate::event::AppEvent::Mouse(MouseEvent {
                 kind,
@@ -3585,16 +3366,19 @@ mod commander_tests {
         app.handle_event(mouse(MouseEventKind::Drag(MouseButton::Left), strip.y - 3));
         let mut grown = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut grown, area), &mut app);
-        assert_eq!(app.commander_area.unwrap().height, strip.height + 3);
-        assert_eq!(app.last_pane_area.height, pane_height - 3);
+        assert_eq!(
+            app.active_frame.commander_area.unwrap().height,
+            strip.height + 3
+        );
+        assert_eq!(app.active_frame.pane_area.height, pane_height - 3);
         app.handle_event(mouse(MouseEventKind::Drag(MouseButton::Left), 0));
         let mut clamped = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut clamped, area), &mut app);
-        assert!(app.last_pane_area.height >= crate::layout::MIN_PANE);
+        assert!(app.active_frame.pane_area.height >= crate::layout::MIN_PANE);
         app.handle_event(mouse(MouseEventKind::Up(MouseButton::Left), 0));
         assert!(!app.commander_resize);
 
-        let grown_strip = app.commander_area.unwrap();
+        let grown_strip = app.active_frame.commander_area.unwrap();
         app.handle_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
             grown_strip.y,
@@ -3607,24 +3391,27 @@ mod commander_tests {
         let mut shrunk = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut shrunk, area), &mut app);
         assert_eq!(
-            app.commander_area.unwrap().height,
+            app.active_frame.commander_area.unwrap().height,
             crate::app::COMMANDER_DEFAULT_HEIGHT,
             "dragging cannot shrink the composer below its default height"
         );
         app.handle_event(mouse(MouseEventKind::Up(MouseButton::Left), 0));
 
-        let bottom = app.commander_area.unwrap().bottom();
+        let bottom = app.active_frame.commander_area.unwrap().bottom();
         app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), bottom - 1));
         assert!(
             !app.commander_resize,
             "only the shared seam starts a resize"
         );
-        let resized_height = app.commander_area.unwrap().height;
+        let resized_height = app.active_frame.commander_area.unwrap().height;
         app.open_commander();
         app.open_commander();
         let mut reopened = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut reopened, area), &mut app);
-        assert_eq!(app.commander_area.unwrap().height, resized_height);
+        assert_eq!(
+            app.active_frame.commander_area.unwrap().height,
+            resized_height
+        );
     }
 
     #[test]
@@ -3639,7 +3426,7 @@ mod commander_tests {
         let area = Rect::new(0, 0, 50, 20);
         let mut buffer = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut buffer, area), &mut app);
-        let strip = app.commander_area.unwrap();
+        let strip = app.active_frame.commander_area.unwrap();
         let first: String = (0..area.width)
             .map(|x| buffer[(x, strip.y + 1)].symbol())
             .collect();
@@ -3648,7 +3435,7 @@ mod commander_tests {
             .collect();
         assert!(first.contains("first line"));
         assert!(second.contains("second line"));
-        assert_eq!(app.last_cursor.unwrap().1, strip.y + 2);
+        assert_eq!(app.active_frame.last_cursor.unwrap().1, strip.y + 2);
 
         let commander = app.commander.as_mut().unwrap();
         commander.draft = format!("@p1 {}", "x".repeat(120));
@@ -3659,7 +3446,7 @@ mod commander_tests {
             .map(|x| wrapped[(x, strip.y + 2)].symbol())
             .collect();
         assert!(final_row.contains("xxx"));
-        assert_eq!(app.last_cursor.unwrap().1, strip.y + 2);
+        assert_eq!(app.active_frame.last_cursor.unwrap().1, strip.y + 2);
     }
 
     #[test]
@@ -3674,10 +3461,10 @@ mod commander_tests {
         commander.cursor = 1;
         let mut buffer = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut buffer, area), &mut app);
-        let strip = app.commander_area.unwrap();
+        let strip = app.active_frame.commander_area.unwrap();
         let (bounds, _) = crate::commander::slash_popup_layout(
             strip,
-            app.last_pane_area.y,
+            app.active_frame.pane_area.y,
             crate::commander::SLASH_ACTIONS.len(),
         )
         .unwrap();
@@ -3685,7 +3472,7 @@ mod commander_tests {
         assert_eq!(bounds.width, strip.width);
         assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "┌");
         assert_eq!(buffer[(bounds.right() - 1, bounds.y)].symbol(), "┐");
-        let popup: String = (app.last_pane_area.y..strip.y)
+        let popup: String = (app.active_frame.pane_area.y..strip.y)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|position| buffer[position].symbol())
             .collect();
@@ -3699,7 +3486,7 @@ mod commander_tests {
         commander.cursor = 3;
         let mut filtered = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut filtered, area), &mut app);
-        let popup: String = (app.last_pane_area.y..strip.y)
+        let popup: String = (app.active_frame.pane_area.y..strip.y)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|position| filtered[position].symbol())
             .collect();
@@ -3709,7 +3496,7 @@ mod commander_tests {
         app.commander.as_mut().unwrap().focused = false;
         let mut unfocused = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut unfocused, area), &mut app);
-        let popup: String = (app.last_pane_area.y..strip.y)
+        let popup: String = (app.active_frame.pane_area.y..strip.y)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|position| unfocused[position].symbol())
             .collect();
@@ -3784,7 +3571,7 @@ mod commander_tests {
         let area = Rect::new(0, 0, 100, 24);
         let mut buffer = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut buffer, area), &mut app);
-        let strip = app.commander_area.unwrap();
+        let strip = app.active_frame.commander_area.unwrap();
         let editor: String = (strip.y + 1..strip.bottom() - 1)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|position| buffer[position].symbol())
@@ -3792,6 +3579,7 @@ mod commander_tests {
         assert!(editor.contains("[Image #1] then [Image #2]"));
         assert!(!editor.contains("luvus-image-"));
         assert!(app
+            .active_frame
             .last_cursor
             .is_some_and(|(_, y)| y > strip.y && y < strip.bottom()));
     }
@@ -3826,7 +3614,7 @@ mod commander_tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buffer = Buffer::empty(area);
         render_into(&mut RenderTarget::new(&mut buffer, area), &mut app);
-        let strip = app.commander_area.unwrap();
+        let strip = app.active_frame.commander_area.unwrap();
         let row = |y| -> String { (0..area.width).map(|x| buffer[(x, y)].symbol()).collect() };
         assert!(row(strip.y + 1).contains("/read @p1"));
         assert!(row(strip.y + 2).contains("first output"));

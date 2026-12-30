@@ -10,8 +10,6 @@ pub struct PaneMenu {
     /// Keyboard opens center the popup on `anchor`. A pointer menu uses it as
     /// the top-left, clamped with the rest of the popup.
     pub center_on_anchor: bool,
-    /// Each visible item + its clickable rect, filled in by the renderer.
-    pub items: Vec<(PaneMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
     /// Keyboard-selected row in the move-to-tab submenu.
@@ -25,8 +23,6 @@ pub struct PaneMenu {
     /// "Move to tab" row or the submenu itself, so the border gap doesn't flicker
     /// it off). Driven by the renderer from `App.hover`.
     pub move_open: bool,
-    /// Submenu row rects (target + rect), filled by the renderer for hit-testing.
-    pub tab_rects: Vec<(MoveTarget, Rect)>,
     /// What was under the right-click, if anything (docs/58). Snapshotted with the
     /// rest of the menu because the pane keeps printing while it is open, so
     /// re-reading the grid on click could open a different target than the one the
@@ -283,13 +279,11 @@ impl App {
             pane,
             anchor: (col, row),
             center_on_anchor: false,
-            items: Vec::new(),
             selected: None,
             move_selected: None,
             module_actions: self.module_menu_actions("pane"),
             move_targets,
             move_open: false,
-            tab_rects: Vec::new(),
             can_fork,
             can_transpose,
             link,
@@ -433,14 +427,17 @@ impl App {
     /// A click inside the open pane menu: a submenu tab (move the pane), the
     /// "Move to tab" row (open the submenu), another item (run it), else dismiss.
     pub fn pane_menu_click(&mut self, col: u16, row: u16) {
+        if self.pane_menu.is_none() {
+            return;
+        }
         let in_rect = |r: &Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
         // A submenu tab row → move the pane there.
-        let tab_hit = self.pane_menu.as_ref().and_then(|m| {
-            m.tab_rects
-                .iter()
-                .find(|(_, r)| in_rect(r))
-                .map(|(tg, _)| tg.clone())
-        });
+        let tab_hit = self
+            .active_frame
+            .pane_menu_tab_rects
+            .iter()
+            .find(|(_, r)| in_rect(r))
+            .map(|(tg, _)| tg.clone());
         if let Some(tg) = tab_hit {
             if let Some(pane) = self.pane_menu.as_ref().map(|m| m.pane) {
                 self.pane_menu = None;
@@ -449,9 +446,11 @@ impl App {
             return;
         }
         let hit = self
-            .pane_menu
-            .as_ref()
-            .and_then(|m| m.items.iter().find(|(_, r)| in_rect(r)).map(|(it, _)| *it));
+            .active_frame
+            .pane_menu_items
+            .iter()
+            .find(|(_, r)| in_rect(r))
+            .map(|(it, _)| *it);
         match hit {
             // Open the submenu; the tabs list appears to the side.
             Some(PaneMenuItem::MoveToTab) => {
@@ -530,10 +529,9 @@ impl App {
     pub fn open_focused_pane_menu(&mut self) {
         let pane = self.layout().focus;
         let anchor = self
-            .pane_rects
-            .iter()
-            .find(|(id, _)| *id == pane)
-            .map(|(_, rect)| {
+            .active_frame
+            .pane_rect(pane)
+            .map(|rect| {
                 (
                     rect.x.saturating_add(rect.width / 2),
                     rect.y.saturating_add(rect.height / 2),
@@ -560,11 +558,12 @@ impl App {
 
     /// The Move to Tab row was drawn and then scrolled out of the popup.
     pub(super) fn move_to_tab_row_is_undrawn(&self) -> bool {
-        self.pane_menu.as_ref().is_some_and(|menu| {
-            menu.items
+        self.pane_menu.is_some()
+            && self
+                .active_frame
+                .pane_menu_items
                 .iter()
                 .any(|(item, rect)| *item == PaneMenuItem::MoveToTab && rect.height == 0)
-        })
     }
 
     /// Keyboard navigation for the pane menu, matching the AGENTS and FILES menus.
@@ -625,7 +624,8 @@ impl App {
                         items.get(index).copied()
                     } else if key.code == KeyCode::Enter {
                         let (col, row) = self.hover?;
-                        menu.items
+                        self.active_frame
+                            .pane_menu_items
                             .iter()
                             .find(|(item, rect)| {
                                 *item != PaneMenuItem::Divider
@@ -698,7 +698,8 @@ impl App {
                             .map(|(target, _)| target.clone())
                     } else {
                         let (col, row) = self.hover?;
-                        menu.tab_rects
+                        self.active_frame
+                            .pane_menu_tab_rects
                             .iter()
                             .find(|(_, rect)| {
                                 col >= rect.x

@@ -59,15 +59,15 @@ fn viewport_matrix_keeps_desktop_and_mobile_geometry_distinct() {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         assert_eq!(
-            app.compact, mobile,
+            app.active_frame.compact, mobile,
             "unexpected profile at {width}x{height}"
         );
         if mobile {
-            assert_eq!(app.switcher_button_rect.unwrap().width, 7);
-            assert_eq!(app.switcher_button_rect.unwrap().height, 2);
-            assert_eq!(app.last_pane_area.height, height - 2);
+            assert_eq!(app.active_frame.switcher_button_rect.unwrap().width, 7);
+            assert_eq!(app.active_frame.switcher_button_rect.unwrap().height, 2);
+            assert_eq!(app.active_frame.pane_area.height, height - 2);
         } else {
-            assert!(app.switcher_button_rect.is_none());
+            assert!(app.active_frame.switcher_button_rect.is_none());
         }
     }
 
@@ -76,8 +76,8 @@ fn viewport_matrix_keeps_desktop_and_mobile_geometry_distinct() {
     termius
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
-    assert!(app.compact);
-    assert_eq!(app.last_pane_area.height, 33);
+    assert!(app.active_frame.compact);
+    assert_eq!(app.active_frame.pane_area.height, 33);
 }
 
 #[test]
@@ -92,10 +92,17 @@ fn mobile_navigator_uses_full_screen_and_explicit_close() {
     terminal
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
-    assert!(app.compact);
-    assert_eq!(app.switcher_close_rect.unwrap(), Rect::new(57, 0, 7, 2));
-    assert!(app.switcher_rects.iter().all(|(_, rect)| rect.height == 2));
-    let first = app.switcher_rects[0].1;
+    assert!(app.active_frame.compact);
+    assert_eq!(
+        app.active_frame.switcher_close_rect.unwrap(),
+        Rect::new(57, 0, 7, 2)
+    );
+    assert!(app
+        .active_frame
+        .switcher_rects
+        .iter()
+        .all(|(_, rect)| rect.height == 2));
+    let first = app.active_frame.switcher_rects[0].1;
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer.cell((first.x, first.y)).unwrap().symbol(), "▸");
     assert_ne!(buffer.cell((first.x + 2, first.y)).unwrap().symbol(), " ");
@@ -129,7 +136,10 @@ fn both_rows_of_open_menu_are_clickable() {
     terminal
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
-    let menu = app.switcher_button_rect.expect("open menu target");
+    let menu = app
+        .active_frame
+        .switcher_button_rect
+        .expect("open menu target");
     assert_eq!(menu.height, 2);
 
     assert!(app.handle_event(crate::event::AppEvent::Mouse(MouseEvent {
@@ -155,9 +165,13 @@ fn mobile_settings_uses_equal_three_column_touch_grid() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
 
-    assert!(app.compact);
-    assert_eq!(app.settings_tab_rects.len(), SettingsTab::ALL.len());
+    assert!(app.active_frame.compact);
+    assert_eq!(
+        app.active_frame.settings_tab_rects.len(),
+        SettingsTab::ALL.len()
+    );
     let rects: Vec<_> = app
+        .active_frame
         .settings_tab_rects
         .iter()
         .map(|(_, rect)| *rect)
@@ -170,6 +184,7 @@ fn mobile_settings_uses_equal_three_column_touch_grid() {
     assert_eq!(rects[1].x, rects[0].right());
     assert_eq!(rects[2].x, rects[1].right());
     let language = app
+        .active_frame
         .settings_tab_rects
         .iter()
         .find(|(tab, _)| *tab == SettingsTab::Language)
@@ -193,9 +208,10 @@ fn short_mobile_settings_stays_inside_the_viewport() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
 
-    assert!(app.compact);
-    assert_eq!(app.settings_tab_rects.len(), 1);
+    assert!(app.active_frame.compact);
+    assert_eq!(app.active_frame.settings_tab_rects.len(), 1);
     assert!(app
+        .active_frame
         .settings_tab_rects
         .iter()
         .all(|(_, rect)| rect.right() <= 24 && rect.bottom() <= 6));
@@ -216,7 +232,9 @@ fn mobile_replacement_surfaces_clear_underlying_symbols() {
     }
     let theme = app.theme.clone();
     let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
-    super::navigator::render_navigator(&mut target, area, &mut app, &theme);
+    let mut geom = crate::ui::FrameGeometry::default();
+    let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
+    super::navigator::render_navigator(&mut target, area, &app, &mut geom, &mut feedback, &theme);
 
     assert!(
         buffer.content.iter().all(|cell| cell.symbol() != "X"),
@@ -228,7 +246,8 @@ fn mobile_replacement_surfaces_clear_underlying_symbols() {
         cell.set_symbol("X");
     }
     let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
-    super::header::render_header(&mut target, header, &mut app, &theme);
+    let mut geom = crate::ui::FrameGeometry::default();
+    super::header::render_header(&mut target, header, &app, &mut geom, &theme);
     assert!(
         buffer
             .content
@@ -267,13 +286,19 @@ fn mobile_header_switches_split_panes_and_wraps() {
     terminal
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
-    let previous = app.mobile_pane_prev_rect.expect("previous pane target");
-    let next = app.mobile_pane_next_rect.expect("next pane target");
+    let previous = app
+        .active_frame
+        .mobile_pane_prev_rect
+        .expect("previous pane target");
+    let next = app
+        .active_frame
+        .mobile_pane_next_rect
+        .expect("next pane target");
     assert_eq!(previous.height, 1);
     assert_eq!(next.height, 1);
     assert_eq!(previous.right(), next.x);
     assert_eq!(
-        app.pane_content_rects,
+        app.active_frame.pane_content_rects,
         vec![(second, Rect::new(0, 2, 64, 33))]
     );
 
@@ -291,18 +316,18 @@ fn mobile_header_switches_split_panes_and_wraps() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     assert_eq!(
-        app.pane_content_rects,
+        app.active_frame.pane_content_rects,
         vec![(first, Rect::new(0, 2, 64, 33))]
     );
 
-    let previous = app.mobile_pane_prev_rect.unwrap();
+    let previous = app.active_frame.mobile_pane_prev_rect.unwrap();
     assert!(app.handle_event(tap(previous)));
     assert_eq!(
         app.layout().focus,
         second,
         "previous wraps at the first pane"
     );
-    let next = app.mobile_pane_next_rect.unwrap();
+    let next = app.active_frame.mobile_pane_next_rect.unwrap();
     assert!(app.handle_event(tap(next)));
     assert_eq!(app.layout().focus, first, "next wraps at the last pane");
 }
@@ -325,6 +350,6 @@ fn repeated_mobile_navigation_keeps_hit_storage_bounded() {
             .unwrap();
         app.close_switcher();
     }
-    assert!(app.switcher_rects.capacity() <= 64);
-    assert!(app.switcher_scope_rects.capacity() <= 8);
+    assert!(app.active_frame.switcher_rects.capacity() <= 64);
+    assert!(app.active_frame.switcher_scope_rects.capacity() <= 8);
 }

@@ -9,7 +9,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
 
 use super::App;
 use crate::ids::PaneId;
@@ -123,8 +122,6 @@ pub struct GlobalSearch {
     pub cursor: usize,
     pub capped: bool,
     pub loading: bool,
-    pub rects: Vec<(usize, Rect)>,
-    pub scope_rects: Vec<(SearchScope, Rect)>,
     generation: u64,
     metadata: Vec<SearchEntry>,
     metadata_matches: Vec<SearchMatch>,
@@ -604,8 +601,6 @@ impl App {
             cursor: 0,
             capped: false,
             loading: true,
-            rects: Vec::new(),
-            scope_rects: Vec::new(),
             generation: 0,
             metadata,
             metadata_matches: Vec::new(),
@@ -1073,10 +1068,9 @@ impl App {
             pane.scroll_to(offset);
         }
         let height = self
-            .pane_content_rects
-            .iter()
-            .find(|(id, _)| *id == pane_id)
-            .map(|(_, rect)| rect.height);
+            .active_frame
+            .pane_content(pane_id)
+            .map(|rect| rect.height);
         if let Some(height) = height.filter(|height| *height > 0) {
             let row = (height as i32 - 1) - (above as i32 - offset as i32);
             if (0..height as i32).contains(&row) {
@@ -1120,8 +1114,9 @@ impl App {
             path: path.clone(),
         };
         let path = path.clone();
-        let anchor = search
-            .rects
+        let anchor = self
+            .active_frame
+            .search_rects
             .iter()
             .find(|(index, _)| *index == search.cursor)
             .map(|(_, rect)| (rect.x, rect.y))
@@ -1150,15 +1145,17 @@ impl App {
     }
 
     pub fn search_context_click(&mut self, col: u16, row: u16) {
-        let hit = self.search.as_ref().and_then(|search| {
-            search
-                .rects
-                .iter()
-                .find(|(_, rect)| {
-                    col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
-                })
-                .map(|(index, _)| *index)
-        });
+        if self.search.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .search_rects
+            .iter()
+            .find(|(_, rect)| {
+                col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
+            })
+            .map(|(index, _)| *index);
         if let Some(index) = hit {
             if let Some(search) = self.search.as_mut() {
                 search.cursor = index;
@@ -1168,28 +1165,29 @@ impl App {
     }
 
     pub fn search_click(&mut self, col: u16, row: u16) {
-        let scope = self.search.as_ref().and_then(|search| {
-            search
-                .scope_rects
-                .iter()
-                .find(|(_, rect)| {
-                    col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
-                })
-                .map(|(scope, _)| *scope)
-        });
+        if self.search.is_none() {
+            return;
+        }
+        let scope = self
+            .active_frame
+            .search_scope_rects
+            .iter()
+            .find(|(_, rect)| {
+                col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
+            })
+            .map(|(scope, _)| *scope);
         if let Some(scope) = scope {
             self.search_set_scope(scope);
             return;
         }
-        let hit = self.search.as_ref().and_then(|search| {
-            search
-                .rects
-                .iter()
-                .find(|(_, rect)| {
-                    col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
-                })
-                .map(|(index, _)| *index)
-        });
+        let hit = self
+            .active_frame
+            .search_rects
+            .iter()
+            .find(|(_, rect)| {
+                col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
+            })
+            .map(|(index, _)| *index);
         match hit {
             Some(index) => {
                 if let Some(search) = self.search.as_mut() {

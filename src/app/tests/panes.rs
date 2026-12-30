@@ -50,6 +50,7 @@ fn mouse_tracking_owns_drags_but_right_click_opens_the_pane_menu() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(pid, _)| *pid == id)
@@ -194,10 +195,8 @@ fn transpose_menu_preserves_focus_and_ignores_closed_target() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let rect = app
-        .pane_menu
-        .as_ref()
-        .unwrap()
-        .items
+        .active_frame
+        .pane_menu_items
         .iter()
         .find(|(item, _)| *item == PaneMenuItem::Transpose)
         .unwrap()
@@ -232,7 +231,7 @@ fn pane_menu_splits_closes_and_skips_dashboards() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
     // Clicking "Split vertical" adds a pane and closes the menu.
-    let (item, rect) = app.pane_menu.as_ref().unwrap().items[0];
+    let (item, rect) = app.active_frame.pane_menu_items[0];
     assert_eq!(item, PaneMenuItem::SplitVertical);
     let before = app.layout().len();
     app.pane_menu_click(rect.x + 1, rect.y);
@@ -324,10 +323,8 @@ fn move_to_tab_submenu_opens_on_hover_and_moves_on_click() {
 
     // Hover the "Move to tab" row → next render opens the submenu.
     let mrect = app
-        .pane_menu
-        .as_ref()
-        .unwrap()
-        .items
+        .active_frame
+        .pane_menu_items
         .iter()
         .find(|(it, _)| *it == PaneMenuItem::MoveToTab)
         .map(|(_, r)| *r)
@@ -335,7 +332,7 @@ fn move_to_tab_submenu_opens_on_hover_and_moves_on_click() {
     app.hover = Some((mrect.x + 1, mrect.y));
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     assert!(app.pane_menu.as_ref().unwrap().move_open, "submenu opened");
-    let tab_rects = app.pane_menu.as_ref().unwrap().tab_rects.clone();
+    let tab_rects = app.active_frame.pane_menu_tab_rects.clone();
     assert!(!tab_rects.is_empty(), "submenu listed tabs");
 
     // Click the tab #1 row → the pane moves and the menu closes.
@@ -550,7 +547,7 @@ fn tab_context_menu_reorders_swaps_and_renames_its_exact_target() {
         .unwrap()
         .0
         .clone();
-    app.tab_menu.as_mut().unwrap().swap_rects = vec![(target, Rect::new(20, 4, 8, 1))];
+    app.active_frame.tab_menu_swap_rects = vec![(target, Rect::new(20, 4, 8, 1))];
     app.move_tab(0, 1).unwrap();
     app.tab_menu_click(21, 4);
     let names = app
@@ -580,7 +577,7 @@ fn keyboard_resize_mode_enters_resizes_and_exits() {
 
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(120, 40, tx).unwrap();
-    app.last_pane_area = Rect::new(0, 0, 120, 40);
+    app.active_frame.pane_area = Rect::new(0, 0, 120, 40);
     app.run_cmd(crate::app::keys::Cmd::SplitRight);
     let key = |code, m| AppEvent::Key(KeyEvent::new(code, m));
 
@@ -589,7 +586,7 @@ fn keyboard_resize_mode_enters_resizes_and_exits() {
     app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE));
     assert_eq!(app.mode, Mode::Resize);
 
-    let area = app.last_pane_area;
+    let area = app.active_frame.pane_area;
     let focus = app.layout().focus; // the new (right) pane
     let width = |app: &App| {
         app.layout()
@@ -618,7 +615,7 @@ fn prefix_arrow_previews_panes_until_enter_or_escape() {
 
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(120, 40, tx).unwrap();
-    app.last_pane_area = Rect::new(0, 0, 120, 40);
+    app.active_frame.pane_area = Rect::new(0, 0, 120, 40);
     let left = app.layout().focus;
     app.run_cmd(crate::app::keys::Cmd::SplitRight);
     let right = app.layout().focus;
@@ -680,7 +677,7 @@ fn pane_navigation_stays_in_current_tab_and_hjkl_remains_one_step() {
 
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(120, 40, tx).unwrap();
-    app.last_pane_area = Rect::new(0, 0, 120, 40);
+    app.active_frame.pane_area = Rect::new(0, 0, 120, 40);
     let left = app.layout().focus;
     let key = |code| AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
     app.handle_event(AppEvent::Key(app.prefix.key_event()));
@@ -727,8 +724,8 @@ fn pane_navigation_includes_commander_and_restores_origin_on_escape() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(100, 30, tx).unwrap();
     let pane = app.layout().focus;
-    app.last_pane_area = Rect::new(0, 0, 100, 23);
-    app.commander_area = Some(Rect::new(0, 23, 100, 5));
+    app.active_frame.pane_area = Rect::new(0, 0, 100, 23);
+    app.active_frame.commander_area = Some(Rect::new(0, 23, 100, 5));
     app.open_commander();
     app.commander.as_mut().unwrap().focused = false;
     let key = |code| AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -781,9 +778,9 @@ fn pane_navigation_passes_the_first_mouse_event_to_its_target() {
 
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(100, 30, tx).unwrap();
-    app.last_pane_area = Rect::new(0, 0, 100, 23);
-    app.commander_area = Some(Rect::new(0, 23, 100, 5));
-    app.workspaces_area = Rect::new(0, 0, 10, 10);
+    app.active_frame.pane_area = Rect::new(0, 0, 100, 23);
+    app.active_frame.commander_area = Some(Rect::new(0, 23, 100, 5));
+    app.active_frame.workspaces_area = Rect::new(0, 0, 10, 10);
     app.open_commander();
     app.commander.as_mut().unwrap().focused = false;
     let enter_preview = |app: &mut App| {
@@ -1271,10 +1268,8 @@ fn move_menu_sends_a_pane_to_the_workspace_it_names() {
     app.hover = None;
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let row = app
-        .pane_menu
-        .as_ref()
-        .unwrap()
-        .tab_rects
+        .active_frame
+        .pane_menu_tab_rects
         .iter()
         .find(|(target, _)| matches!(target, MoveTarget::Workspace { id, .. } if *id == web))
         .map(|(_, rect)| *rect)

@@ -14,6 +14,7 @@ fn dragging_the_left_sidebar_edge_resizes_and_persists() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
     let seam = app
+        .active_frame
         .left_seam
         .expect("left sidebar is shown, so it has a seam");
     let before = app.sidebars.left.width;
@@ -72,7 +73,7 @@ fn sidebar_drag_clamps_and_never_crushes_the_content() {
     let mut app = App::new(120, 40, tx).unwrap();
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let seam = app.left_seam.unwrap();
+    let seam = app.active_frame.left_seam.unwrap();
 
     let mouse = |kind, col, row| MouseEvent {
         kind,
@@ -124,7 +125,7 @@ fn a_pane_click_does_not_start_a_sidebar_resize() {
     let mut app = App::new(120, 40, tx).unwrap();
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let pane = app.last_pane_area;
+    let pane = app.active_frame.pane_area;
 
     app.handle_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -168,8 +169,12 @@ fn pane_content_edge_starts_selection_instead_of_sidebar_resize() {
         .advance(b"\x1b[H\x1b[2Jedge");
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let seam = app.left_seam.expect("visible left sidebar has a seam");
+    let seam = app
+        .active_frame
+        .left_seam
+        .expect("visible left sidebar has a seam");
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -221,14 +226,15 @@ fn only_the_rendered_sidebar_rules_resize_and_highlight() {
 
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
         .map(|(_, rect)| *rect)
         .expect("focused pane has a content rect");
     let row = content.y + 1;
-    let left = app.left_seam.expect("left rule is rendered");
-    let right = app.right_seam.expect("right rule is rendered");
+    let left = app.active_frame.left_seam.expect("left rule is rendered");
+    let right = app.active_frame.right_seam.expect("right rule is rendered");
     let cases = [
         (Side::Left, left.x, left.x + 1, content.x),
         (
@@ -432,8 +438,8 @@ fn dragging_a_dock_divider_trades_rows_between_its_pair_only() {
     // Stand in for a frame: a 30-row sidebar whose chrome and blank row sit
     // above the dock body. The pair owns 27 rows (chrome plus the divider
     // itself take the rest); the rule sits at row 15.
-    app.left_seam = Some(Rect::new(29, 0, 1, 30));
-    app.dock_dividers = vec![(Side::Left, 0, 15)];
+    app.active_frame.left_seam = Some(Rect::new(29, 0, 1, 30));
+    app.active_frame.dock_dividers = vec![(Side::Left, 0, 15)];
 
     app.dock_resize = Some((Side::Left, 0));
     app.update_dock_resize(10, 22);
@@ -475,8 +481,8 @@ fn a_pair_too_small_for_two_floors_refuses_the_drag() {
     app.sidebars.left.docks = vec![DockKind::Workspaces, DockKind::Agents];
     app.sidebars.left.weights = Vec::new();
     // Five rows for two docks: 2 * MIN_DOCK_HEIGHT would need six.
-    app.left_seam = Some(Rect::new(29, 0, 1, 5));
-    app.dock_dividers = vec![(Side::Left, 0, 2)];
+    app.active_frame.left_seam = Some(Rect::new(29, 0, 1, 5));
+    app.active_frame.dock_dividers = vec![(Side::Left, 0, 2)];
 
     app.dock_resize = Some((Side::Left, 0));
     app.update_dock_resize(10, 4);
@@ -506,12 +512,14 @@ fn dragging_a_rendered_dock_divider_by_one_row_moves_it_exactly_one_row() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
     let dy = app
+        .active_frame
         .dock_dividers
         .iter()
         .find(|(side, _, _)| *side == Side::Left)
         .map(|(_, _, y)| *y)
         .expect("two stacked docks publish a left divider");
     let col = app
+        .active_frame
         .left_seam
         .expect("left sidebar is shown")
         .x
@@ -530,6 +538,7 @@ fn dragging_a_rendered_dock_divider_by_one_row_moves_it_exactly_one_row() {
     app.update_dock_resize(col, dy + 1);
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let down = app
+        .active_frame
         .dock_dividers
         .iter()
         .find(|(side, _, _)| *side == Side::Left)
@@ -546,6 +555,7 @@ fn dragging_a_rendered_dock_divider_by_one_row_moves_it_exactly_one_row() {
     app.end_dock_resize();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let reset = app
+        .active_frame
         .dock_dividers
         .iter()
         .find(|(side, _, _)| *side == Side::Left)
@@ -557,6 +567,7 @@ fn dragging_a_rendered_dock_divider_by_one_row_moves_it_exactly_one_row() {
     app.update_dock_resize(col, dy - 1);
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let up = app
+        .active_frame
         .dock_dividers
         .iter()
         .find(|(side, _, _)| *side == Side::Left)
@@ -587,7 +598,8 @@ fn dragging_one_of_three_dock_dividers_leaves_the_untouched_dock_still() {
     let mut term = Terminal::new(TestBackend::new(80, 40)).unwrap();
     let col = {
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        app.left_seam
+        app.active_frame
+            .left_seam
             .expect("left sidebar is shown")
             .x
             .saturating_sub(1)
@@ -601,6 +613,7 @@ fn dragging_one_of_three_dock_dividers_leaves_the_untouched_dock_still() {
         let before = app.dock_heights(Side::Left);
         assert_eq!(before.len(), 3, "three docks after even split: {before:?}");
         let dy = app
+            .active_frame
             .dock_dividers
             .iter()
             .find(|(side, i, _)| *side == Side::Left && *i == index)
@@ -626,6 +639,7 @@ fn dragging_one_of_three_dock_dividers_leaves_the_untouched_dock_still() {
             "divider {index}: the pair's rows are conserved: before={before:?} after={after:?}"
         );
         let moved = app
+            .active_frame
             .dock_dividers
             .iter()
             .find(|(side, i, _)| *side == Side::Left && *i == index)
@@ -644,6 +658,7 @@ fn dragging_one_of_three_dock_dividers_leaves_the_untouched_dock_still() {
             "divider {index}: a second render must not drift: {after:?} -> {again:?}"
         );
         let still = app
+            .active_frame
             .dock_dividers
             .iter()
             .find(|(side, i, _)| *side == Side::Left && *i == index)
@@ -670,13 +685,13 @@ fn hidden_sidebar_zeroes_all_dock_geometry_including_module_docks() {
 
     // Seed every dock's hit geometry with stale rects, as if each had drawn.
     let junk = Rect::new(0, 0, 40, 40);
-    app.workspaces_area = junk;
-    app.agents_area = junk;
-    app.files_area = junk;
-    app.file_tree_rects = vec![(0, junk)];
-    app.agents_filter_rects = vec![(true, junk)];
-    app.agents_elsewhere_rect = Some((app.layout().focus, junk));
-    app.module_dock_rects = vec![("example.buzz".into(), 0, junk)]; // a user module dock
+    app.active_frame.workspaces_area = junk;
+    app.active_frame.agents_area = junk;
+    app.active_frame.files_area = junk;
+    app.active_frame.file_tree_rects = vec![(0, junk)];
+    app.active_frame.agents_filter_rects = vec![(true, junk)];
+    app.active_frame.agents_elsewhere_rect = Some((app.layout().focus, junk));
+    app.active_frame.module_dock_rects = vec![("example.buzz".into(), 0, junk)]; // a user module dock
 
     // Hide both sidebars so no dock draws this frame — the worst stale case.
     app.sidebars.left.visible = false;
@@ -685,17 +700,35 @@ fn hidden_sidebar_zeroes_all_dock_geometry_including_module_docks() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
-    assert_eq!(app.workspaces_area, Rect::ZERO, "WORKSPACES area cleared");
-    assert_eq!(app.agents_area, Rect::ZERO, "AGENTS area cleared");
-    assert_eq!(app.files_area, Rect::ZERO, "FILES area cleared");
-    assert!(app.file_tree_rects.is_empty(), "FILES row rects cleared");
-    assert!(app.agents_filter_rects.is_empty(), "AGENTS filter cleared");
+    assert_eq!(
+        app.active_frame.workspaces_area,
+        Rect::ZERO,
+        "WORKSPACES area cleared"
+    );
+    assert_eq!(
+        app.active_frame.agents_area,
+        Rect::ZERO,
+        "AGENTS area cleared"
+    );
+    assert_eq!(
+        app.active_frame.files_area,
+        Rect::ZERO,
+        "FILES area cleared"
+    );
     assert!(
-        app.agents_elsewhere_rect.is_none(),
+        app.active_frame.file_tree_rects.is_empty(),
+        "FILES row rects cleared"
+    );
+    assert!(
+        app.active_frame.agents_filter_rects.is_empty(),
+        "AGENTS filter cleared"
+    );
+    assert!(
+        app.active_frame.agents_elsewhere_rect.is_none(),
         "AGENTS overflow line cleared"
     );
     assert!(
-        app.module_dock_rects.is_empty(),
+        app.active_frame.module_dock_rects.is_empty(),
         "user module dock rects cleared — a stale module dock can't fire"
     );
 }
@@ -761,7 +794,7 @@ fn dock_row_menu_is_declared_per_row_and_survives_a_repaint() {
     // A render fills the clickable rects.
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    assert_eq!(app.dock_menu.as_ref().unwrap().rects.len(), 3);
+    assert_eq!(app.active_frame.dock_menu_rects.len(), 3);
 
     // ── the property that matters (docs/52 §5) ──────────────────────────
     // A poller replaces the whole row list underneath the open menu.
@@ -779,7 +812,7 @@ fn dock_row_menu_is_declared_per_row_and_survives_a_repaint() {
     }
 
     // A divider is inert: clicking it keeps the menu open.
-    let d = app.dock_menu.as_ref().unwrap().rects[1];
+    let d = app.active_frame.dock_menu_rects[1];
     app.dock_menu_click(d.x + 1, d.y);
     assert!(
         app.dock_menu.is_some(),
@@ -790,7 +823,7 @@ fn dock_row_menu_is_declared_per_row_and_survives_a_repaint() {
     // is installed in this test, so the invocation surfaces as a toast
     // naming the action it tried — which is the snapshotted `erase`, not
     // whatever the repainted row at index 0 would have given.
-    let r = app.dock_menu.as_ref().unwrap().rects[2];
+    let r = app.active_frame.dock_menu_rects[2];
     app.dock_menu_click(r.x + 1, r.y);
     assert!(app.dock_menu.is_none(), "menu closed after an item click");
     let toast = app
@@ -857,7 +890,8 @@ fn right_click_on_a_module_dock_row_opens_its_menu() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
     let rect_for = |app: &App, i: usize| {
-        app.module_dock_rects
+        app.active_frame
+            .module_dock_rects
             .iter()
             .find(|(d, r, _)| d == "devices" && *r == i)
             .map(|(_, _, rect)| *rect)
@@ -909,12 +943,12 @@ fn sidebar_lists_scroll() {
     };
     draw(&mut app);
     assert!(
-        app.workspaces_area.height > 0,
+        app.active_frame.workspaces_area.height > 0,
         "the workspaces list was measured"
     );
     assert_eq!(app.workspaces_scroll, 0);
 
-    let na = app.workspaces_area;
+    let na = app.active_frame.workspaces_area;
     let wheel = |app: &mut App, kind| {
         app.handle_event(AppEvent::Mouse(MouseEvent {
             kind,
@@ -1130,11 +1164,11 @@ fn right_sidebar_draws_and_guards_panes() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
     assert!(
-        app.agents_area.x > 60,
+        app.active_frame.agents_area.x > 60,
         "agents dock drawn on the right half"
     );
     assert!(
-        app.last_pane_area.width >= 24,
+        app.active_frame.pane_area.width >= 24,
         "panes keep at least 24 columns"
     );
 }

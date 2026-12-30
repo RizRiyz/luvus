@@ -113,6 +113,7 @@ fn mission_usage_refresh_is_demand_driven() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let refresh = app
+        .active_frame
         .mission_refresh_rect
         .expect("wide dashboard exposes refresh button");
     app.mission_usage_requested = None;
@@ -334,6 +335,7 @@ fn mission_control_scope_tabs_include_every_workspace_without_row_clicks() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let all = app
+        .active_frame
         .mission_scope_rects
         .iter()
         .find(|(scope, _)| *scope == MissionScope::All)
@@ -462,6 +464,7 @@ fn mission_control_shows_usage_and_resumables() {
     }
 
     let wide_second_row = app
+        .active_frame
         .mission_row_rects
         .iter()
         .find_map(|(index, rect)| (*index == 1).then_some(*rect))
@@ -499,6 +502,7 @@ fn mission_control_shows_usage_and_resumables() {
     let active_tab = app.ws().active_tab;
     app.mission_cursor = 0;
     let second_row = app
+        .active_frame
         .mission_row_rects
         .iter()
         .find_map(|(index, rect)| (*index == 1).then_some(*rect))

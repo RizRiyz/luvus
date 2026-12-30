@@ -25,7 +25,6 @@ pub struct TabMenuTarget {
 pub struct TabMenu {
     pub target: TabMenuTarget,
     pub anchor: (u16, u16),
-    pub items: Vec<(TabMenuItem, Rect)>,
     pub module_actions: Vec<ModuleMenuAction>,
     pub can_rename: bool,
     pub can_move_left: bool,
@@ -33,7 +32,6 @@ pub struct TabMenu {
     /// Every other tab, snapshotted for the Swap With submenu.
     pub swap_targets: Vec<(TabMenuTarget, String)>,
     pub swap_open: bool,
-    pub swap_rects: Vec<(TabMenuTarget, Rect)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,14 +149,12 @@ impl App {
         self.tab_menu = Some(TabMenu {
             target,
             anchor: (col, row),
-            items: Vec::new(),
             module_actions: self.module_menu_actions("tab"),
             can_rename,
             can_move_left,
             can_move_right,
             swap_targets,
             swap_open: false,
-            swap_rects: Vec::new(),
         });
     }
 
@@ -192,13 +188,16 @@ impl App {
 
     /// Route a click to the Swap With submenu or the main tab-menu rows.
     pub fn tab_menu_click(&mut self, col: u16, row: u16) {
+        let Some(source) = self.tab_menu.as_ref().map(|menu| menu.target.clone()) else {
+            return;
+        };
         let in_rect = |r: &Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
-        let swap_hit = self.tab_menu.as_ref().and_then(|menu| {
-            menu.swap_rects
-                .iter()
-                .find(|(_, rect)| in_rect(rect))
-                .map(|(target, _)| (menu.target.clone(), target.clone()))
-        });
+        let swap_hit = self
+            .active_frame
+            .tab_menu_swap_rects
+            .iter()
+            .find(|(_, rect)| in_rect(rect))
+            .map(|(target, _)| (source, target.clone()));
         if let Some((source, target)) = swap_hit {
             self.tab_menu = None;
             let source = self.resolve_tab_menu_target(&source);
@@ -214,12 +213,12 @@ impl App {
             return;
         }
 
-        let hit = self.tab_menu.as_ref().and_then(|menu| {
-            menu.items
-                .iter()
-                .find(|(_, rect)| in_rect(rect))
-                .map(|(item, _)| *item)
-        });
+        let hit = self
+            .active_frame
+            .tab_menu_items
+            .iter()
+            .find(|(_, rect)| in_rect(rect))
+            .map(|(item, _)| *item);
         match hit {
             Some(TabMenuItem::SwapWith) => {
                 if let Some(menu) = self.tab_menu.as_mut() {

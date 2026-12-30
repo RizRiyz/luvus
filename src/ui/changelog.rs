@@ -25,17 +25,24 @@ pub const LUVUS_UPDATE_COMMAND: &str = "luvus update";
 pub const CURL_UPDATE_COMMAND: &str = "curl -fsSL https://luvus.dev/install.sh | sh";
 pub const BREW_UPDATE_COMMAND: &str = "brew upgrade luvus";
 
-pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(super) fn draw_changelog(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    t: &Theme,
+) {
     dim_backdrop(f, area, t);
 
     let w = area.width.saturating_sub(6).clamp(50, 92).min(area.width);
     let h = area.height.saturating_sub(2).clamp(12, 44).min(area.height);
-    let modal = if app.compact {
+    let modal = if geom.compact {
         super::mobile::sheets::full_screen(area)
     } else {
         centered_rect(area, w, h)
     };
-    app.changelog_modal_rect = Some(modal);
+    geom.changelog_modal_rect = Some(modal);
     f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
@@ -64,7 +71,7 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
         Paragraph::new(Span::styled(" ✕ ", Style::new().fg(t.accent).bold())),
         close,
     );
-    app.changelog_close_rect = Some(close);
+    geom.changelog_close_rect = Some(close);
 
     // ── "check for updates", to the left of the close button ──
     // The periodic check runs every few hours, so someone who just heard about a
@@ -75,7 +82,7 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
     let label = cat.set_check_updates;
     let btn_w = display_width(label) as u16 + 2; // one space either side
     let title_w = display_width(cat.changelog) as u16 + 4 + env!("CARGO_PKG_VERSION").len() as u16;
-    app.changelog_check_rect = None;
+    geom.changelog_check_rect = None;
     if close.x > inner.x + title_w + btn_w {
         let btn = Rect::new(close.x.saturating_sub(btn_w), inner.y, btn_w, 1);
         let hot = app
@@ -88,7 +95,7 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
             )),
             btn,
         );
-        app.changelog_check_rect = Some(btn);
+        geom.changelog_check_rect = Some(btn);
     }
     hline(f, inner.x, inner.y + 1, inner.width, t);
 
@@ -118,7 +125,7 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
     );
     top += 1;
 
-    app.changelog_copy_rects.clear();
+    geom.changelog_copy_rects.clear();
     for command in [
         LUVUS_UPDATE_COMMAND,
         CURL_UPDATE_COMMAND,
@@ -154,7 +161,7 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
                 Rect::new(row.right().saturating_sub(copy_width), row.y, copy_width, 1),
             );
         }
-        app.changelog_copy_rects.push((row, command.to_string()));
+        geom.changelog_copy_rects.push((row, command.to_string()));
         top += 1;
     }
     hline(f, inner.x, top, inner.width, t);
@@ -169,23 +176,28 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
     );
     let text_w = body.width.saturating_sub(1) as usize; // leave a right gutter
 
-    // Rebuild only when the width or theme changed; otherwise reuse. Without this
-    // every frame re-wraps and re-styles the whole set of notes.
-    let stale = app
+    // Reuse the cached rows when the width and theme match; otherwise build
+    // once locally and return via `feedback` so passive projections cannot
+    // thrash the active client's cache.
+    let cached = app
         .changelog_rows
         .as_ref()
-        .is_none_or(|(w, name, _)| *w != body.width || *name != app.config.theme);
-    if stale {
-        app.changelog_rows = Some((body.width, app.config.theme.clone(), build_rows(text_w, t)));
-    }
-    let rows = &app.changelog_rows.as_ref().expect("just built").2;
+        .filter(|(w, name, _)| *w == body.width && *name == app.config.theme)
+        .map(|(_, _, rows)| rows.as_slice());
+    let mut built_rows: Option<Vec<Row>> = None;
+    let rows: &[Row] = if let Some(rows) = cached {
+        rows
+    } else {
+        built_rows = Some(build_rows(text_w, t));
+        built_rows.as_deref().unwrap_or(&[])
+    };
     let total = rows.len();
     let visible = body.height as usize;
     let max_scroll = total.saturating_sub(visible) as u16;
-    if app.changelog_scroll > max_scroll {
-        app.changelog_scroll = max_scroll;
+    if feedback.changelog_scroll > max_scroll {
+        feedback.changelog_scroll = max_scroll;
     }
-    let start = app.changelog_scroll as usize;
+    let start = feedback.changelog_scroll as usize;
     // Hit-test rects are collected for the rows actually on screen, so scrolling a
     // link out of view takes its click target with it.
     let mut hits: Vec<(Rect, String)> = Vec::new();
@@ -202,7 +214,10 @@ pub(super) fn draw_changelog(f: &mut RenderTarget, area: Rect, app: &mut App, t:
             }
         }
     }
-    app.changelog_link_rects = hits;
+    geom.changelog_link_rects = hits;
+    if let Some(built_rows) = built_rows {
+        feedback.changelog_rows = Some((body.width, app.config.theme.clone(), built_rows));
+    }
     // A minimal scroll indicator on the right gutter when the notes overflow.
     if max_scroll > 0 && body.height > 0 {
         let track = body.height as usize;
@@ -641,6 +656,7 @@ mod tests {
         let (mut app, _t) = open();
         // Find a rendered commit/PR link (not the website row).
         let (rect, url) = app
+            .active_frame
             .changelog_link_rects
             .iter()
             .find(|(_, u)| u.contains("github.com"))
@@ -661,7 +677,7 @@ mod tests {
     fn a_click_inside_the_popup_does_not_dismiss() {
         let _env = crate::persist::test_env("cl-inside");
         let (mut app, _t) = open();
-        let modal = app.changelog_modal_rect.expect("popup bounds");
+        let modal = app.active_frame.changelog_modal_rect.expect("popup bounds");
         click(&mut app, modal.x + 1, modal.y + 2);
         assert!(app.pending_open_url.is_none());
         assert!(app.changelog_open, "an inside click leaves the popup open");
@@ -671,7 +687,7 @@ mod tests {
     fn a_click_on_the_backdrop_dismisses() {
         let _env = crate::persist::test_env("cl-backdrop");
         let (mut app, _t) = open();
-        let modal = app.changelog_modal_rect.expect("popup bounds");
+        let modal = app.active_frame.changelog_modal_rect.expect("popup bounds");
         assert!(modal.x > 0 && modal.y > 0, "fixture leaves a backdrop");
         click(&mut app, 0, 0);
         assert!(!app.changelog_open, "a backdrop click closes the popup");
@@ -681,7 +697,7 @@ mod tests {
     fn the_close_button_dismisses() {
         let _env = crate::persist::test_env("cl-close");
         let (mut app, _t) = open();
-        let close = app.changelog_close_rect.expect("close button");
+        let close = app.active_frame.changelog_close_rect.expect("close button");
         click(&mut app, close.x + 1, close.y);
         assert!(!app.changelog_open);
     }
@@ -692,12 +708,12 @@ mod tests {
     fn scrolled_away_links_stop_being_clickable() {
         let _env = crate::persist::test_env("cl-scroll");
         let (mut app, mut term) = open();
-        let before = app.changelog_link_rects.clone();
+        let before = app.active_frame.changelog_link_rects.clone();
         assert!(!before.is_empty(), "links on the first screen");
 
         app.changelog_scroll = 500; // clamped to the end on the next draw
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        let after = app.changelog_link_rects.clone();
+        let after = app.active_frame.changelog_link_rects.clone();
         assert_ne!(before, after, "the visible link set changed");
         // The website row is the last one, so it is reachable at the bottom.
         assert!(
@@ -796,8 +812,11 @@ mod tests {
     fn check_for_updates_button_sits_beside_the_close_box() {
         let _env = crate::persist::test_env("cl-check-btn");
         let (app, _term) = open();
-        let btn = app.changelog_check_rect.expect("button drawn at 110 cols");
-        let close = app.changelog_close_rect.expect("close drawn");
+        let btn = app
+            .active_frame
+            .changelog_check_rect
+            .expect("button drawn at 110 cols");
+        let close = app.active_frame.changelog_close_rect.expect("close drawn");
         assert_eq!(btn.y, close.y, "same row as the close box");
         assert_eq!(btn.right(), close.x, "sits immediately left of it");
     }
@@ -818,7 +837,8 @@ mod tests {
         assert!(screen.contains(BREW_UPDATE_COMMAND));
         assert!(!screen.contains("cargo install luvus"));
         assert_eq!(
-            app.changelog_copy_rects
+            app.active_frame
+                .changelog_copy_rects
                 .iter()
                 .map(|(_, command)| command.as_str())
                 .collect::<Vec<_>>(),
@@ -834,7 +854,7 @@ mod tests {
     fn clicking_each_update_command_copies_it_without_closing_the_modal() {
         let _env = crate::persist::test_env("cl-update-copy");
         let (mut app, _term) = open();
-        let commands = app.changelog_copy_rects.clone();
+        let commands = app.active_frame.changelog_copy_rects.clone();
 
         for (rect, command) in commands {
             app.pending_clipboard = None;
@@ -891,10 +911,13 @@ mod tests {
         app.open_changelog();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(
-            app.changelog_check_rect.is_none(),
+            app.active_frame.changelog_check_rect.is_none(),
             "no button, and nothing to click"
         );
-        assert!(app.changelog_close_rect.is_some(), "close box still there");
+        assert!(
+            app.active_frame.changelog_close_rect.is_some(),
+            "close box still there"
+        );
     }
 
     /// A click on it must not fall through to the dismiss-on-any-click path: the
@@ -904,7 +927,7 @@ mod tests {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let _env = crate::persist::test_env("cl-check-click");
         let (mut app, _term) = open();
-        let btn = app.changelog_check_rect.expect("button drawn");
+        let btn = app.active_frame.changelog_check_rect.expect("button drawn");
         app.handle_event(crate::event::AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: btn.x + 1,

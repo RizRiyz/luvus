@@ -629,21 +629,25 @@ impl DiffState {
         }
     }
 
-    pub fn ensure_cursor_visible(&mut self) {
-        let cap = self.viewport;
-        if cap == 0 {
-            return;
-        }
+    pub fn clamped_scroll(&self, cap: usize) -> usize {
         let max_scroll = self.rows.len().saturating_sub(cap);
-        self.scroll = self.scroll.min(max_scroll);
-        if self.scroll_detached {
+        let mut scroll = self.scroll.min(max_scroll);
+        if cap == 0 || self.scroll_detached {
+            return scroll;
+        }
+        if self.cursor < scroll {
+            scroll = self.cursor;
+        } else if self.cursor >= scroll.saturating_add(cap) {
+            scroll = self.cursor.saturating_sub(cap.saturating_sub(1));
+        }
+        scroll
+    }
+
+    pub fn ensure_cursor_visible(&mut self) {
+        if self.viewport == 0 {
             return;
         }
-        if self.cursor < self.scroll {
-            self.scroll = self.cursor;
-        } else if self.cursor >= self.scroll.saturating_add(cap) {
-            self.scroll = self.cursor.saturating_sub(cap.saturating_sub(1));
-        }
+        self.scroll = self.clamped_scroll(self.viewport);
     }
 
     pub fn selected_file(&self) -> Option<&DiffFile> {

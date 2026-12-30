@@ -599,7 +599,7 @@ fn diff_list_f_cycle_renders_current_state_even_when_empty_or_querying() {
             terminal
                 .draw(|frame| crate::ui::render(frame, &mut app))
                 .unwrap();
-            let area = app.files_area;
+            let area = app.active_frame.files_area;
             let status: String = (area.x..area.right())
                 .map(|x| {
                     terminal.backend().buffer()[(x, area.y + crate::ui::DOCK_HEADER_ROWS)].symbol()
@@ -766,6 +766,7 @@ fn a_diff_that_fits_does_not_scroll_with_the_wheel() {
         };
         draw(&mut app);
         let rect = app
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
@@ -785,12 +786,14 @@ fn a_diff_that_fits_does_not_scroll_with_the_wheel() {
         };
         let last = view.stack_rows.len() - 1;
         let shown = app
+            .active_frame
             .diff_source_rects
             .iter()
             .filter(|(pane, ..)| *pane == id)
             .count();
         assert!(
-            app.diff_source_rects
+            app.active_frame
+                .diff_source_rects
                 .iter()
                 .any(|(pane, row, _, _)| *pane == id && *row == last),
             "{preference:?} {lines}: the last row is in view"
@@ -979,7 +982,7 @@ fn diff_list_highlight_follows_open_view_after_leaving_keyboard_selection() {
         terminal
             .draw(|frame| crate::ui::render(frame, app))
             .unwrap();
-        for (index, rect) in &app.diff_row_rects {
+        for (index, rect) in &app.active_frame.diff_row_rects {
             assert_eq!(
                 terminal.backend().buffer()[(rect.x, rect.y)].bg,
                 if selected == Some(*index) {
@@ -1004,6 +1007,7 @@ fn diff_list_highlight_follows_open_view_after_leaving_keyboard_selection() {
     };
     assert_highlight(&mut app, &mut terminal, Some(preselected));
     let (_, active_rect) = app
+        .active_frame
         .diff_row_rects
         .iter()
         .find(|(row, _)| *row == 1)
@@ -1014,6 +1018,7 @@ fn diff_list_highlight_follows_open_view_after_leaving_keyboard_selection() {
         "active status badge retains its Git color"
     );
     let hovered_rect = app
+        .active_frame
         .diff_row_rects
         .iter()
         .find(|(row, _)| *row == preselected)
@@ -1060,7 +1065,7 @@ fn diff_list_highlight_follows_open_view_after_leaving_keyboard_selection() {
     terminal
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
-    for (_, rect) in &app.diff_row_rects {
+    for (_, rect) in &app.active_frame.diff_row_rects {
         assert_eq!(
             terminal.backend().buffer()[(rect.x, rect.y)].bg,
             app.theme.base
@@ -1383,6 +1388,7 @@ fn note_mode_supports_single_line_click_and_multi_line_drag() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let mut new_hits: Vec<_> = app
+        .active_frame
         .diff_source_rects
         .iter()
         .filter(|(pane, _, side, rect)| {
@@ -1475,7 +1481,7 @@ fn repeated_horizontal_navigation_stays_inside_the_selected_line() {
     let key = install_snapshot(&mut app);
     app.open_diff_view(key, OpenTarget::Tab);
     let id = app.layout().focus;
-    app.pane_content_rects = vec![(id, Rect::new(0, 0, 20, 12))];
+    app.active_frame.pane_content_rects = vec![(id, Rect::new(0, 0, 20, 12))];
     let Some(ViewKind::Diff(view)) = app.views.get_mut(&id) else {
         panic!("native DIFF view");
     };
@@ -1577,7 +1583,8 @@ fn long_git_diff_keeps_keyboard_selection_visible_after_wheel_scroll() {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         assert!(
-            app.diff_source_rects
+            app.active_frame
+                .diff_source_rects
                 .iter()
                 .any(|(pane, row, _, _)| *pane == id && *row == 61),
             "scrolling to a later hunk header must not jump to the beginning"
@@ -1590,6 +1597,7 @@ fn long_git_diff_keeps_keyboard_selection_visible_after_wheel_scroll() {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         let rect = app
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
@@ -1614,7 +1622,8 @@ fn long_git_diff_keeps_keyboard_selection_visible_after_wheel_scroll() {
                 continue;
             }
             assert!(
-                app.diff_source_rects
+                app.active_frame
+                    .diff_source_rects
                     .iter()
                     .any(|(pane, row, _, _)| *pane == id && *row == view.selected),
                 "selected row {} is off screen (scroll={})",
@@ -1633,7 +1642,8 @@ fn long_git_diff_keeps_keyboard_selection_visible_after_wheel_scroll() {
             };
             if view.stack_rows[view.selected].kind != DiffLineKind::Header {
                 assert!(
-                    app.diff_source_rects
+                    app.active_frame
+                        .diff_source_rects
                         .iter()
                         .any(|(pane, row, _, _)| *pane == id && *row == view.selected),
                     "upward navigation must keep source visible"
@@ -1656,7 +1666,8 @@ fn long_git_diff_keeps_keyboard_selection_visible_after_wheel_scroll() {
             _ => unreachable!(),
         };
         assert!(
-            app.diff_source_rects
+            app.active_frame
+                .diff_source_rects
                 .iter()
                 .any(|(pane, row, _, _)| *pane == id && *row == view.stack_rows.len() - 1),
             "wheel must reach final wrapped row"
@@ -1717,6 +1728,7 @@ fn end_jump_keeps_the_viewport_scroll_position() {
     };
     let last = view.stack_rows.len() - 1;
     let viewport = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(pane, _)| *pane == id)
@@ -1788,7 +1800,8 @@ fn wrapped_stack_end_jump_shows_the_selected_row() {
     };
     assert_eq!(view.selected, view.stack_rows.len() - 1);
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == view.selected),
         "wrapped G left selected row {} off screen (scroll={})",
@@ -1879,6 +1892,7 @@ fn wrapped_stack_end_jump_keeps_the_selected_note_in_view() {
         _ => unreachable!(),
     };
     let source_hits = app
+        .active_frame
         .diff_source_rects
         .iter()
         .filter(|(pane, row, _, _)| *pane == id && *row == selected)
@@ -1888,12 +1902,14 @@ fn wrapped_stack_end_jump_keeps_the_selected_note_in_view() {
         "wrapped tail was clipped ({source_hits} fragments visible)"
     );
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(pane, _)| *pane == id)
         .unwrap()
         .1;
     let note = app
+        .active_frame
         .diff_note_rects
         .iter()
         .find(|(pane, note_id, _)| *pane == id && note_id == "tail-note")
@@ -1962,7 +1978,8 @@ fn wrapped_stack_end_jump_reaches_six_digit_line_numbers() {
         _ => unreachable!(),
     };
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == selected),
         "six-digit line numbers left selected row {selected} off screen"
@@ -2047,6 +2064,7 @@ fn switching_wide_split_to_stack_keeps_the_selected_row_visible() {
     let (selected, split) = match app.views.get(&id) {
         Some(ViewKind::Diff(view)) => {
             let width = app
+                .active_frame
                 .pane_content_rects
                 .iter()
                 .find(|(pane, _)| *pane == id)
@@ -2058,7 +2076,8 @@ fn switching_wide_split_to_stack_keeps_the_selected_row_visible() {
     };
     assert!(!split, "s from wide Split must land on Stack");
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == selected),
         "switching to Stack hid selected row {selected}"
@@ -2154,6 +2173,7 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let header = app
+        .active_frame
         .diff_source_rects
         .iter()
         .find(|(pane, row, _, _)| *pane == id && *row == 0)
@@ -2188,14 +2208,16 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
     };
     assert_eq!(view.stack_rows[view.selected].kind, DiffLineKind::NoNewline);
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == view.selected),
         "selected no-newline marker is off screen (scroll={})",
         view.scroll
     );
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == view.selected),
         "selected no-newline marker is off screen (scroll={})",
@@ -2220,7 +2242,8 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
     };
     assert_eq!(view.stack_rows[view.selected].kind, DiffLineKind::Header);
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == view.selected),
         "selected hunk header is off screen (scroll={})",
@@ -2230,6 +2253,7 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
     // The widened wheel bound must stop on the final marker instead of
     // leaving an all-blank viewport once no further row exists.
     let rect = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(pane, _)| *pane == id)
@@ -2275,7 +2299,8 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
         "wheel must not advance past the final row"
     );
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == last),
         "final no-newline marker is not rendered"
@@ -2302,7 +2327,8 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
     };
     assert_eq!(view.selected, 2);
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == 2),
         "batched navigation must still reveal the selected marker"
@@ -2310,14 +2336,14 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
 
     // A passive projection must not replace the interactive geometry used
     // by the next key. Render it at a size that hides the active selection.
-    let active_rects = app.diff_source_rects.clone();
+    let active_rects = app.active_frame.diff_source_rects.clone();
     let mut passive = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 8));
     let passive_area = passive.area;
     crate::ui::render_projection(
         &mut crate::ui::RenderTarget::new(&mut passive, passive_area),
-        &mut app,
+        &app,
     );
-    assert_eq!(app.diff_source_rects, active_rects);
+    assert_eq!(app.active_frame.diff_source_rects, active_rects);
     app.handle_diff_key(id, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
     terminal
         .draw(|frame| crate::ui::render(frame, &mut app))
@@ -2328,7 +2354,8 @@ fn marker_and_header_selection_stays_visible_without_blank_overscroll() {
     };
     assert_eq!(view.selected, 1);
     assert!(
-        app.diff_source_rects
+        app.active_frame
+            .diff_source_rects
             .iter()
             .any(|(pane, row, _, _)| *pane == id && *row == 1),
         "passive geometry must not move the active selection off screen"
@@ -2388,7 +2415,7 @@ fn split_wheel_scroll_maps_visible_rows_back_to_stack_selection() {
     view.selected_side = crate::diff::DiffSide::New;
     view.rebuild_row_indices();
     view.load = DiffLoad::Ready(Arc::new(file_diff));
-    app.pane_content_rects = vec![(id, Rect::new(0, 0, 120, 4))];
+    app.active_frame.pane_content_rects = vec![(id, Rect::new(0, 0, 120, 4))];
 
     assert!(app.handle_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -2589,6 +2616,7 @@ fn clicking_saved_note_card_opens_that_note_in_the_inline_editor() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let (_, note_id, rect) = app
+        .active_frame
         .diff_note_rects
         .iter()
         .find(|(pane, note_id, _)| *pane == id && note_id == "clicked-note")

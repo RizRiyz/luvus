@@ -31,7 +31,10 @@ fn layout_tab_scrolls_to_cursor() {
     let mut term = Terminal::new(TestBackend::new(96, 16)).unwrap(); // short → must scroll
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     assert!(
-        app.settings_ctl_rects.iter().any(|(i, _)| *i == n - 1),
+        app.active_frame
+            .settings_ctl_rects
+            .iter()
+            .any(|(i, _)| *i == n - 1),
         "last Layout row visible after scrolling to it"
     );
 }

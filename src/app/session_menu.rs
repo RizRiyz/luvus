@@ -293,12 +293,14 @@ impl App {
                     .as_ref()
                     .map_or(0, |menu| menu.cursor);
                 let anchor = self
+                    .active_frame
                     .named_session_row_rects
                     .iter()
                     .find(|(index, _)| *index == cursor)
                     .map(|(_, rect)| (rect.x.saturating_add(2), rect.y))
                     .or_else(|| {
-                        self.named_session_menu_rect
+                        self.active_frame
+                            .named_session_menu_rect
                             .map(|rect| (rect.x.saturating_add(2), rect.y.saturating_add(1)))
                     })
                     .unwrap_or((2, 1));
@@ -338,11 +340,12 @@ impl App {
         let hit = |rect: ratatui::layout::Rect| {
             column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
         };
-        if self.named_session_close_rect.is_some_and(hit) {
+        if self.active_frame.named_session_close_rect.is_some_and(hit) {
             self.close_named_session_menu();
             return;
         }
         if let Some(index) = self
+            .active_frame
             .named_session_row_rects
             .iter()
             .find(|(_, rect)| hit(*rect))
@@ -351,7 +354,8 @@ impl App {
             self.activate_named_session_row(index);
             return;
         }
-        if !self.compact && !self.named_session_menu_rect.is_some_and(hit) {
+        if !self.active_frame.compact && !self.active_frame.named_session_menu_rect.is_some_and(hit)
+        {
             self.close_named_session_menu();
         }
     }
@@ -808,7 +812,6 @@ mod tests {
             name: "old".into(),
             anchor: (0, 0),
             actions: vec![crate::app::SessionMenuItem::Stop],
-            items: Vec::new(),
             selected: None,
         });
         app.open_session_menu("current".into(), 0, 0, true, true);
@@ -820,7 +823,6 @@ mod tests {
             name: "old".into(),
             anchor: (0, 0),
             actions: vec![crate::app::SessionMenuItem::Stop],
-            items: Vec::new(),
             selected: None,
         });
         app.open_session_menu("stopped".into(), 0, 0, false, false);
@@ -867,7 +869,8 @@ mod tests {
             error: None,
             preparing: false,
         });
-        app.named_session_row_rects
+        app.active_frame
+            .named_session_row_rects
             .push((1, ratatui::layout::Rect::new(4, 7, 30, 1)));
 
         app.named_session_key(key(KeyCode::Char('a')));

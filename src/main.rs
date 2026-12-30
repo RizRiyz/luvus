@@ -2662,6 +2662,7 @@ mod tests {
         app.config.layout.show_titles = true;
         let shown = render(&mut app);
         let shown_height = app
+            .active_frame
             .pane_content_rects
             .iter()
             .find_map(|(id, rect)| (*id == pane).then_some(rect.height))
@@ -2674,6 +2675,7 @@ mod tests {
         app.config.layout.show_titles = false;
         let hidden = render(&mut app);
         let hidden_height = app
+            .active_frame
             .pane_content_rects
             .iter()
             .find_map(|(id, rect)| (*id == pane).then_some(rect.height))
@@ -2712,7 +2714,10 @@ mod tests {
 
         // The version number is a click target in the bottom status line.
         render(&mut app);
-        let vr = app.version_rect.expect("version number is clickable");
+        let vr = app
+            .active_frame
+            .version_rect
+            .expect("version number is clickable");
         assert_eq!(vr.y, h - 1, "version belongs to the bottom status line");
         assert_eq!(vr.right() + 1, w, "version keeps one right padding cell");
         app.handle_event(AppEvent::Mouse(MouseEvent {
@@ -2777,13 +2782,16 @@ mod tests {
         let text = render(&mut app);
         assert!(text.contains("WORKSPACES"), "sidebar should start visible");
         assert!(text.contains('«'), "brand collapse chevron shows");
-        let btn = app.sidebar_toggle_rect.expect("toggle placed");
+        let btn = app.active_frame.sidebar_toggle_rect.expect("toggle placed");
         assert_eq!(
             btn.y, 0,
             "toggle sits on the top row, aligned with the tab bar"
         );
         assert!(btn.x < 4, "toggle near the top-left");
-        assert!(app.settings_icon_rect.is_some(), "menu present while shown");
+        assert!(
+            app.active_frame.settings_icon_rect.is_some(),
+            "menu present while shown"
+        );
 
         // Click the chevron → sidebar hides and its stale click geometry clears.
         click(&mut app, btn.x, btn.y);
@@ -2794,14 +2802,18 @@ mod tests {
             text.contains('»'),
             "reopen expand chevron shows when hidden"
         );
-        assert!(app.settings_icon_rect.is_none(), "stale menu rect cleared");
         assert!(
-            app.agents_filter_rects.is_empty(),
+            app.active_frame.settings_icon_rect.is_none(),
+            "stale menu rect cleared"
+        );
+        assert!(
+            app.active_frame.agents_filter_rects.is_empty(),
             "stale filter rects cleared"
         );
 
         // A reopen `»` now sits at the tab-bar's top-left corner.
         let btn = app
+            .active_frame
             .sidebar_toggle_rect
             .expect("reopen toggle placed while hidden");
         assert_eq!(
@@ -2862,7 +2874,10 @@ mod tests {
         clear(&mut app, n);
         typ(&mut app, "clicked");
         render(&mut app);
-        let commit = app.modal_commit_rect.expect("commit button placed");
+        let commit = app
+            .active_frame
+            .modal_commit_rect
+            .expect("commit button placed");
         click(&mut app, commit);
         assert!(app.ws_rename.is_none(), "clicking ⏎ commits + closes");
         assert_eq!(
@@ -2875,7 +2890,10 @@ mod tests {
         render(&mut app);
         typ(&mut app, "XXX");
         render(&mut app);
-        let cancel = app.modal_cancel_rect.expect("cancel button placed");
+        let cancel = app
+            .active_frame
+            .modal_cancel_rect
+            .expect("cancel button placed");
         click(&mut app, cancel);
         assert!(app.ws_rename.is_none(), "clicking esc cancels + closes");
         assert_eq!(
@@ -2886,7 +2904,10 @@ mod tests {
         // The worktree prompt's cancel button also closes it (no worktree made).
         app.worktree_prompt = Some("feature".into());
         render(&mut app);
-        let cancel = app.modal_cancel_rect.expect("worktree cancel placed");
+        let cancel = app
+            .active_frame
+            .modal_cancel_rect
+            .expect("worktree cancel placed");
         click(&mut app, cancel);
         assert!(
             app.worktree_prompt.is_none(),
@@ -2924,17 +2945,17 @@ mod tests {
             app.handle_event(AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
         };
         let ws_row = |app: &App| {
-            app.ws_rects
+            app.active_frame
+                .ws_rects
                 .iter()
                 .find(|(i, _)| *i == 0)
                 .map(|(_, r)| *r)
                 .expect("workspace row rect")
         };
         let item_rect = |app: &App, want: WsMenuItem| {
-            app.ws_menu
-                .as_ref()
-                .expect("menu open")
-                .items
+            assert!(app.ws_menu.is_some(), "menu open");
+            app.active_frame
+                .ws_menu_items
                 .iter()
                 .find(|(it, _)| *it == want)
                 .map(|(_, r)| *r)
@@ -2954,11 +2975,10 @@ mod tests {
         let parent = item_rect(&app, WsMenuItem::QuickActions);
         app.hover = Some((parent.x + 1, parent.y));
         render(&mut app);
+        assert!(app.ws_menu.is_some(), "menu open");
         let quick: Vec<WsMenuItem> = app
-            .ws_menu
-            .as_ref()
-            .expect("menu open")
-            .quick_rects
+            .active_frame
+            .ws_menu_quick_rects
             .iter()
             .map(|(item, _)| *item)
             .collect();
@@ -3009,7 +3029,8 @@ mod tests {
     fn tiny_terminal_shows_guard_not_garbage() {
         let (tx, _rx) = mpsc::channel::<AppEvent>();
         let mut app = App::new(80, 24, tx).expect("spawn pane");
-        app.automation_rects
+        app.active_frame
+            .automation_rects
             .push(("stale".into(), ratatui::layout::Rect::new(1, 1, 5, 2)));
 
         for (w, h) in [(1, 1), (5, 2), (23, 5), (20, 4)] {
@@ -3017,7 +3038,7 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|f| ui::render(f, &mut app)).unwrap(); // must not panic
             assert!(
-                app.automation_rects.is_empty(),
+                app.active_frame.automation_rects.is_empty(),
                 "tiny frames must clear stale automation hit geometry"
             );
         }
@@ -3072,7 +3093,7 @@ mod tests {
         // Seed AGENTS overflow geometry first: the early return must not leave an
         // invisible jump target clickable over the friendly message.
         let junk = ratatui::layout::Rect::new(0, 0, 20, 4);
-        app.agents_elsewhere_rect = Some((app.layout().focus, junk));
+        app.active_frame.agents_elsewhere_rect = Some((app.layout().focus, junk));
         let mut term = Terminal::new(TestBackend::new(20, 4)).unwrap();
         term.draw(|f| ui::render(f, &mut app)).unwrap();
         let all: String = (0..4).map(|r| full_row(&term, r)).collect();
@@ -3080,7 +3101,7 @@ mod tests {
             all.contains("enlarge terminal"),
             "a tiny viewport gets the friendly guard"
         );
-        assert!(app.agents_elsewhere_rect.is_none());
+        assert!(app.active_frame.agents_elsewhere_rect.is_none());
     }
 
     /// The orchestration board tab (docs/22, ORCH-7) renders its header, a task

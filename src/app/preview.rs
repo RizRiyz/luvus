@@ -164,10 +164,9 @@ impl App {
         layout: Arc<PreviewLayout>,
     ) -> bool {
         let viewport = self
-            .pane_content_rects
-            .iter()
-            .find(|(pane, _)| *pane == id)
-            .map(|(_, rect)| rect.height.saturating_sub(1) as usize)
+            .active_frame
+            .pane_content(id)
+            .map(|rect| rect.height.saturating_sub(1) as usize)
             .unwrap_or(20)
             .max(1);
         let Some(ViewKind::Preview(view)) = self.views.get_mut(&id) else {
@@ -181,11 +180,7 @@ impl App {
     }
 
     pub fn handle_preview_key(&mut self, id: PaneId, key_event: KeyEvent) -> bool {
-        let rect = self
-            .pane_content_rects
-            .iter()
-            .find(|(pane, _)| *pane == id)
-            .map(|(_, rect)| *rect);
+        let rect = self.active_frame.pane_content(id);
         let layout_key = LayoutKey {
             width: rect.map_or(80, |rect| rect.width.max(1)),
             ascii: false,
@@ -540,12 +535,7 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let content = app
-            .pane_content_rects
-            .iter()
-            .find(|(pane, _)| *pane == preview_id)
-            .map(|(_, rect)| *rect)
-            .unwrap();
+        let content = app.active_frame.pane_content(preview_id).unwrap();
         let key = LayoutKey {
             width: content.width,
             ascii: false,
@@ -558,6 +548,7 @@ mod tests {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         let (_, _, rect) = app
+            .active_frame
             .preview_link_rects
             .iter()
             .find(|(pane, target, _)| *pane == preview_id && target == "guide.md")
@@ -718,7 +709,7 @@ mod tests {
         let token = view.read_token;
         app.panes.remove(&id);
         app.views.insert(id, ViewKind::Preview(view));
-        app.pane_content_rects = vec![(id, Rect::new(0, 0, key.width, 6))];
+        app.active_frame.pane_content_rects = vec![(id, Rect::new(0, 0, key.width, 6))];
 
         assert!(app.apply_preview_layout(
             id,

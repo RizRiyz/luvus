@@ -2397,7 +2397,6 @@ impl App {
             self.orch_menu = Some(crate::app::OrchMenu {
                 task: id.to_string(),
                 anchor: (col, row),
-                items: Vec::new(),
             });
         }
     }
@@ -2456,18 +2455,21 @@ impl App {
     }
 
     pub fn orch_menu_click(&mut self, col: u16, row: u16) {
-        let item = self.orch_menu.as_ref().and_then(|menu| {
-            menu.items
-                .iter()
-                .find(|(item, rect)| {
-                    !matches!(item, crate::app::OrchMenuItem::Divider)
-                        && col >= rect.x
-                        && col < rect.right()
-                        && row >= rect.y
-                        && row < rect.bottom()
-                })
-                .map(|(item, _)| *item)
-        });
+        if self.orch_menu.is_none() {
+            return;
+        }
+        let item = self
+            .active_frame
+            .orch_menu_items
+            .iter()
+            .find(|(item, rect)| {
+                !matches!(item, crate::app::OrchMenuItem::Divider)
+                    && col >= rect.x
+                    && col < rect.right()
+                    && row >= rect.y
+                    && row < rect.bottom()
+            })
+            .map(|(item, _)| *item);
         match item {
             Some(item) => self.orch_menu_action(item),
             None => self.orch_menu = None,

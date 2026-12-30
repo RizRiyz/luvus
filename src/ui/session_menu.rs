@@ -12,10 +12,12 @@ const MOBILE_ITEM_HEIGHT: u16 = 2;
 pub(crate) fn draw_session_menu(
     f: &mut RenderTarget,
     viewport: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    feedback: &mut crate::ui::frame_geometry::ViewportFeedback,
     theme: &Theme,
 ) {
-    app.named_session_row_rects.clear();
+    geom.named_session_row_rects.clear();
     let (loading, cursor, mut scroll, prompt, error, preparing, item_count) = {
         let Some(menu) = app.named_session_menu.as_ref() else {
             return;
@@ -23,20 +25,20 @@ pub(crate) fn draw_session_menu(
         (
             menu.loading,
             menu.cursor,
-            menu.scroll,
+            feedback.named_session_scroll.unwrap_or(menu.scroll),
             menu.prompt.clone(),
             menu.error.clone(),
             menu.preparing,
             menu.rows.len() + 1,
         )
     };
-    let mobile = app.compact;
+    let mobile = geom.compact;
     let item_height = if mobile { MOBILE_ITEM_HEIGHT } else { 1 };
     let prompt_height = if prompt.is_some() { 5 } else { 0 };
     let area = if mobile {
         viewport
     } else {
-        let anchor = app
+        let anchor = geom
             .named_session_button_rect
             .unwrap_or(Rect::new(viewport.x, viewport.y, 24, 1));
         // Fill outward from whichever sidebar owns the selector. This removes
@@ -59,7 +61,7 @@ pub(crate) fn draw_session_menu(
         let height = desired.min(viewport.height.saturating_sub(1)).max(3);
         Rect::new(x, anchor.bottom(), width, height)
     };
-    app.named_session_menu_rect = Some(area);
+    geom.named_session_menu_rect = Some(area);
 
     f.clear_overlay(area);
     f.render_widget(
@@ -86,7 +88,7 @@ pub(crate) fn draw_session_menu(
         close_width,
         close_height,
     );
-    app.named_session_close_rect = Some(close);
+    geom.named_session_close_rect = Some(close);
     let close_hovered = app.hover.is_some_and(|(x, y)| contains(close, x, y));
     let close_style = if close_hovered {
         Style::new().fg(theme.crust).bg(theme.accent).bold()
@@ -153,9 +155,7 @@ pub(crate) fn draw_session_menu(
         scroll = cursor + 1 - visible_items;
     }
     scroll = scroll.min(item_count.saturating_sub(visible_items.max(1)));
-    if let Some(menu) = app.named_session_menu.as_mut() {
-        menu.scroll = scroll;
-    }
+    feedback.named_session_scroll = Some(scroll);
 
     for index in scroll..item_count.min(scroll + visible_items) {
         let y = top + ((index - scroll) as u16 * item_height);
@@ -168,7 +168,7 @@ pub(crate) fn draw_session_menu(
             f.render_widget(Block::new().style(Style::new().bg(theme.accent)), rect);
         }
         draw_row(f, rect, app, index, selected, hot, theme);
-        app.named_session_row_rects.push((index, rect));
+        geom.named_session_row_rects.push((index, rect));
     }
 }
 
@@ -401,8 +401,8 @@ mod tests {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
 
-        let session = app.named_session_button_rect.unwrap();
-        let toggle = app.sidebar_toggle_rect.unwrap();
+        let session = app.active_frame.named_session_button_rect.unwrap();
+        let toggle = app.active_frame.sidebar_toggle_rect.unwrap();
         assert_eq!(session.x, toggle.right() + 2);
         assert_ne!(
             terminal
@@ -470,13 +470,13 @@ mod tests {
         assert!(!top.contains('↔'));
         assert!(!top.contains('▾'));
         assert!(!top.contains("luvus"));
-        assert_eq!(app.named_session_row_rects.len(), 3);
-        assert!(app.named_session_button_rect.is_some());
+        assert_eq!(app.active_frame.named_session_row_rects.len(), 3);
+        assert!(app.active_frame.named_session_button_rect.is_some());
         assert!(
-            app.named_session_menu_rect.unwrap().right() > app.sidebars.left.width,
+            app.active_frame.named_session_menu_rect.unwrap().right() > app.sidebars.left.width,
             "the popup overlays the pane instead of clipping to the sidebar"
         );
-        let popup = app.named_session_menu_rect.unwrap();
+        let popup = app.active_frame.named_session_menu_rect.unwrap();
         assert_eq!(popup.x, 0, "the popup is flush with the left sidebar");
         assert_eq!(
             terminal
@@ -489,6 +489,7 @@ mod tests {
             "the session popup uses the context-menu border"
         );
         let selected = app
+            .active_frame
             .named_session_row_rects
             .iter()
             .find(|(index, _)| *index == 1)
@@ -531,18 +532,18 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let session = app.named_session_button_rect.unwrap();
-        let menu_button = app.settings_icon_rect.unwrap();
+        let session = app.active_frame.named_session_button_rect.unwrap();
+        let menu_button = app.active_frame.settings_icon_rect.unwrap();
         assert!(session.x >= 120 - app.sidebars.right.width);
         assert!(session.x > menu_button.right());
-        assert!(session.right() <= app.right_sidebar_toggle_rect.unwrap().x);
+        assert!(session.right() <= app.active_frame.right_sidebar_toggle_rect.unwrap().x);
 
         app.named_session_menu = Some(menu());
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         assert_eq!(
-            app.named_session_menu_rect.unwrap().right(),
+            app.active_frame.named_session_menu_rect.unwrap().right(),
             120,
             "the right-sidebar popup is flush with the viewport edge"
         );
@@ -553,23 +554,31 @@ mod tests {
         let _env = crate::persist::test_env("named-session-menu-mobile-render");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(64, 35, tx).unwrap();
-        app.compact = true;
+        app.active_frame.compact = true;
         app.named_session_menu = Some(menu());
         let area = Rect::new(0, 0, 64, 35);
         let mut buffer = Buffer::empty(area);
         let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
         let theme = app.theme.clone();
-        draw_session_menu(&mut target, area, &mut app, &theme);
+        let mut geom = crate::ui::FrameGeometry {
+            compact: true,
+            ..Default::default()
+        };
+        let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
+        draw_session_menu(&mut target, area, &app, &mut geom, &mut feedback, &theme);
+        app.active_frame = geom;
 
-        assert_eq!(app.named_session_menu_rect, Some(area));
-        assert_eq!(app.named_session_row_rects.len(), 3);
+        assert_eq!(app.active_frame.named_session_menu_rect, Some(area));
+        assert_eq!(app.active_frame.named_session_row_rects.len(), 3);
         assert!(app
+            .active_frame
             .named_session_row_rects
             .iter()
             .all(|(_, rect)| rect.height == 2));
-        let close = app.named_session_close_rect.unwrap();
+        let close = app.active_frame.named_session_close_rect.unwrap();
         assert_eq!(close.height, 2);
         assert!(app
+            .active_frame
             .named_session_row_rects
             .iter()
             .all(|(_, rect)| rect.y >= close.bottom()));
@@ -588,9 +597,12 @@ mod tests {
         let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
         let theme = app.theme.clone();
 
-        draw_session_menu(&mut target, area, &mut app, &theme);
+        let mut geom = crate::ui::FrameGeometry::default();
+        let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
+        draw_session_menu(&mut target, area, &app, &mut geom, &mut feedback, &theme);
+        app.active_frame = geom;
 
-        assert_eq!(app.named_session_row_rects.len(), 3);
+        assert_eq!(app.active_frame.named_session_row_rects.len(), 3);
     }
 
     #[test]
@@ -608,9 +620,13 @@ mod tests {
         let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
         let theme = app.theme.clone();
 
-        draw_session_menu(&mut target, area, &mut app, &theme);
+        let mut geom = crate::ui::FrameGeometry::default();
+        let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
+        draw_session_menu(&mut target, area, &app, &mut geom, &mut feedback, &theme);
+        app.active_frame = geom;
 
         let row = app
+            .active_frame
             .named_session_row_rects
             .iter()
             .find(|(index, _)| *index == 2)

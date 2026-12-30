@@ -1449,12 +1449,12 @@ mod tests {
         // Same height, wide vs phone-narrow: only the footer differs.
         let mut wide = Terminal::new(TestBackend::new(100, 40)).unwrap();
         wide.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(!app.compact);
+        assert!(!app.active_frame.compact);
         let wide_body = app.active_git_mut().unwrap().list_area.height;
 
         let mut narrow = Terminal::new(TestBackend::new(40, 40)).unwrap();
         narrow.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(app.compact);
+        assert!(app.active_frame.compact);
         let compact_body = app.active_git_mut().unwrap().list_area.height;
 
         // Two rows are reclaimed here (the footer + its separator). The hidden

@@ -1657,7 +1657,7 @@ mod tests {
         app.handle_event(ch('j'));
         assert!(app.help_open, "navigation keeps the overlay open");
         assert_eq!(app.help_scroll, 1);
-        app.help_scroll_max = 40;
+        app.active_frame.help_scroll_max = 40;
         app.handle_event(AppEvent::Key(KeyEvent::new(
             KeyCode::End,
             KeyModifiers::NONE,
@@ -2529,10 +2529,8 @@ mod tests {
 
     fn visible_pane_popup(app: &App) -> ratatui::layout::Rect {
         let rects: Vec<ratatui::layout::Rect> = app
-            .pane_menu
-            .as_ref()
-            .unwrap()
-            .items
+            .active_frame
+            .pane_menu_items
             .iter()
             .map(|(_, rect)| *rect)
             .filter(|rect| rect.height > 0)
@@ -2567,6 +2565,7 @@ mod tests {
             .unwrap();
         let pane = app.layout().focus;
         let pane_rect = app
+            .active_frame
             .pane_rects
             .iter()
             .find(|(id, _)| *id == pane)
@@ -2597,7 +2596,7 @@ mod tests {
         );
 
         app.pane_menu = None;
-        app.pane_rects = vec![(pane, ratatui::layout::Rect::new(0, 0, 6, 4))];
+        app.active_frame.pane_rects = vec![(pane, ratatui::layout::Rect::new(0, 0, 6, 4))];
         app.open_focused_pane_menu();
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
@@ -2626,10 +2625,8 @@ mod tests {
     }
 
     fn move_to_tab_rect(app: &App) -> ratatui::layout::Rect {
-        app.pane_menu
-            .as_ref()
-            .unwrap()
-            .items
+        app.active_frame
+            .pane_menu_items
             .iter()
             .find(|(item, _)| *item == crate::app::PaneMenuItem::MoveToTab)
             .expect("Move to Tab row")
@@ -2648,10 +2645,8 @@ mod tests {
                 return;
             }
             let row = app
-                .pane_menu
-                .as_ref()
-                .unwrap()
-                .items
+                .active_frame
+                .pane_menu_items
                 .iter()
                 .find(|(_, rect)| rect.height > 0)
                 .expect("a visible menu row")
@@ -2686,7 +2681,9 @@ mod tests {
             .unwrap();
         let menu = app.pane_menu.as_ref().unwrap();
         assert!(
-            !menu.move_open && menu.move_selected.is_none() && menu.tab_rects.is_empty(),
+            !menu.move_open
+                && menu.move_selected.is_none()
+                && app.active_frame.pane_menu_tab_rects.is_empty(),
             "a hidden parent closes the submenu"
         );
 
@@ -2738,7 +2735,10 @@ mod tests {
         assert!(menu.move_open);
         assert_eq!(menu.move_selected, Some(0));
         assert!(
-            menu.tab_rects.iter().any(|(_, rect)| rect.height > 0),
+            app.active_frame
+                .pane_menu_tab_rects
+                .iter()
+                .any(|(_, rect)| rect.height > 0),
             "the submenu is drawn only after its parent is visible"
         );
     }
@@ -2807,11 +2807,10 @@ mod tests {
             }
             let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
             term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-            let menu = app.pane_menu.as_ref().unwrap();
             let rect = if submenu {
-                menu.tab_rects[0].1
+                app.active_frame.pane_menu_tab_rects[0].1
             } else {
-                menu.items[1].1
+                app.active_frame.pane_menu_items[1].1
             };
             assert!(rect.width > 2 && rect.height > 0);
             app.hover = Some((rect.x, rect.y));
@@ -2849,10 +2848,8 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let rect = app
-            .pane_menu
-            .as_ref()
-            .unwrap()
-            .items
+            .active_frame
+            .pane_menu_items
             .iter()
             .find(|(item, _)| *item == crate::app::PaneMenuItem::RenamePane)
             .unwrap()
@@ -2898,10 +2895,8 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let rect = app
-            .pane_menu
-            .as_ref()
-            .unwrap()
-            .tab_rects
+            .active_frame
+            .pane_menu_tab_rects
             .iter()
             .find(|(target, _)| *target == crate::app::MoveTarget::NewTab)
             .unwrap()

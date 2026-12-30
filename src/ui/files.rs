@@ -22,17 +22,24 @@ fn diff_note_count(count: usize) -> String {
     }
 }
 
-pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
-    app.files_area = area;
-    app.file_tree_rects.clear();
-    app.file_hit_paths.clear();
-    app.files_mode_rects.clear();
-    app.diff_row_rects.clear();
-    app.diff_hit_keys.clear();
-    app.file_search_clear_rect = None;
-    app.file_filter_clear_rect = None;
-    app.diff_clear_rect = None;
-    app.diff_clear_is_search = false;
+pub(super) fn draw_files_dock(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    feedback: &mut crate::ui::frame_geometry::ViewportFeedback,
+    t: &Theme,
+) {
+    geom.files_area = area;
+    geom.file_tree_rects.clear();
+    geom.file_hit_paths.clear();
+    geom.files_mode_rects.clear();
+    geom.diff_row_rects.clear();
+    geom.diff_hit_keys.clear();
+    geom.file_search_clear_rect = None;
+    geom.file_filter_clear_rect = None;
+    geom.diff_clear_rect = None;
+    geom.diff_clear_is_search = false;
 
     let cx = area.x + 2;
     let cw = area.width.saturating_sub(3);
@@ -51,9 +58,9 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
     let diff_w = 6u16.min(cw.saturating_sub(files_w));
     let files_rect = Rect::new(cx, area.y, files_w, 1);
     let diff_rect = Rect::new(cx.saturating_add(files_w), area.y, diff_w, 1);
-    app.files_mode_rects
+    geom.files_mode_rects
         .push((crate::diff::FilesMode::Files, files_rect));
-    app.files_mode_rects
+    geom.files_mode_rects
         .push((crate::diff::FilesMode::Diff, diff_rect));
     let mode_style = |mode| {
         if app.files_mode == mode {
@@ -100,7 +107,7 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
             list_top = list_top.saturating_add(1);
             cap = cap.saturating_sub(1);
         }
-        draw_diff_list(f, area, list_top, cap, app, t, &line_at);
+        draw_diff_list(f, area, list_top, cap, app, geom, feedback, t, &line_at);
         return;
     }
     // A folder never visited yet has no listing until the worker read lands.
@@ -120,8 +127,8 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
         } else {
             String::new()
         };
-        app.file_clear_is_search = true;
-        app.file_search_clear_rect = crate::ui::sidebar::draw_dock_query(
+        geom.file_clear_is_search = true;
+        geom.file_search_clear_rect = crate::ui::sidebar::draw_dock_query(
             f,
             area,
             list_top,
@@ -140,8 +147,8 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
         } else {
             ""
         };
-        app.file_clear_is_search = false;
-        app.file_filter_clear_rect = crate::ui::sidebar::draw_dock_query(
+        geom.file_clear_is_search = false;
+        geom.file_filter_clear_rect = crate::ui::sidebar::draw_dock_query(
             f,
             area,
             list_top,
@@ -173,25 +180,26 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
             );
         }
     }
-    // Clamp scroll first (mutates `file_tree`), *then* borrow the memoized rows —
-    // `visible_rows` returns a slice borrowing `file_tree`, so it must come after
-    // the scroll write.
-    let n = app.file_tree.visible_rows().len();
-    app.file_tree.cursor = app.file_tree.cursor.min(n.saturating_sub(1));
+    let rows = app.file_tree.visible_rows_ro();
+    let n = rows.len();
+    feedback.file_tree_cursor = feedback.file_tree_cursor.min(n.saturating_sub(1));
     if app.files_focused && cap > 0 {
-        if app.file_tree.cursor < app.file_tree.scroll {
-            app.file_tree.scroll = app.file_tree.cursor;
-        } else if app.file_tree.cursor >= app.file_tree.scroll.saturating_add(cap) {
-            app.file_tree.scroll = app.file_tree.cursor.saturating_add(1).saturating_sub(cap);
+        if feedback.file_tree_cursor < feedback.file_tree_scroll {
+            feedback.file_tree_scroll = feedback.file_tree_cursor;
+        } else if feedback.file_tree_cursor >= feedback.file_tree_scroll.saturating_add(cap) {
+            feedback.file_tree_scroll = feedback
+                .file_tree_cursor
+                .saturating_add(1)
+                .saturating_sub(cap);
         }
     }
     let max_scroll = n.saturating_sub(cap);
-    app.file_tree.scroll = app.file_tree.scroll.min(max_scroll);
-    let scroll = app.file_tree.scroll;
+    feedback.file_tree_scroll = feedback.file_tree_scroll.min(max_scroll);
+    let scroll = feedback.file_tree_scroll;
     let hover = app.hover;
     // Native views and Luvus-launched editors carry an exact file identity.
     // Never infer a file from terminal text or perform filesystem work here.
-    let selected_row = app.selected_file_row();
+    let selected_row = app.selected_file_row_for(&rows, feedback.file_tree_cursor);
     let active_path = app
         .workspaces
         .get(app.active_ws)
@@ -206,7 +214,6 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
                 .map(|editor| editor.path.as_path()),
         });
 
-    let rows = app.file_tree.visible_rows();
     for (i, row) in rows.iter().enumerate().skip(scroll).take(cap) {
         let y = list_top + (i - scroll) as u16;
         let rect = Rect::new(area.x, y, area.width, 1);
@@ -291,17 +298,20 @@ pub(super) fn draw_files_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t
             );
         }
         line_at(f, y, Line::from(spans));
-        app.file_hit_paths.insert(i, row.path.clone());
-        app.file_tree_rects.push((i, rect));
+        geom.file_hit_paths.insert(i, row.path.clone());
+        geom.file_tree_rects.push((i, rect));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_diff_list(
     f: &mut RenderTarget,
     area: Rect,
     list_top: u16,
     cap: usize,
-    app: &mut App,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    feedback: &mut crate::ui::frame_geometry::ViewportFeedback,
     t: &Theme,
     line_at: &impl Fn(&mut RenderTarget, u16, Line),
 ) {
@@ -343,8 +353,8 @@ fn draw_diff_list(
         } else {
             String::new()
         };
-        app.diff_clear_is_search = search_line;
-        app.diff_clear_rect = crate::ui::sidebar::draw_dock_query(
+        geom.diff_clear_is_search = search_line;
+        geom.diff_clear_rect = crate::ui::sidebar::draw_dock_query(
             f,
             area,
             list_top,
@@ -370,10 +380,9 @@ fn draw_diff_list(
         );
         return;
     }
-    let max_scroll = app.diff.rows.len().saturating_sub(cap);
-    app.diff.scroll = app.diff.scroll.min(max_scroll);
-    app.diff.viewport = cap;
-    app.diff.ensure_cursor_visible();
+    let scroll = app.diff.clamped_scroll(cap);
+    feedback.diff_scroll = scroll;
+    feedback.diff_viewport = cap;
     let snapshot = app.diff.snapshot.as_ref().expect("rows require snapshot");
     // Like WORKSPACES/AGENTS, the active view and keyboard preselection are
     // independent. Rendering never changes the cursor or its stable key.
@@ -382,8 +391,8 @@ fn draw_diff_list(
         _ => None,
     };
     let rows = &app.diff.rows;
-    for row_index in app.diff.scroll..rows.len().min(app.diff.scroll.saturating_add(cap)) {
-        let y = list_top + row_index.saturating_sub(app.diff.scroll) as u16;
+    for row_index in scroll..rows.len().min(scroll.saturating_add(cap)) {
+        let y = list_top + row_index.saturating_sub(scroll) as u16;
         match &rows[row_index] {
             crate::diff::DiffListRow::Group(layer) => {
                 let count = rows
@@ -487,8 +496,8 @@ fn draw_diff_list(
                         }),
                     );
                 }
-                app.diff_hit_keys.insert(row_index, file.key.clone());
-                app.diff_row_rects.push((row_index, rect));
+                geom.diff_hit_keys.insert(row_index, file.key.clone());
+                geom.diff_row_rects.push((row_index, rect));
             }
         }
     }
@@ -1037,10 +1046,15 @@ mod tests {
                     for height in [1, 2, 3, 8] {
                         let area = Rect::new(0, 0, width, height);
                         let mut buffer = Buffer::empty(area);
+                        let mut geom = crate::ui::FrameGeometry::default();
+                        let mut feedback =
+                            crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
                         super::draw_files_dock(
                             &mut RenderTarget::new(&mut buffer, area),
                             area,
-                            &mut app,
+                            &app,
+                            &mut geom,
+                            &mut feedback,
                             &theme,
                         );
                         if width >= 16 {
@@ -1088,14 +1102,18 @@ mod tests {
         let theme = app.theme.clone();
         let area = Rect::new(0, 0, 48, 12);
         let mut buffer = Buffer::empty(area);
+        let mut geom = crate::ui::FrameGeometry::default();
+        let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
         super::draw_files_dock(
             &mut RenderTarget::new(&mut buffer, area),
             area,
-            &mut app,
+            &app,
+            &mut geom,
+            &mut feedback,
             &theme,
         );
-        let search = app.file_search_clear_rect.expect("search clear");
-        let filter = app.file_filter_clear_rect.expect("filter clear");
+        let search = geom.file_search_clear_rect.expect("search clear");
+        let filter = geom.file_filter_clear_rect.expect("filter clear");
         assert_ne!(search, filter);
     }
 
@@ -1135,8 +1153,17 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             buffer.set_style(area, ratatui::style::Style::new().bg(app.theme.base));
             let theme = app.theme.clone();
-            super::draw_files_dock(&mut RenderTarget::new(&mut buffer, area), area, app, &theme);
-            for (index, rect) in &app.file_tree_rects {
+            let mut geom = crate::ui::FrameGeometry::default();
+            let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(app);
+            super::draw_files_dock(
+                &mut RenderTarget::new(&mut buffer, area),
+                area,
+                app,
+                &mut geom,
+                &mut feedback,
+                &theme,
+            );
+            for (index, rect) in &geom.file_tree_rects {
                 let is_selected = selected && *index == 1;
                 let is_active = active && *index == 0;
                 assert_eq!(

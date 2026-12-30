@@ -44,18 +44,36 @@ fn scope_label(s: Scope, cat: &Catalog) -> &'static str {
     }
 }
 
-/// Renders the git tab; returns the clickable view-selector rects so the input
-/// layer can switch sections on a tab click.
+/// Render output produced by a pure `&GitView` draw pass.
+pub(super) struct GitRenderOutput {
+    pub section_rects: Vec<(Section, Rect)>,
+    pub feedback: super::frame_geometry::GitFeedback,
+}
+
+/// Renders the git tab; returns the clickable view-selector rects and viewport
+/// feedback without mutating `GitView`, so passive projections stay pure.
 pub(super) fn render(
     f: &mut RenderTarget,
     area: Rect,
-    g: &mut GitView,
+    g: &GitView,
     compact: bool,
     cat: &Catalog,
     t: &Theme,
-) -> Vec<(Section, Rect)> {
+) -> GitRenderOutput {
+    let mut feedback = super::frame_geometry::GitFeedback {
+        id: g.id,
+        scroll: g.scroll,
+        list_area: Rect::ZERO,
+        contributors_more_rect: None,
+        status_staged_rows: g.status_staged_rows.clone(),
+        status_unstaged_rows: g.status_unstaged_rows.clone(),
+        detail_text_cache: None,
+    };
     if area.height < 4 || area.width < 12 {
-        return Vec::new();
+        return GitRenderOutput {
+            section_rects: Vec::new(),
+            feedback,
+        };
     }
     let tab_rects = draw_header(f, Rect::new(area.x, area.y, area.width, 1), g, cat, t);
     hline(f, area.x, area.y + 1, area.width, t);
@@ -76,41 +94,56 @@ pub(super) fn render(
         area.height.saturating_sub(2 + footer_h),
     );
     // Record the list body so a mouse click can map to a commit row (docs/17).
-    g.list_area = body;
-    // Only the Status view re-sets this; clear it so a rect from a previous frame
-    // can't stay clickable after switching section or opening a detail view.
-    g.contributors_more_rect = None;
+    feedback.list_area = body;
     // The PR detail panel (GIT-6) overlays the section body when open; it scrolls
     // as a block like Flow/Status.
     if g.open_pr.is_some() {
-        g.scroll = draw_pr_detail(f, body, g, cat, t);
-        return tab_rects;
+        let (scroll, cache) = draw_pr_detail(f, body, g, cat, t);
+        feedback.scroll = scroll;
+        feedback.detail_text_cache = cache;
+        return GitRenderOutput {
+            section_rects: tab_rects,
+            feedback,
+        };
     }
     // The commit detail view (docs/17): `git show` in-tab, scrolls as a block.
     if g.open_commit.is_some() {
-        g.scroll = draw_commit_detail(f, body, g, t);
-        return tab_rects;
+        feedback.scroll = draw_commit_detail(f, body, g, t);
+        return GitRenderOutput {
+            section_rects: tab_rects,
+            feedback,
+        };
     }
     // The issue detail view (docs/17): in-tab, scrolls as a block.
     if g.open_issue.is_some() {
-        g.scroll = draw_issue_detail(f, body, g, cat, t);
-        return tab_rects;
+        let (scroll, cache) = draw_issue_detail(f, body, g, cat, t);
+        feedback.scroll = scroll;
+        feedback.detail_text_cache = cache;
+        return GitRenderOutput {
+            section_rects: tab_rects,
+            feedback,
+        };
     }
     // Flow / Status scroll as a block: they return the clamped scroll offset,
-    // which we write back so the wheel/keys settle at the content's end.
+    // which we write back on interactive renders so wheel/keys settle cleanly.
     match g.section {
         Section::Commits => draw_commits(f, body, g, cat, t),
-        Section::Flow => g.scroll = draw_flow(f, body, g, cat, t),
+        Section::Flow => feedback.scroll = draw_flow(f, body, g, cat, t),
         Section::Prs => draw_prs(f, body, g, cat, t),
         Section::Issues => draw_issues(f, body, g, cat, t),
         Section::Branches => draw_branches(f, body, g, cat, t),
         Section::Status => {
-            let (scroll, more) = draw_status(f, body, g, cat, t);
-            g.scroll = scroll;
-            g.contributors_more_rect = more;
+            let (scroll, more, staged, unstaged) = draw_status(f, body, g, cat, t);
+            feedback.scroll = scroll;
+            feedback.contributors_more_rect = more;
+            feedback.status_staged_rows = staged;
+            feedback.status_unstaged_rows = unstaged;
         }
     }
-    tab_rects
+    GitRenderOutput {
+        section_rects: tab_rects,
+        feedback,
+    }
 }
 
 fn draw_prs(f: &mut RenderTarget, area: Rect, g: &GitView, cat: &Catalog, t: &Theme) {
@@ -284,6 +317,7 @@ fn push_detail_title(
     }
 }
 
+#[cfg(test)]
 fn update_detail_text_cache(
     cache: &mut Option<DetailTextCache>,
     target: DetailTextTarget,
@@ -304,6 +338,24 @@ fn update_detail_text_cache(
         rows: DetailTextCache::rows(width, body, comments, total, wrap),
     });
     true
+}
+
+fn build_detail_text_cache_if_stale(
+    existing: Option<&DetailTextCache>,
+    target: DetailTextTarget,
+    width: usize,
+    body: &str,
+    comments: &[crate::git::model::DiscussionComment],
+    total: u64,
+) -> Option<DetailTextCache> {
+    if existing.is_some_and(|cached| cached.target == target && cached.width == width) {
+        return None;
+    }
+    Some(DetailTextCache {
+        target,
+        width,
+        rows: DetailTextCache::rows(width, body, comments, total, wrap),
+    })
 }
 
 fn detail_text_line<'a>(row: &'a DetailTextRow, cat: &'a Catalog, t: &Theme) -> Line<'a> {
@@ -406,26 +458,26 @@ fn draw_detail_divider(f: &mut RenderTarget, x: u16, area: Rect, t: &Theme) {
 fn draw_pr_detail(
     f: &mut RenderTarget,
     area: Rect,
-    g: &mut GitView,
+    g: &GitView,
     cat: &Catalog,
     t: &Theme,
-) -> usize {
+) -> (usize, Option<DetailTextCache>) {
     let d = match &g.detail {
         Load::Loading => {
             message(f, area, cat.git_loading_pr, t.overlay0);
-            return 0;
+            return (0, None);
         }
         Load::Error(e) => {
             message(f, area, &format!("gh: {e}"), t.coral);
-            return 0;
+            return (0, None);
         }
         Load::Loaded(d) => d,
-        Load::Idle => return 0,
+        Load::Idle => return (0, None),
     };
     let columns = detail_columns(area);
     let content_width = columns.map_or(area.width, |(main, _, _)| main.width) as usize;
-    update_detail_text_cache(
-        &mut g.detail_text_cache,
+    let built_cache = build_detail_text_cache_if_stale(
+        g.detail_text_cache.as_ref(),
         DetailTextTarget::Pr(d.number),
         content_width,
         &d.body,
@@ -529,8 +581,12 @@ fn draw_pr_detail(
         }
     }
 
-    if let Some((main, divider, sidebar)) = columns {
-        let discussion = &g.detail_text_cache.as_ref().unwrap().rows;
+    let discussion = built_cache
+        .as_ref()
+        .or(g.detail_text_cache.as_ref())
+        .map(|cache| cache.rows.as_slice())
+        .unwrap_or(&[]);
+    let scroll = if let Some((main, divider, sidebar)) = columns {
         let scroll = render_scrolled_detail(
             f,
             main,
@@ -549,7 +605,6 @@ fn draw_pr_detail(
     } else {
         lead.extend(rail);
         lead.push(Line::from(""));
-        let discussion = &g.detail_text_cache.as_ref().unwrap().rows;
         render_scrolled_detail(
             f,
             area,
@@ -562,7 +617,8 @@ fn draw_pr_detail(
             cat,
             t,
         )
-    }
+    };
+    (scroll, built_cache)
 }
 
 /// The in-tab commit detail (docs/17): the `git show` output, per-line colored
@@ -619,26 +675,26 @@ fn draw_commit_detail(f: &mut RenderTarget, area: Rect, g: &GitView, t: &Theme) 
 fn draw_issue_detail(
     f: &mut RenderTarget,
     area: Rect,
-    g: &mut GitView,
+    g: &GitView,
     cat: &Catalog,
     t: &Theme,
-) -> usize {
+) -> (usize, Option<DetailTextCache>) {
     let d: &IssueDetail = match &g.issue_detail {
         Load::Loading => {
             message(f, area, "loading…", t.overlay0);
-            return 0;
+            return (0, None);
         }
         Load::Error(e) => {
             message(f, area, &format!("gh: {e}"), t.coral);
-            return 0;
+            return (0, None);
         }
         Load::Loaded(d) => d,
-        Load::Idle => return 0,
+        Load::Idle => return (0, None),
     };
     let columns = detail_columns(area);
     let content_width = columns.map_or(area.width, |(main, _, _)| main.width) as usize;
-    update_detail_text_cache(
-        &mut g.detail_text_cache,
+    let built_cache = build_detail_text_cache_if_stale(
+        g.detail_text_cache.as_ref(),
         DetailTextTarget::Issue(d.number),
         content_width,
         &d.body,
@@ -698,8 +754,12 @@ fn draw_issue_detail(
         }
     }
 
-    if let Some((main, divider, sidebar)) = columns {
-        let discussion = &g.detail_text_cache.as_ref().unwrap().rows;
+    let discussion = built_cache
+        .as_ref()
+        .or(g.detail_text_cache.as_ref())
+        .map(|cache| cache.rows.as_slice())
+        .unwrap_or(&[]);
+    let scroll = if let Some((main, divider, sidebar)) = columns {
         let scroll = render_scrolled_detail(
             f,
             main,
@@ -718,7 +778,6 @@ fn draw_issue_detail(
     } else {
         lead.extend(rail);
         lead.push(Line::from(""));
-        let discussion = &g.detail_text_cache.as_ref().unwrap().rows;
         render_scrolled_detail(
             f,
             area,
@@ -731,7 +790,8 @@ fn draw_issue_detail(
             cat,
             t,
         )
-    }
+    };
+    (scroll, built_cache)
 }
 
 /// Big state badge for the detail header.
@@ -1276,21 +1336,26 @@ fn commit_row(
 fn draw_status(
     f: &mut RenderTarget,
     area: Rect,
-    g: &mut GitView,
+    g: &GitView,
     cat: &Catalog,
     t: &Theme,
-) -> (usize, Option<Rect>) {
+) -> (
+    usize,
+    Option<Rect>,
+    std::ops::Range<usize>,
+    std::ops::Range<usize>,
+) {
     let s = match &g.status {
         Load::Loading => {
             message(f, area, cat.git_loading_status, t.overlay0);
-            return (0, None);
+            return (0, None, 0..0, 0..0);
         }
         Load::Error(e) => {
             message(f, area, &format!("{}: {e}", cat.git_error), t.coral);
-            return (0, None);
+            return (0, None, 0..0, 0..0);
         }
         Load::Loaded(s) => s,
-        Load::Idle => return (0, None),
+        Load::Idle => return (0, None, 0..0, 0..0),
     };
     let mut rows: Vec<Line> = Vec::new();
     // Index of the contributors "show more / show less" row, if it was drawn.
@@ -1405,7 +1470,7 @@ fn draw_status(
     // ── Working tree ──
     let clean = s.dirty_count() == 0 && s.stashes.is_empty();
     // Track staged/unstaged file row indices for Enter/d hit-testing.
-    if !s.staged.is_empty() {
+    let status_staged_rows = if !s.staged.is_empty() {
         header(&mut rows, format!("{} ({})", cat.st_staged, s.staged.len()));
         let start = rows.len();
         rows.extend(
@@ -1413,12 +1478,13 @@ fn draw_status(
                 .iter()
                 .map(|c| file_line(c.code, &c.path, t.green, t)),
         );
-        g.status_staged_rows = start..rows.len();
+        let range = start..rows.len();
         rows.push(Line::from(""));
+        range
     } else {
-        g.status_staged_rows = 0..0;
-    }
-    if !s.unstaged.is_empty() {
+        0..0
+    };
+    let status_unstaged_rows = if !s.unstaged.is_empty() {
         header(
             &mut rows,
             format!("{} ({})", cat.st_changed, s.unstaged.len()),
@@ -1429,11 +1495,12 @@ fn draw_status(
                 .iter()
                 .map(|c| file_line(c.code, &c.path, t.amber, t)),
         );
-        g.status_unstaged_rows = start..rows.len();
+        let range = start..rows.len();
         rows.push(Line::from(""));
+        range
     } else {
-        g.status_unstaged_rows = 0..0;
-    }
+        0..0
+    };
     group(
         &mut rows,
         format!("{} ({})", cat.st_untracked, s.untracked.len()),
@@ -1465,9 +1532,9 @@ fn draw_status(
     let selected_row = g.status_selected.as_ref().and_then(|(path, staged)| {
         let changes = if *staged { &s.staged } else { &s.unstaged };
         let rows = if *staged {
-            &g.status_staged_rows
+            &status_staged_rows
         } else {
-            &g.status_unstaged_rows
+            &status_unstaged_rows
         };
         changes
             .iter()
@@ -1487,7 +1554,7 @@ fn draw_status(
     let more_rect = more_row
         .filter(|i| *i >= scroll && *i < scroll + avail)
         .map(|i| Rect::new(area.x, area.y + (i - scroll) as u16, area.width, 1));
-    (scroll, more_rect)
+    (scroll, more_rect, status_staged_rows, status_unstaged_rows)
 }
 
 fn file_line(code: char, path: &str, code_color: Color, t: &Theme) -> Line<'static> {
@@ -1608,7 +1675,7 @@ mod detail_layout_tests {
         draw_pr_detail(
             &mut target,
             area,
-            &mut view,
+            &view,
             crate::i18n::by_code("en"),
             &Theme::quattro_rally(),
         );
@@ -1641,7 +1708,7 @@ mod detail_layout_tests {
         draw_issue_detail(
             &mut target,
             area,
-            &mut view,
+            &view,
             crate::i18n::by_code("en"),
             &Theme::quattro_rally(),
         );
@@ -1664,7 +1731,7 @@ mod detail_layout_tests {
         draw_pr_detail(
             &mut target,
             area,
-            &mut view,
+            &view,
             crate::i18n::by_code("en"),
             &Theme::quattro_rally(),
         );
@@ -1741,7 +1808,7 @@ mod detail_layout_tests {
         draw_pr_detail(
             &mut pr_target,
             area,
-            &mut pr,
+            &pr,
             crate::i18n::by_code("en"),
             &Theme::quattro_rally(),
         );
@@ -1766,7 +1833,7 @@ mod detail_layout_tests {
         draw_issue_detail(
             &mut issue_target,
             area,
-            &mut issue,
+            &issue,
             crate::i18n::by_code("en"),
             &Theme::quattro_rally(),
         );

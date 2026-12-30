@@ -12,8 +12,6 @@ pub struct WsMenu {
     pub is_repo: bool,
     /// Top-left corner of the popup (the click point, clamped to fit on screen).
     pub anchor: (u16, u16),
-    /// Each visible item + its clickable rect, filled in by the renderer.
-    pub items: Vec<(WsMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
     /// Module actions offered here, snapshotted when the menu opened (docs/13
@@ -22,8 +20,6 @@ pub struct WsMenu {
     /// Whether the Quick Actions submenu is open. Hovering its parent row, or
     /// pressing the key that opens it, sets this.
     pub quick_open: bool,
-    /// The Quick Actions rows + their clickable rects, filled in by the renderer.
-    pub quick_rects: Vec<(WsMenuItem, Rect)>,
     /// Keyboard cursor inside the Quick Actions submenu, while it is open.
     pub quick_selected: Option<usize>,
 }
@@ -86,11 +82,9 @@ impl App {
                 workspace_id: self.workspaces[index].id.clone(),
                 is_repo,
                 anchor: (col, row),
-                items: Vec::new(),
                 selected: None,
                 module_actions: self.module_menu_actions("workspace"),
                 quick_open: false,
-                quick_rects: Vec::new(),
                 quick_selected: None,
             });
         }
@@ -182,21 +176,26 @@ impl App {
     /// A click inside the open context menu: run the hit row, else dismiss. The
     /// Quick Actions submenu is tested first because it overlaps the parent.
     pub fn ws_menu_click(&mut self, col: u16, row: u16) {
+        if self.ws_menu.is_none() {
+            return;
+        }
         let in_rect = |r: &Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
-        let quick_hit = self.ws_menu.as_ref().and_then(|m| {
-            m.quick_rects
-                .iter()
-                .find(|(_, r)| in_rect(r))
-                .map(|(it, _)| *it)
-        });
+        let quick_hit = self
+            .active_frame
+            .ws_menu_quick_rects
+            .iter()
+            .find(|(_, r)| in_rect(r))
+            .map(|(it, _)| *it);
         if let Some(it) = quick_hit {
             self.ws_menu_action(it);
             return;
         }
         let hit = self
-            .ws_menu
-            .as_ref()
-            .and_then(|m| m.items.iter().find(|(_, r)| in_rect(r)).map(|(it, _)| *it));
+            .active_frame
+            .ws_menu_items
+            .iter()
+            .find(|(_, r)| in_rect(r))
+            .map(|(it, _)| *it);
         match hit {
             Some(WsMenuItem::QuickActions) => {
                 if let Some(menu) = self.ws_menu.as_mut() {

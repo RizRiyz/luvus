@@ -181,6 +181,7 @@ fn draw_title_buttons(
 
 struct PaneRenderContext<'a> {
     app: &'a App,
+    compact: bool,
     lone_header: bool,
     diff_source_rects: &'a mut Vec<(PaneId, usize, crate::diff::DiffSide, Rect)>,
     diff_note_rects: &'a mut Vec<(PaneId, String, Rect)>,
@@ -323,23 +324,22 @@ pub(super) fn draw_panes(
     rects: &[(PaneId, Rect)],
     bordered: bool,
     lone_header: bool,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
     t: &Theme,
 ) -> Option<(u16, u16, bool, crate::terminal::vt::CursorAppearance)> {
     let focus = app.layout().focus;
     let mut cursor = None;
-    let mut diff_source_rects = Vec::new();
-    let mut diff_note_rects = Vec::new();
-    let mut preview_link_rects = Vec::new();
-    let mut rendered_hyperlinks = Vec::new();
+    let compact = geom.compact;
     {
         let mut context = PaneRenderContext {
             app,
+            compact,
             lone_header,
-            diff_source_rects: &mut diff_source_rects,
-            diff_note_rects: &mut diff_note_rects,
-            preview_link_rects: &mut preview_link_rects,
-            rendered_hyperlinks: &mut rendered_hyperlinks,
+            diff_source_rects: &mut geom.diff_source_rects,
+            diff_note_rects: &mut geom.diff_note_rects,
+            preview_link_rects: &mut geom.preview_link_rects,
+            rendered_hyperlinks: &mut geom.rendered_hyperlinks,
         };
         for (id, rect) in rects {
             if let Some(c) = draw_one_pane(f, *rect, *id, *id == focus, bordered, &mut context, t) {
@@ -347,11 +347,8 @@ pub(super) fn draw_panes(
             }
         }
     }
-    app.diff_source_rects = diff_source_rects;
-    app.diff_note_rects = diff_note_rects;
-    app.preview_link_rects = preview_link_rects;
-    rendered_hyperlinks.sort_by_key(|link| (link.y, link.start, link.pane.0));
-    app.rendered_hyperlinks = rendered_hyperlinks;
+    geom.rendered_hyperlinks
+        .sort_by_key(|link| (link.y, link.start, link.pane.0));
     cursor
 }
 
@@ -473,14 +470,15 @@ fn draw_one_pane(
     t: &Theme,
 ) -> Option<(u16, u16, bool, crate::terminal::vt::CursorAppearance)> {
     let lone_header = context.lone_header;
+    let compact = context.compact;
     let app = context.app;
     // A view leaf (docs/38 FILE-3) renders natively, not from a PTY.
     if let Some(view) = app.views.get(&id) {
-        let content = pane_content(area, bordered, app.compact, lone_header)?;
+        let content = pane_content(area, bordered, compact, lone_header)?;
         match view {
             crate::app::ViewKind::File(v) => {
                 let sel = app.selection.filter(|s| s.pane == id);
-                super::files::draw_file_view(f, content, v, sel.as_ref(), app.compact, t);
+                super::files::draw_file_view(f, content, v, sel.as_ref(), compact, t);
             }
             crate::app::ViewKind::Diff(v) => super::diff::draw_diff_view(
                 f,
@@ -492,7 +490,7 @@ fn draw_one_pane(
                     picker: app.diff_agent_picker.as_ref(),
                     marker_style: app.config.layout.diff_marker_style,
                     color_mode: app.config.layout.diff_color_mode,
-                    mobile: app.compact,
+                    mobile: compact,
                     source_hits: context.diff_source_rects,
                     note_hits: context.diff_note_rects,
                 },
@@ -501,7 +499,7 @@ fn draw_one_pane(
             crate::app::ViewKind::Preview(v) => {
                 let sel = app.selection.filter(|selection| selection.pane == id);
                 context.preview_link_rects.extend(
-                    super::preview::draw(f, content, v, sel.as_ref(), app.compact, t)
+                    super::preview::draw(f, content, v, sel.as_ref(), compact, t)
                         .into_iter()
                         .map(|(target, rect)| (id, target, rect)),
                 );
@@ -511,7 +509,7 @@ fn draw_one_pane(
     }
     let pane = app.panes.get(&id)?;
     let st = pane_state(app, id);
-    let content = pane_content(area, bordered, app.compact, lone_header)?;
+    let content = pane_content(area, bordered, compact, lone_header)?;
 
     // A lone pane has no border, so it shows a header bar on its top row.
     // Bordered panes instead get their dot+path+close as a title ON the top

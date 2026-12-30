@@ -7,7 +7,14 @@ use super::*;
 use crate::app::Cmd;
 use ratatui::widgets::Borders;
 
-pub(super) fn draw_help(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(super) fn draw_help(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    t: &Theme,
+) {
     dim_backdrop(f, area, t);
 
     enum HelpRow<'a> {
@@ -87,9 +94,9 @@ pub(super) fn draw_help(f: &mut RenderTarget, area: Rect, app: &mut App, t: &The
     let top = inner.y + 2;
     let visible = inner.height.saturating_sub(4) as usize;
     let max_rows = commands.len().max(references.len());
-    app.help_scroll_max = max_rows.saturating_sub(visible).min(usize::from(u16::MAX)) as u16;
-    app.help_scroll = app.help_scroll.min(app.help_scroll_max);
-    let scroll = usize::from(app.help_scroll);
+    geom.help_scroll_max = max_rows.saturating_sub(visible).min(usize::from(u16::MAX)) as u16;
+    feedback.help_scroll = feedback.help_scroll.min(geom.help_scroll_max);
+    let scroll = usize::from(feedback.help_scroll);
     for (column, rows) in [commands.as_slice(), references.as_slice()]
         .into_iter()
         .enumerate()
@@ -250,7 +257,7 @@ mod tests {
         // scroll offset.
         app.help_scroll = u16::MAX;
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        let scroll_max = app.help_scroll_max;
+        let scroll_max = app.active_frame.help_scroll_max;
         assert_eq!(app.help_scroll, scroll_max);
 
         let mut rendered = String::new();

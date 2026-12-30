@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::app::{
-    AgentMenuItem, DiffMenuItem, FileMenuItem, MenuScroll, ModuleMenuAction, OrchMenuItem,
-    PaneMenuItem, PopupId, TabMenuItem, WsMenuItem,
+    AgentMenuItem, DiffMenuItem, FileMenuItem, ModuleMenuAction, OrchMenuItem, PaneMenuItem,
+    PopupId, TabMenuItem, WsMenuItem,
 };
 use crate::i18n::Catalog;
 use ratatui::widgets::Borders;
@@ -61,7 +61,8 @@ struct PopupCtx<'a> {
     selected: Option<usize>,
     mobile: bool,
     id: PopupId,
-    scroll: &'a mut MenuScroll,
+    geom: &'a mut FrameGeometry,
+    feedback: &'a mut ViewportFeedback,
 }
 
 /// Render a context-menu popup anchored near `anchor` (clamped so it stays on
@@ -86,7 +87,8 @@ fn render_popup(
         selected,
         mobile,
         id,
-        scroll,
+        geom,
+        feedback,
     } = ctx;
     let (ax, ay) = anchor;
     // Size the box to the widest label (+ a leading pad + the border).
@@ -115,9 +117,9 @@ fn render_popup(
     let per_screen = (inner.height / row_height) as usize;
     let max_offset = rows.len().saturating_sub(per_screen);
     if let Some(selected) = selected {
-        scroll.reveal(id, selected, per_screen, max_offset);
+        feedback.menu_reveal(id, selected, per_screen, max_offset);
     }
-    let offset = scroll.record(id, popup, max_offset);
+    let offset = feedback.menu_record(geom, id, popup, max_offset);
 
     let mut rects = vec![Rect::default(); rows.len()];
     for (slot, i) in (offset..rows.len()).take(per_screen).enumerate() {
@@ -191,15 +193,18 @@ fn render_popup(
     rects
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_ws_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    interactive: bool,
     cat: &Catalog,
     t: &Theme,
 ) {
     let Some(index) = app.ws_menu_target_index() else {
-        app.ws_menu = None;
         return;
     };
     let Some(menu) = app.ws_menu.as_ref() else {
@@ -207,11 +212,12 @@ pub(super) fn draw_ws_menu(
     };
     let anchor = menu.anchor;
     let selected = menu.selected;
-    let quick_selected = menu.quick_selected;
+    let mut quick_open = menu.quick_open;
+    let mut quick_selected = menu.quick_selected;
     let extras = menu.module_actions.clone();
-    // Submenu rects from the *previous* frame, so hovering the submenu itself
-    // keeps it open (this frame's rects are not computed yet).
-    let previous_quick_rects = menu.quick_rects.clone();
+    // Submenu rects from the *previous* active frame, so hovering the submenu
+    // itself keeps it open (this frame's rects are not computed yet).
+    let previous_quick_rects = &app.active_frame.ws_menu_quick_rects;
     let quick = app.ws_quick_actions(index);
     let items = app.ws_menu_items(index);
     let rows: Vec<MenuRow> = items
@@ -222,6 +228,7 @@ pub(super) fn draw_ws_menu(
             destructive: matches!(it, WsMenuItem::Close | WsMenuItem::DeleteWorktree),
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -231,9 +238,10 @@ pub(super) fn draw_ws_menu(
         PopupCtx {
             hover: app.hover,
             selected,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Ws,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
     let quick_rect = items
@@ -244,37 +252,34 @@ pub(super) fn draw_ws_menu(
         // A parent row that scrolled out of view has no rect to hang a submenu
         // off, and an empty one would anchor it at the origin.
         .filter(|rect: &Rect| rect.height > 0);
-    if let Some(menu) = app.ws_menu.as_mut() {
-        menu.items = items.iter().copied().zip(rects.iter().copied()).collect();
-    }
+    geom.ws_menu_items = items.iter().copied().zip(rects.iter().copied()).collect();
 
     // Sticky open/close of the submenu based on where the cursor is: over the
     // Quick Actions row or the submenu opens it; over another main row closes it;
     // over the border gap between them leaves it unchanged (so it doesn't flicker).
-    if let (Some(parent), Some(hover)) = (quick_rect, app.hover) {
-        let in_rect = |rect: &Rect| {
-            hover.0 >= rect.x
-                && hover.0 < rect.right()
-                && hover.1 >= rect.y
-                && hover.1 < rect.bottom()
-        };
-        let over_parent = in_rect(&parent);
-        let over_submenu = previous_quick_rects.iter().any(|(_, rect)| in_rect(rect));
-        let over_other = items.iter().zip(&rects).any(|(item, rect)| {
-            !matches!(item, WsMenuItem::QuickActions | WsMenuItem::Divider) && in_rect(rect)
-        });
-        if let Some(menu) = app.ws_menu.as_mut() {
+    if interactive {
+        if let (Some(parent), Some(hover)) = (quick_rect, app.hover) {
+            let in_rect = |rect: &Rect| {
+                hover.0 >= rect.x
+                    && hover.0 < rect.right()
+                    && hover.1 >= rect.y
+                    && hover.1 < rect.bottom()
+            };
+            let over_parent = in_rect(&parent);
+            let over_submenu = previous_quick_rects.iter().any(|(_, rect)| in_rect(rect));
+            let over_other = items.iter().zip(&rects).any(|(item, rect)| {
+                !matches!(item, WsMenuItem::QuickActions | WsMenuItem::Divider) && in_rect(rect)
+            });
             if over_parent || over_submenu {
-                menu.quick_open = true;
+                quick_open = true;
             } else if over_other {
-                menu.quick_open = false;
-                menu.quick_selected = None;
+                quick_open = false;
+                quick_selected = None;
             }
         }
     }
 
-    let open = app.ws_menu.as_ref().is_some_and(|menu| menu.quick_open);
-    if let (Some(parent), false) = (open.then_some(()).and(quick_rect), quick.is_empty()) {
+    if let (Some(parent), false) = (quick_open.then_some(()).and(quick_rect), quick.is_empty()) {
         let sub_rows: Vec<MenuRow> = quick
             .iter()
             .map(|it| MenuRow {
@@ -294,24 +299,28 @@ pub(super) fn draw_ws_menu(
             PopupCtx {
                 hover: app.hover,
                 selected: quick_selected,
-                mobile: app.compact,
+                mobile,
                 id: PopupId::WsQuick,
-                scroll: &mut app.menu_scroll,
+                geom,
+                feedback,
             },
         );
-        if let Some(menu) = app.ws_menu.as_mut() {
-            menu.quick_rects = quick.iter().copied().zip(sub_rects).collect();
-        }
-    } else if let Some(menu) = app.ws_menu.as_mut() {
-        menu.quick_rects.clear();
-        menu.quick_selected = None;
+        geom.ws_menu_quick_rects = quick.iter().copied().zip(sub_rects).collect();
+    } else {
+        geom.ws_menu_quick_rects.clear();
+        quick_selected = None;
     }
+    feedback.ws_menu_quick = Some((quick_open, quick_selected));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_tab_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    interactive: bool,
     cat: &Catalog,
     t: &Theme,
 ) {
@@ -321,7 +330,8 @@ pub(super) fn draw_tab_menu(
     let anchor = menu.anchor;
     let extras = menu.module_actions.clone();
     let swap_targets = menu.swap_targets.clone();
-    let previous_swap_rects = menu.swap_rects.clone();
+    let previous_swap_rects = &app.active_frame.tab_menu_swap_rects;
+    let mut swap_open = menu.swap_open;
 
     let items = app.tab_menu_items();
     let rows: Vec<MenuRow> = items
@@ -332,6 +342,7 @@ pub(super) fn draw_tab_menu(
             destructive: false,
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -341,9 +352,10 @@ pub(super) fn draw_tab_menu(
         PopupCtx {
             hover: app.hover,
             selected: None,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Tab,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
     let swap_rect = items
@@ -354,34 +366,34 @@ pub(super) fn draw_tab_menu(
         // A parent row that scrolled out of view has no rect to hang a submenu
         // off, and an empty one would anchor it at the origin.
         .filter(|rect: &Rect| rect.height > 0);
-    if let Some(menu) = app.tab_menu.as_mut() {
-        menu.items = items.iter().copied().zip(rects.iter().copied()).collect();
-    }
+    geom.tab_menu_items = items.iter().copied().zip(rects.iter().copied()).collect();
 
     // Keep the submenu open across the one-column gap between both popups.
-    if let (Some(parent), Some(hover)) = (swap_rect, app.hover) {
-        let in_rect = |rect: &Rect| {
-            hover.0 >= rect.x
-                && hover.0 < rect.right()
-                && hover.1 >= rect.y
-                && hover.1 < rect.bottom()
-        };
-        let over_parent = in_rect(&parent);
-        let over_submenu = previous_swap_rects.iter().any(|(_, rect)| in_rect(rect));
-        let over_other = items.iter().zip(&rects).any(|(item, rect)| {
-            !matches!(item, TabMenuItem::SwapWith | TabMenuItem::Divider) && in_rect(rect)
-        });
-        if let Some(menu) = app.tab_menu.as_mut() {
+    if interactive {
+        if let (Some(parent), Some(hover)) = (swap_rect, app.hover) {
+            let in_rect = |rect: &Rect| {
+                hover.0 >= rect.x
+                    && hover.0 < rect.right()
+                    && hover.1 >= rect.y
+                    && hover.1 < rect.bottom()
+            };
+            let over_parent = in_rect(&parent);
+            let over_submenu = previous_swap_rects.iter().any(|(_, rect)| in_rect(rect));
+            let over_other = items.iter().zip(&rects).any(|(item, rect)| {
+                !matches!(item, TabMenuItem::SwapWith | TabMenuItem::Divider) && in_rect(rect)
+            });
             if over_parent || over_submenu {
-                menu.swap_open = true;
+                swap_open = true;
             } else if over_other {
-                menu.swap_open = false;
+                swap_open = false;
             }
         }
     }
 
-    let open = app.tab_menu.as_ref().is_some_and(|menu| menu.swap_open);
-    if let (Some(parent), false) = (open.then_some(()).and(swap_rect), swap_targets.is_empty()) {
+    if let (Some(parent), false) = (
+        swap_open.then_some(()).and(swap_rect),
+        swap_targets.is_empty(),
+    ) {
         let sub_rows: Vec<MenuRow> = swap_targets
             .iter()
             .map(|(_, label)| MenuRow {
@@ -400,27 +412,31 @@ pub(super) fn draw_tab_menu(
             PopupCtx {
                 hover: app.hover,
                 selected: None,
-                mobile: app.compact,
+                mobile,
                 id: PopupId::TabSwap,
-                scroll: &mut app.menu_scroll,
+                geom,
+                feedback,
             },
         );
-        if let Some(menu) = app.tab_menu.as_mut() {
-            menu.swap_rects = swap_targets
-                .iter()
-                .map(|(target, _)| target.clone())
-                .zip(sub_rects)
-                .collect();
-        }
-    } else if let Some(menu) = app.tab_menu.as_mut() {
-        menu.swap_rects.clear();
+        geom.tab_menu_swap_rects = swap_targets
+            .iter()
+            .map(|(target, _)| target.clone())
+            .zip(sub_rects)
+            .collect();
+    } else {
+        geom.tab_menu_swap_rects.clear();
     }
+    feedback.tab_menu_swap_open = Some(swap_open);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_pane_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    interactive: bool,
     cat: &Catalog,
     t: &Theme,
 ) {
@@ -430,12 +446,13 @@ pub(super) fn draw_pane_menu(
     let mut anchor = menu.anchor;
     let center_on_anchor = menu.center_on_anchor;
     let selected = menu.selected;
-    let move_selected = menu.move_selected;
+    let mut move_open = menu.move_open;
+    let mut move_selected = menu.move_selected;
     let extras = menu.module_actions.clone();
     let move_targets = menu.move_targets.clone();
-    // Submenu rects from the *previous* frame, to keep the submenu open while the
-    // cursor is over it (before we recompute this frame's rects).
-    let prev_tab_rects = menu.tab_rects.clone();
+    // Submenu rects from the *previous* active frame, to keep the submenu open
+    // while the cursor is over it (before we recompute this frame's rects).
+    let prev_tab_rects = &app.active_frame.pane_menu_tab_rects;
 
     let items = app.pane_menu_items();
     let rows: Vec<MenuRow> = items
@@ -446,7 +463,8 @@ pub(super) fn draw_pane_menu(
             destructive: matches!(it, PaneMenuItem::Close),
         })
         .collect();
-    if center_on_anchor && !app.compact {
+    let mobile = geom.compact;
+    if center_on_anchor && !mobile {
         let (width, height, _) = popup_dimensions(area, &rows, false);
         anchor = top_left_for_center(area, anchor, width, height);
     }
@@ -459,9 +477,10 @@ pub(super) fn draw_pane_menu(
         PopupCtx {
             hover: app.hover,
             selected,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Pane,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
     let move_rect = items
@@ -472,14 +491,12 @@ pub(super) fn draw_pane_menu(
         // A parent row that scrolled out of view has no rect to hang a submenu
         // off, and an empty one would anchor it at the origin.
         .filter(|rect: &Rect| rect.height > 0);
-    if let Some(menu) = app.pane_menu.as_mut() {
-        menu.items = items.iter().copied().zip(rects.iter().copied()).collect();
-    }
+    geom.pane_menu_items = items.iter().copied().zip(rects.iter().copied()).collect();
 
     // Sticky open/close of the submenu based on where the cursor is: over the
     // "Move to tab" row or the submenu opens it; over another main row closes it;
     // over the border gap between them leaves it unchanged (so it doesn't flicker).
-    if selected.is_none() {
+    if interactive && selected.is_none() {
         if let (Some(mrect), Some(hov)) = (move_rect, app.hover) {
             let in_r =
                 |r: &Rect| hov.0 >= r.x && hov.0 < r.right() && hov.1 >= r.y && hov.1 < r.bottom();
@@ -488,12 +505,10 @@ pub(super) fn draw_pane_menu(
             let over_other = items.iter().zip(&rects).any(|(it, r)| {
                 !matches!(it, PaneMenuItem::MoveToTab | PaneMenuItem::Divider) && in_r(r)
             });
-            if let Some(menu) = app.pane_menu.as_mut() {
-                if over_move || over_submenu {
-                    menu.move_open = true;
-                } else if over_other {
-                    menu.move_open = false;
-                }
+            if over_move || over_submenu {
+                move_open = true;
+            } else if over_other {
+                move_open = false;
             }
         }
     }
@@ -502,14 +517,14 @@ pub(super) fn draw_pane_menu(
     // the submenu. Drop it instead of leaving keyboard actions on undrawn tabs.
     // A keyboard selection on this row is revealed before these rects exist.
     if move_rect.is_none() {
-        if let Some(menu) = app.pane_menu.as_mut() {
-            menu.move_open = false;
-            menu.move_selected = None;
-        }
+        move_open = false;
+        move_selected = None;
     }
 
-    let open = app.pane_menu.as_ref().is_some_and(|m| m.move_open);
-    match (open.then_some(()).and(move_rect), move_targets.is_empty()) {
+    match (
+        move_open.then_some(()).and(move_rect),
+        move_targets.is_empty(),
+    ) {
         (Some(mrect), false) => {
             let sub_rows: Vec<MenuRow> = move_targets
                 .iter()
@@ -530,31 +545,31 @@ pub(super) fn draw_pane_menu(
                 PopupCtx {
                     hover: app.hover,
                     selected: move_selected,
-                    mobile: app.compact,
+                    mobile,
                     id: PopupId::PaneMove,
-                    scroll: &mut app.menu_scroll,
+                    geom,
+                    feedback,
                 },
             );
-            if let Some(menu) = app.pane_menu.as_mut() {
-                menu.tab_rects = move_targets
-                    .iter()
-                    .map(|(tg, _)| tg.clone())
-                    .zip(sub_rects)
-                    .collect();
-            }
+            geom.pane_menu_tab_rects = move_targets
+                .iter()
+                .map(|(tg, _)| tg.clone())
+                .zip(sub_rects)
+                .collect();
         }
         _ => {
-            if let Some(menu) = app.pane_menu.as_mut() {
-                menu.tab_rects.clear();
-            }
+            geom.pane_menu_tab_rects.clear();
         }
     }
+    feedback.pane_menu_move = Some((move_open, move_selected));
 }
 
 pub(super) fn draw_agent_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
     cat: &Catalog,
     t: &Theme,
 ) {
@@ -574,6 +589,7 @@ pub(super) fn draw_agent_menu(
             destructive: matches!(it, AgentMenuItem::Close | AgentMenuItem::AutomationDelete),
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -583,14 +599,13 @@ pub(super) fn draw_agent_menu(
         PopupCtx {
             hover: app.hover,
             selected,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Agent,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
-    if let Some(menu) = app.agent_menu.as_mut() {
-        menu.items = items.into_iter().zip(rects).collect();
-    }
+    geom.agent_menu_items = items.into_iter().zip(rects).collect();
 }
 
 fn agent_label(
@@ -630,7 +645,9 @@ fn agent_label(
 pub(super) fn draw_session_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
     cat: &Catalog,
     t: &Theme,
 ) {
@@ -655,6 +672,7 @@ pub(super) fn draw_session_menu(
             ),
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -664,14 +682,13 @@ pub(super) fn draw_session_menu(
         PopupCtx {
             hover: app.hover,
             selected,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Session,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
-    if let Some(menu) = app.session_menu.as_mut() {
-        menu.items = actions.into_iter().zip(rects).collect();
-    }
+    geom.session_menu_items = actions.into_iter().zip(rects).collect();
 }
 
 fn ws_label(
@@ -758,7 +775,9 @@ fn cap_first(s: &str) -> String {
 pub(super) fn draw_file_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
     cat: &Catalog,
     t: &Theme,
 ) {
@@ -777,6 +796,7 @@ pub(super) fn draw_file_menu(
             destructive: matches!(it, FileMenuItem::Delete),
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -786,17 +806,23 @@ pub(super) fn draw_file_menu(
         PopupCtx {
             hover: app.hover,
             selected,
-            mobile: app.compact,
+            mobile,
             id: PopupId::File,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
-    if let Some(menu) = app.file_menu.as_mut() {
-        menu.items = items.into_iter().zip(rects).collect();
-    }
+    geom.file_menu_items = items.into_iter().zip(rects).collect();
 }
 
-pub(super) fn draw_diff_menu(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(super) fn draw_diff_menu(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    t: &Theme,
+) {
     let Some(menu) = app.diff_menu.as_ref() else {
         return;
     };
@@ -816,6 +842,7 @@ pub(super) fn draw_diff_menu(f: &mut RenderTarget, area: Rect, app: &mut App, t:
             destructive: false,
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -825,20 +852,21 @@ pub(super) fn draw_diff_menu(f: &mut RenderTarget, area: Rect, app: &mut App, t:
         PopupCtx {
             hover: app.hover,
             selected,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Diff,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
-    if let Some(menu) = app.diff_menu.as_mut() {
-        menu.items = items.into_iter().zip(rects).collect();
-    }
+    geom.diff_menu_items = items.into_iter().zip(rects).collect();
 }
 
 pub(super) fn draw_orch_menu(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
     cat: &Catalog,
     t: &Theme,
 ) {
@@ -856,6 +884,7 @@ pub(super) fn draw_orch_menu(
             destructive: matches!(item, OrchMenuItem::Delete),
         })
         .collect();
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -865,14 +894,13 @@ pub(super) fn draw_orch_menu(
         PopupCtx {
             hover: app.hover,
             selected: None,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Orch,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
-    if let Some(menu) = app.orch_menu.as_mut() {
-        menu.items = items.into_iter().zip(rects).collect();
-    }
+    geom.orch_menu_items = items.into_iter().zip(rects).collect();
 }
 
 fn orch_label(item: OrchMenuItem, cat: &Catalog) -> String {
@@ -919,7 +947,14 @@ fn file_label(it: FileMenuItem, editors: &[(String, String)], cat: &Catalog) -> 
 ///
 /// Unlike the other menus this renders a snapshot rather than recomputing its
 /// items — the live dock rows may already have been replaced underneath it.
-pub(super) fn draw_dock_menu(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(super) fn draw_dock_menu(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    t: &Theme,
+) {
     let Some(menu) = app.dock_menu.as_ref() else {
         return;
     };
@@ -933,6 +968,7 @@ pub(super) fn draw_dock_menu(f: &mut RenderTarget, area: Rect, app: &mut App, t:
         })
         .collect();
     let anchor = menu.anchor;
+    let mobile = geom.compact;
     let rects = render_popup(
         f,
         area,
@@ -942,14 +978,13 @@ pub(super) fn draw_dock_menu(f: &mut RenderTarget, area: Rect, app: &mut App, t:
         PopupCtx {
             hover: app.hover,
             selected: None,
-            mobile: app.compact,
+            mobile,
             id: PopupId::Dock,
-            scroll: &mut app.menu_scroll,
+            geom,
+            feedback,
         },
     );
-    if let Some(menu) = app.dock_menu.as_mut() {
-        menu.rects = rects;
-    }
+    geom.dock_menu_rects = rects;
 }
 
 #[cfg(test)]
@@ -1119,7 +1154,6 @@ mod tests {
             path: std::env::temp_dir().join("scroll.txt"),
             is_dir: false,
             anchor: (10, 0),
-            items: Vec::new(),
             selected: None,
             editors: vec![
                 ("vim".to_string(), "Vim".to_string()),
@@ -1131,10 +1165,9 @@ mod tests {
     /// The rect the input layer would hit-test for `item`. An empty one means the
     /// row is out of view, and so unreachable.
     fn rect_of(app: &App, item: FileMenuItem) -> Rect {
-        app.file_menu
-            .as_ref()
-            .expect("menu open")
-            .items
+        assert!(app.file_menu.is_some(), "menu open");
+        app.active_frame
+            .file_menu_items
             .iter()
             .find(|(it, _)| *it == item)
             .map(|(_, rect)| *rect)
@@ -1279,17 +1312,21 @@ mod tests {
     #[test]
     fn an_overlapping_submenu_takes_the_wheel_from_the_menu_it_covers() {
         let mut scroll = crate::app::MenuScroll::default();
+        let mut geom = crate::ui::FrameGeometry::default();
         let parent = Rect::new(40, 0, 20, 10);
         let submenu = Rect::new(45, 0, 20, 10); // clamped left, over the parent
-        scroll.record(PopupId::Pane, parent, 5);
-        scroll.record(PopupId::PaneMove, submenu, 5);
+        geom.menu_frames.push((PopupId::Pane, parent, 5));
+        geom.menu_frames.push((PopupId::PaneMove, submenu, 5));
 
-        assert!(scroll.wheel(50, 3, 1), "the overlap belongs to a popup");
+        assert!(
+            scroll.wheel(&geom, 50, 3, 1),
+            "the overlap belongs to a popup"
+        );
         assert_eq!(scroll.offset_of(PopupId::PaneMove), 1, "the visible one");
         assert_eq!(scroll.offset_of(PopupId::Pane), 0, "not the covered one");
 
         // And the parent still takes the wheel where it is not covered.
-        assert!(scroll.wheel(41, 3, 1));
+        assert!(scroll.wheel(&geom, 41, 3, 1));
         assert_eq!(scroll.offset_of(PopupId::Pane), 1);
     }
 
@@ -1325,7 +1362,6 @@ mod tests {
             name: "review".into(),
             anchor: (4, 4),
             actions: vec![SessionMenuItem::Start, SessionMenuItem::Delete],
-            items: Vec::new(),
             selected: Some(0),
         });
         let area = Rect::new(0, 0, 80, 20);
@@ -1333,10 +1369,20 @@ mod tests {
         let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
         let theme = app.theme.clone();
         let catalog = app.catalog;
+        let mut geom = crate::ui::FrameGeometry::default();
+        let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
 
-        draw_session_menu(&mut target, area, &mut app, catalog, &theme);
+        draw_session_menu(
+            &mut target,
+            area,
+            &app,
+            &mut geom,
+            &mut feedback,
+            catalog,
+            &theme,
+        );
 
-        let items = &app.session_menu.as_ref().unwrap().items;
+        let items = &geom.session_menu_items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].0, SessionMenuItem::Start);
         assert_eq!(items[1].0, SessionMenuItem::Delete);

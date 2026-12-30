@@ -413,7 +413,6 @@ pub struct FileMenu {
     pub path: PathBuf,
     pub is_dir: bool,
     pub anchor: (u16, u16),
-    pub items: Vec<(FileMenuItem, Rect)>,
     /// Keyboard-selected item. Mouse-opened menus start with no selection;
     /// Files-tree keyboard actions select the first actionable row.
     pub selected: Option<usize>,
@@ -428,7 +427,6 @@ pub struct FileMenu {
 pub struct DiffMenu {
     pub key: crate::diff::DiffKey,
     pub anchor: (u16, u16),
-    pub items: Vec<(DiffMenuItem, Rect)>,
     /// Keyboard-selected item. Mouse-opened menus begin without a selection.
     pub selected: Option<usize>,
 }
@@ -788,67 +786,37 @@ pub enum PopupId {
 pub struct MenuScroll {
     /// Rows scrolled off the top, per popup.
     offsets: std::collections::HashMap<PopupId, usize>,
-    /// Where each popup was drawn this frame and how far it can scroll. A wheel
-    /// event hit-tests against these, so it moves the popup under the cursor
-    /// rather than whichever menu happens to be open.
-    frames: Vec<(PopupId, Rect, usize)>,
 }
 
 impl MenuScroll {
-    /// Start a frame. Last frame's geometry is stale, and a popup that is no
-    /// longer drawn forgets its offset — so reopening a menu starts at the top
-    /// rather than wherever the last one was left.
-    pub fn begin_frame(&mut self) {
-        let drawn = std::mem::take(&mut self.frames);
-        self.offsets
-            .retain(|id, _| drawn.iter().any(|(drawn_id, _, _)| drawn_id == id));
+    /// Snapshot the current popup scroll offsets for a render pass.
+    pub fn offsets_snapshot(&self) -> std::collections::HashMap<PopupId, usize> {
+        self.offsets.clone()
     }
 
-    /// Record where a popup was drawn and how far it can scroll, returning the
-    /// offset to draw it at. Clamped, so a menu that grew shorter — or a window
-    /// that grew taller — cannot leave it scrolled past its last row.
-    pub fn record(&mut self, id: PopupId, popup: Rect, max: usize) -> usize {
-        let offset = self.offsets.get(&id).copied().unwrap_or(0).min(max);
-        self.offsets.insert(id, offset);
-        self.frames.push((id, popup, max));
-        offset
-    }
-
-    #[cfg(test)]
-    pub(crate) fn popup_rect(&self, id: PopupId) -> Option<Rect> {
-        self.frames
-            .iter()
-            .rev()
-            .find_map(|&(drawn, rect, _)| (drawn == id).then_some(rect))
-    }
-
-    /// Adjust one popup so `selected` remains inside its visible row window.
-    pub fn reveal(&mut self, id: PopupId, selected: usize, window: usize, max: usize) {
-        if window == 0 {
-            return;
-        }
-        let current = self.offsets.get(&id).copied().unwrap_or(0).min(max);
-        let next = if selected < current {
-            selected
-        } else if selected >= current.saturating_add(window) {
-            selected.saturating_add(1).saturating_sub(window)
-        } else {
-            current
-        };
-        self.offsets.insert(id, next.min(max));
+    /// Commit scroll offsets produced by an interactive render pass, pruning
+    /// any popup that was not drawn in `frames` so reopening a closed menu
+    /// starts back at row 0.
+    pub fn apply_frame(
+        &mut self,
+        frames: &[(PopupId, Rect, usize)],
+        mut offsets: std::collections::HashMap<PopupId, usize>,
+    ) {
+        offsets.retain(|id, _| frames.iter().any(|(drawn_id, _, _)| drawn_id == id));
+        self.offsets = offsets;
     }
 
     /// Scroll the popup under `(column, row)`, if there is one. Returns whether
     /// a popup took the event, so the wheel goes on doing what it did before
     /// everywhere else.
-    pub fn wheel(&mut self, column: u16, row: u16, delta: i32) -> bool {
-        // Last drawn wins, the way the paint does: a submenu is anchored beside
-        // its parent but clamped back on screen at the right edge, where it
-        // lands on top of it. Searching forward would hand the wheel to the
-        // parent the submenu is covering.
-        let Some((id, _, max)) = self.frames.iter().rev().copied().find(|(_, rect, _)| {
-            column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
-        }) else {
+    pub fn wheel(
+        &mut self,
+        geom: &crate::ui::FrameGeometry,
+        column: u16,
+        row: u16,
+        delta: i32,
+    ) -> bool {
+        let Some((id, max)) = geom.menu_popup_at(column, row) else {
             return false;
         };
         // A menu that fits still owns the wheel: scrolling the pane behind an
@@ -866,17 +834,13 @@ impl MenuScroll {
     /// key an offset on — the same popup id is reused for every file you
     /// right-click — and a press outside is what opens and closes them, so it is
     /// the honest moment to forget where the last one was scrolled to.
-    pub fn press(&mut self, column: u16, row: u16) {
-        let on_popup = self.frames.iter().any(|(_, rect, _)| {
-            column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
-        });
-        if !on_popup {
+    pub fn press(&mut self, geom: &crate::ui::FrameGeometry, column: u16, row: u16) {
+        if !geom.on_any_menu_popup(column, row) {
             self.offsets.clear();
         }
     }
 
-    /// The offset a popup is drawn at. Tests read this; the renderer gets it
-    /// back from [`MenuScroll::record`].
+    /// The offset a popup is drawn at. Tests read this.
     #[cfg(test)]
     pub fn offset_of(&self, id: PopupId) -> usize {
         self.offsets.get(&id).copied().unwrap_or(0)
@@ -1113,22 +1077,15 @@ pub struct App {
     /// Ephemeral foreground-client composer; never persisted or projected to
     /// passive clients. A foreground handoff discards it before input routing.
     pub(crate) commander: Option<crate::commander::Commander>,
-    /// Hitbox of the visible Commander strip on the interactive client.
-    pub(crate) commander_area: Option<Rect>,
     /// Foreground-only strip height and active top-border drag; not persisted.
     pub(crate) commander_height: u16,
     pub(crate) commander_resize: bool,
     /// The open folder picker (workspace chooser), if any (captures input).
     pub picker: Option<FolderPicker>,
-    /// Clickable targets in the open folder picker. Specific controls precede
-    /// the modal body in hit-test order.
-    pub picker_rects: Vec<(PickerHit, Rect)>,
     /// Whether the keyboard-shortcut cheat-sheet overlay is open (`prefix + ?`).
     pub help_open: bool,
     /// Vertical offset shared by the command and fixed-shortcut columns.
     pub help_scroll: u16,
-    /// Largest valid help offset for the most recently rendered viewport.
-    pub help_scroll_max: u16,
     /// Whether the changelog modal is open (click the status-line version number).
     /// Shows every shipped release's notes; captures input while open.
     pub changelog_open: bool,
@@ -1142,15 +1099,9 @@ pub struct App {
     /// snapshot of the pane's process tree, taken once when it opens. Click a
     /// pane's title to open it. `None` = closed.
     pub cmd_inspect: Option<CmdInspect>,
-    /// Clickable pane-title strips, set by the renderer each frame.
-    pub pane_title_rects: Vec<(PaneId, Rect)>,
     /// New-worktree branch-name prompt (docs/18 WT): `Some(buf)` ⇒ the modal is
     /// open, holding the branch being typed.
     pub worktree_prompt: Option<String>,
-    /// The new-worktree prompt's modal body, set by the renderer each frame so
-    /// a click on the dimmed backdrop around it cancels the prompt (the same
-    /// gesture as the open-worktree list), while a click on the body is inert.
-    pub worktree_prompt_rect: Option<Rect>,
     /// The open-worktree list modal (docs/18 WT): every checkout of the repo
     /// from `git worktree list`, openable or focusable. `None` when closed.
     pub worktree_open: Option<WorktreeOpenList>,
@@ -1169,10 +1120,6 @@ pub struct App {
     /// always cycle forward. When that listing lands, start one scan for the
     /// field as it is then.
     picker_go_to_rescan: Option<bool>,
-    /// Clickable targets in the open-worktree list, set by the renderer each
-    /// frame. Rows precede the modal body in hit-test order, so a click lands on
-    /// the row under it and only a click on neither is "outside".
-    pub worktree_open_rects: Vec<(PickerHit, Rect)>,
     /// Active tab-rename modal (docs/28); `None` when closed.
     pub tab_rename: Option<TabRename>,
     /// Active tab context menu; `None` when closed.
@@ -1199,11 +1146,6 @@ pub struct App {
     pub ws_rename: Option<WsRename>,
     /// The pane-rename modal (`Some` ⇒ open, captures input).
     pub pane_rename: Option<PaneRename>,
-    /// Clickable ⏎-commit / esc-cancel footer buttons of whichever text-input
-    /// modal is open (worktree prompt / tab rename / workspace rename), set each
-    /// render so the mouse layer can hit-test them.
-    pub modal_commit_rect: Option<Rect>,
-    pub modal_cancel_rect: Option<Rect>,
     /// The repo the pending worktree is created in — the active workspace's folder
     /// (`Ctrl+Space G`) or the folder browsed in the picker (`w`).
     pub worktree_repo: Option<PathBuf>,
@@ -1233,15 +1175,11 @@ pub struct App {
     pub client_shell_owns_session_chrome: bool,
     pub client_sidebar_input: bool,
     pub client_files_visible: bool,
-    /// Exact complete Workspaces dock owned by the machine-aware thin client.
-    pub client_shell_dock_rect: Option<Rect>,
     /// Module-contributed dock content, keyed by dock id (docs/29, DOCK-4).
     /// Populated by `ui.dock.push`; rendered by the sidebar.
     pub module_docks: std::collections::HashMap<String, ModuleDock>,
-    /// Clickable rows of module docks this frame: (dock id, row index, rect).
-    pub module_dock_rects: Vec<(String, usize, Rect)>,
-    /// Server-owned Luvus Bar registry, notifications, and active-attachment
-    /// hit geometry. Rendering representations remain viewport-local.
+    /// Server-owned Luvus Bar registry and notifications. Hit geometry lives on
+    /// `active_frame`.
     pub bar: crate::bar::BarState,
     pub zoomed: bool,
     pub should_quit: bool,
@@ -1285,31 +1223,17 @@ pub struct App {
     pub orch_automation_preview: Vec<u64>,
     /// Last agent chosen in the start picker — the next picker opens on it.
     pub orch_last_agent: usize,
-    /// The board's content rect, for mouse-wheel hit-testing.
-    pub orch_area: Rect,
-    /// Visible board and overlay controls, rebuilt by the active client's
-    /// renderer. The list is bounded by viewport height.
-    pub orch_hits: Vec<(OrchHit, Rect)>,
     /// Task context menu opened from a visible board row.
     pub orch_menu: Option<OrchMenu>,
     /// The first task click in the board's double-click gesture.
     pub orch_last_click: Option<(String, Instant)>,
     /// Mission Control (docs/54): scroll + selected row of the active mission tab,
-    /// its content rect (mouse-wheel hit-testing), the rows currently displayed
-    /// (so keyboard activation maps back to a pane or session), and the async
-    /// token/cost cache.
+    /// the rows currently displayed (so keyboard activation maps back to a pane
+    /// or session), and the async token/cost cache.
     pub mission_scroll: usize,
     pub mission_cursor: usize,
     /// Current workspace only, or every open workspace.
     pub mission_scope: crate::mission::MissionScope,
-    /// Click targets for the two scope tabs and visible agent rows.
-    pub mission_scope_rects: Vec<(crate::mission::MissionScope, Rect)>,
-    /// Read-only automation rows in Mission Control, keyed by stable definition ID.
-    pub mission_automation_rects: Vec<(String, Rect)>,
-    pub mission_row_rects: Vec<(usize, Rect)>,
-    /// Click target for the explicit Mission Control usage refresh action.
-    pub mission_refresh_rect: Option<Rect>,
-    pub mission_area: Rect,
     pub mission_rows: Vec<crate::mission::MissionRowView>,
     /// Row index whose Mission Control detail overlay is open (`o`), if any (MC-5).
     pub mission_detail: Option<usize>,
@@ -1339,8 +1263,6 @@ pub struct App {
     /// only when its file actually changed (docs/54) — an idle session costs one
     /// `stat`, not a full read+parse.
     pub usage_mtimes: std::collections::HashMap<crate::mission::UsageKey, std::time::SystemTime>,
-    /// Cursor position from the last render (for headless frame streaming).
-    pub last_cursor: Option<(u16, u16)>,
     /// Foreground client asked to detach (prefix+q). Distinct from quit.
     pub detach_requested: bool,
     /// The foreground client selected another named session in the global
@@ -1365,12 +1287,6 @@ pub struct App {
     pub(crate) named_session_cache: Vec<session_menu::NamedSessionRow>,
     /// Lifecycle work already running off-loop, keyed by validated session name.
     pub(crate) pending_named_session_actions: HashMap<String, session_menu::NamedSessionAction>,
-    /// Complete top-row interval reserved for the named-session control.
-    pub named_session_slot_rect: Option<Rect>,
-    pub named_session_button_rect: Option<Rect>,
-    pub named_session_menu_rect: Option<Rect>,
-    pub named_session_close_rect: Option<Rect>,
-    pub named_session_row_rects: Vec<(usize, Rect)>,
     named_session_generation: u64,
     /// Persist structural state immediately after the last project workspace is
     /// replaced by the neutral home terminal. This prevents a crash inside the
@@ -1542,12 +1458,10 @@ pub struct App {
     /// pane's VT engine and rebuilds its recent text, so it runs at ~100ms,
     /// not at the render frame rate. Deadline expiry still runs every tick.
     last_output_wait_scan: Instant,
-    /// Scroll offsets + scrollable regions for the two sidebar lists, so long
-    /// WORKSPACES / AGENTS lists can be wheeled through.
+    /// Scroll offsets for the two sidebar lists, so long WORKSPACES / AGENTS
+    /// lists can be wheeled through.
     pub workspaces_scroll: usize,
     pub agents_scroll: usize,
-    pub workspaces_area: Rect,
-    pub agents_area: Rect,
     /// Explicit keyboard ownership for WORKSPACES or AGENTS.
     pub sidebar_focus: Option<SidebarListFocus>,
     /// Display-order cursors for the two built-in sidebar lists. Indexes point
@@ -1573,19 +1487,8 @@ pub struct App {
     agent_selected: Option<dock_filter::AgentSelect>,
     workspace_row_cache: dock_filter::RowCache<(usize, bool)>,
     agent_row_cache: dock_filter::RowCache<AgentDockTarget>,
-    pub(crate) workspace_hit_ids: HashMap<usize, String>,
-    pub(crate) session_hit_ids: HashMap<usize, String>,
-    pub workspace_clear_rect: Option<Rect>,
-    pub workspace_clear_is_search: bool,
-    pub agent_clear_rect: Option<Rect>,
-    pub agent_clear_is_search: bool,
-    pub file_search_clear_rect: Option<Rect>,
-    pub file_filter_clear_rect: Option<Rect>,
-    pub file_clear_is_search: bool,
-    pub diff_clear_rect: Option<Rect>,
-    pub diff_clear_is_search: bool,
-    /// The FILES dock (docs/38): the tree model, its scroll region, and the
-    /// clickable rect per visible row (`(row index, rect)`), re-set each frame.
+    /// The FILES dock (docs/38): the tree model. Its scroll region and row
+    /// hitboxes live on `active_frame`.
     pub file_tree: crate::files::FileTree,
     /// The FILES/DIFF dock owns normal-mode keys while this is set. Pane focus
     /// stays unchanged so actions and returning with Esc target the same pane.
@@ -1593,22 +1496,8 @@ pub struct App {
     /// `files.tree` callers waiting for the off-loop root directory read.
     /// The targeted root prevents a workspace switch from redirecting a reply.
     pending_file_tree_api: Vec<(PathBuf, crate::ipc::api::ApiRequest)>,
-    pub files_area: Rect,
-    pub file_tree_rects: Vec<(usize, Rect)>,
-    pub(crate) file_hit_paths: HashMap<usize, PathBuf>,
-    /// FILES/DIFF header controls and DIFF list rows (docs/88).
+    /// FILES/DIFF dock mode (docs/88).
     pub files_mode: crate::diff::FilesMode,
-    pub files_mode_rects: Vec<(crate::diff::FilesMode, Rect)>,
-    pub diff_row_rects: Vec<(usize, Rect)>,
-    pub(crate) diff_hit_keys: HashMap<usize, crate::diff::DiffKey>,
-    /// Visible source rows inside native DIFF panes. A click selects the exact
-    /// stack-row identity and old/new side before note actions run.
-    pub diff_source_rects: Vec<(PaneId, usize, crate::diff::DiffSide, Rect)>,
-    /// Visible saved-note cards inside native DIFF panes. A left click opens
-    /// that exact note in the inline editor.
-    pub diff_note_rects: Vec<(PaneId, String, Rect)>,
-    /// Clickable links rendered by native document previews. Rebuilt per frame.
-    pub preview_link_rects: Vec<(PaneId, String, Rect)>,
     /// Pane currently owning a mouse drag that selects an annotation range.
     pub diff_note_drag: Option<PaneId>,
     pub diff: crate::diff::DiffState,
@@ -1651,9 +1540,6 @@ pub struct App {
     pub file_prompt: Option<FilePrompt>,
     /// The path a delete-confirm modal is asking about.
     pub file_delete: Option<PathBuf>,
-    /// Compact (touch) mode is active — recomputed each frame from the width
-    /// (docs/18). Drives the single-pane layout and the `≡` switcher button.
-    pub compact: bool,
     /// The touch **switcher** overlay is open (docs/18).
     pub switcher: bool,
     /// Keyboard cursor into the switcher's tappable rows.
@@ -1665,19 +1551,6 @@ pub struct App {
     pub switcher_query: String,
     /// Which section(s) the switcher lists (docs/65).
     pub switcher_scope: SwitcherScope,
-    /// Each switcher row's target + clickable rect, set by the renderer.
-    pub switcher_rects: Vec<(SwitcherTarget, Rect)>,
-    /// The scope chips' rects (docs/65), set by the renderer for click-to-switch.
-    pub switcher_scope_rects: Vec<(SwitcherScope, Rect)>,
-    /// The mobile MENU button's rect, for tap hit-testing.
-    pub switcher_button_rect: Option<Rect>,
-    /// Previous/next pane halves of the mobile header's second row. They are
-    /// present only when the active tab contains more than one pane.
-    pub mobile_pane_prev_rect: Option<Rect>,
-    pub mobile_pane_next_rect: Option<Rect>,
-    /// The mobile navigator's explicit CLOSE button. Desktop switcher palettes
-    /// do not set this geometry.
-    pub switcher_close_rect: Option<Rect>,
     /// The global scrollback-search overlay (docs/63). `Some` => it owns input.
     pub search: Option<GlobalSearch>,
     /// Inline retained-output search bound to the exact PTY in scroll mode.
@@ -1714,11 +1587,13 @@ pub struct App {
     pub last_active_ws_shown: usize,
     /// Last mouse position, for hover affordances (the session delete ✕).
     pub hover: Option<(u16, u16)>,
-    /// Scroll offsets for context-menu popups that do not fit (see
-    /// [`MenuScroll`]), and the geometry a wheel event hit-tests against.
+    /// Scroll offsets for context-menu popups that do not fit (see [`MenuScroll`]).
     pub menu_scroll: MenuScroll,
     app_tx: Sender<AppEvent>,
-    pub last_pane_area: Rect,
+    /// Render-owned hit-test and viewport geometry for the active interactive
+    /// client. Passive client projections construct and drop their own
+    /// [`crate::ui::FrameGeometry`] without touching this field.
+    pub active_frame: crate::ui::FrameGeometry,
     /// Pixel size of one cell on the interactive display client. `0` means the
     /// host did not report it; auto-split then uses the documented 2:1 fallback.
     pub cell_width_px: u16,
@@ -1735,14 +1610,6 @@ pub struct App {
     render_display: Option<RenderDisplay>,
     /// Current foreground cell pair, shared before a worker starts its PTY.
     pub(crate) runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
-    // Hit-test geometry from the last render, for mouse clicks.
-    pub pane_rects: Vec<(PaneId, Rect)>,
-    /// Each pane's **content** rect (inside the border/title) — maps a mouse
-    /// position to a grid cell for text selection.
-    pub pane_content_rects: Vec<(PaneId, Rect)>,
-    /// Sparse OSC 8 spans from the last interactive render. Secondary clients
-    /// receive their own projection without replacing this geometry.
-    pub(crate) rendered_hyperlinks: Vec<RenderedHyperlink>,
     /// When `Some`, keyboard **scroll mode** is active on this pane: plain keys
     /// scroll its scrollback (see `handle_scroll_mode_key`) instead of reaching
     /// the agent. Entered by wheel-up or `Shift+↑`; `/` starts an inline search
@@ -1759,87 +1626,13 @@ pub struct App {
     pub sidebar_resize: Option<Side>,
     /// Sidebar whose edge seam is under the cursor, for the hover highlight.
     pub hover_sidebar: Option<Side>,
-    /// The draggable edge seam (`│` column) of each shown sidebar, set every frame
-    /// in `render`; `None` when that sidebar is hidden. Hit-tested by
-    /// `sidebar_seam_at`.
-    pub left_seam: Option<Rect>,
-    pub right_seam: Option<Rect>,
-    /// The horizontal rule between two stacked docks: `(side, index, row)`,
-    /// where `index` is the divider's position in that sidebar (the boundary
-    /// between dock `index` and `index + 1`). Rebuilt every frame like the
-    /// seams above, so a hidden sidebar leaves nothing here and its drag can
-    /// never fire.
-    pub dock_dividers: Vec<(Side, usize, u16)>,
     /// The dock divider currently being dragged, as `(side, index)`.
     pub dock_resize: Option<(Side, usize)>,
-    /// The full content area (frame minus the status bar), stored so an in-flight
-    /// sidebar drag can turn a cursor column into a width off the correct edge.
-    pub last_main_area: Rect,
-    pub tab_rects: Vec<(usize, Rect)>,
-    pub tab_close_rects: Vec<(usize, Rect)>,
-    pub ws_rects: Vec<(usize, Rect)>,
-    /// Clickable view-selector tabs in the active git tab (Commits/Flow/…).
-    pub git_section_rects: Vec<(crate::git::Section, Rect)>,
-    /// The All/Active filter toggle in the AGENTS header (`bool` = active_only).
-    pub agents_filter_rects: Vec<(bool, Rect)>,
-    /// The "blocked in other workspaces" overflow line, paired with the first
-    /// hidden blocked pane so clicking jumps to an agent the view actually hid.
-    pub agents_elsewhere_rect: Option<(PaneId, Rect)>,
-    pub agent_rects: Vec<(PaneId, Rect)>,
-    /// Armed automation placeholders in the AGENTS dock. Their stable IDs open
-    /// details on left click and an automation-safe AGENTS menu on right click
-    /// when no pane exists to receive the live-agent menu.
-    pub automation_rects: Vec<(String, Rect)>,
-    /// Resumable-session rows in the sidebar (index into `resumable`).
-    pub session_rects: Vec<(usize, Rect)>,
-    /// The ✕ delete buttons on hovered resumable rows (index into `resumable`).
-    pub new_ws_rect: Option<Rect>,
-    /// Tab-bar scroll arrows (when tabs overflow), for mouse hit-testing.
-    pub tab_prev_rect: Option<Rect>,
-    pub tab_next_rect: Option<Rect>,
-    /// The focused pane's ✕ close button, for mouse hit-testing.
-    pub pane_close_rect: Option<Rect>,
-    /// The focused pane's ⤢ zoom/restore button (docs/18): a touch-reachable
-    /// equivalent of `Ctrl+Space z`, so a split can be expanded to fullscreen on
-    /// a phone where there is no keyboard. Only shown when the pane is wide
-    /// enough to hold it beside the ✕.
-    pub pane_zoom_rect: Option<Rect>,
-    /// The left sidebar's collapse/reopen toggle button, for mouse hit-testing.
-    pub sidebar_toggle_rect: Option<Rect>,
-    /// The right sidebar's collapse/reopen toggle button (docs/29).
-    pub right_sidebar_toggle_rect: Option<Rect>,
-    /// The bottom-right status-line version, clickable to open the changelog modal.
-    pub version_rect: Option<Rect>,
-    /// Bounds of the changelog popup. Used to distinguish harmless clicks in
-    /// its content from clicks on the dimmed backdrop that dismiss it.
-    pub changelog_modal_rect: Option<Rect>,
-    /// The changelog modal's close button, for mouse hit-testing.
-    pub changelog_close_rect: Option<Rect>,
-    /// The changelog modal's "check for updates" button. `None` when the modal is
-    /// shut, and also when the title row is too narrow to hold it.
-    pub changelog_check_rect: Option<Rect>,
-    /// Clickable links on the changelog modal's **visible** rows: commit and PR
-    /// refs from the notes, plus the "read it all on luvus.dev" row at the end.
-    /// Rebuilt each frame from the rows actually on screen, so scrolling a link
-    /// out of view takes its click target with it.
-    pub changelog_link_rects: Vec<(Rect, String)>,
-    /// Copyable installer/update command rows at the top of the changelog modal.
-    /// Each hit stores the exact untruncated command written to the clipboard.
-    pub changelog_copy_rects: Vec<(Rect, String)>,
     /// Cached display rows for the changelog modal, keyed by `(body width, theme
     /// name)`. Flattening the notes into wrapped, styled rows allocates, and the
     /// modal redraws every frame — so it is built once per open and reused until
     /// the modal is resized or the theme changes under it.
     pub changelog_rows: Option<(u16, String, Vec<crate::ui::changelog::Row>)>,
-    // Settings modal hit-test geometry (populated by render when the modal is open).
-    pub settings_icon_rect: Option<Rect>,
-    pub settings_close_rect: Option<Rect>,
-    pub settings_modal_rect: Option<Rect>,
-    pub settings_tab_rects: Vec<(SettingsTab, Rect)>,
-    pub settings_ctl_rects: Vec<(usize, Rect)>,
-    /// Right-aligned remove actions for installed theme rows. Store the stable
-    /// theme ID rather than its registry index so a reload cannot retarget a click.
-    pub settings_theme_remove_rects: Vec<(String, Rect)>,
     /// Installed themes with an off-loop uninstall worker in flight. An optional
     /// `(previous theme, selection revision)` restores an automatically replaced
     /// active theme only when the user has not selected another theme meanwhile.
@@ -1847,8 +1640,6 @@ pub struct App {
     /// Pending removals waiting for configuration persistence, not worker completion.
     pub(crate) deferred_theme_uninstalls: Vec<String>,
     pub(crate) theme_selection_revision: u64,
-    /// Slider arrows in the modal: (control index, ±1 direction, rect).
-    pub settings_arrow_rects: Vec<(usize, i32, Rect)>,
     /// Installed modules (docs/13) and the ring buffer of their command logs.
     pub modules: crate::module::ModuleRegistry,
     /// Per-server credentials injected only into processes Luvus starts for each
@@ -2057,27 +1848,21 @@ impl App {
             agent_names: HashMap::new(),
             settings: None,
             commander: None,
-            commander_area: None,
             commander_height: COMMANDER_DEFAULT_HEIGHT,
             commander_resize: false,
             picker: None,
-            picker_rects: Vec::new(),
             help_open: false,
             help_scroll: 0,
-            help_scroll_max: 0,
             changelog_open: false,
             changelog_scroll: 0,
             update_available: None,
             cmd_inspect: None,
-            pane_title_rects: Vec::new(),
             worktree_prompt: None,
-            worktree_prompt_rect: None,
             worktree_open: None,
             worktree_open_generation: 0,
             picker_go_to_generation: 0,
             picker_go_to_inflight: false,
             picker_go_to_rescan: None,
-            worktree_open_rects: Vec::new(),
             tab_rename: None,
             tab_menu: None,
             ws_menu: None,
@@ -2089,8 +1874,6 @@ impl App {
             pinned_agents: std::collections::HashSet::new(),
             ws_rename: None,
             pane_rename: None,
-            modal_commit_rect: None,
-            modal_cancel_rect: None,
             worktree_repo: None,
             worktree_error: None,
             mode: Mode::Normal,
@@ -2104,9 +1887,7 @@ impl App {
             client_shell_owns_session_chrome: false,
             client_sidebar_input: false,
             client_files_visible: false,
-            client_shell_dock_rect: None,
             module_docks: std::collections::HashMap::new(),
-            module_dock_rects: Vec::new(),
             bar,
             zoomed: false,
             should_quit: false,
@@ -2128,18 +1909,11 @@ impl App {
             orch_detail_scroll: 0,
             orch_automation_preview: Vec::new(),
             orch_last_agent: 0,
-            orch_area: Rect::ZERO,
-            orch_hits: Vec::new(),
             orch_menu: None,
             orch_last_click: None,
             mission_scroll: 0,
             mission_cursor: 0,
             mission_scope: crate::mission::MissionScope::Workspace,
-            mission_scope_rects: Vec::new(),
-            mission_automation_rects: Vec::new(),
-            mission_row_rects: Vec::new(),
-            mission_refresh_rect: None,
-            mission_area: Rect::ZERO,
             mission_rows: Vec::new(),
             mission_detail: None,
             mission_answer: None,
@@ -2149,7 +1923,6 @@ impl App {
             mission_usage_attempted: HashSet::new(),
             reported_usage: std::collections::HashMap::new(),
             usage_mtimes: std::collections::HashMap::new(),
-            last_cursor: None,
             detach_requested: false,
             pending_session_switch: None,
             pending_machine_selector: false,
@@ -2158,11 +1931,6 @@ impl App {
             named_session_menu: None,
             named_session_cache: Vec::new(),
             pending_named_session_actions: HashMap::new(),
-            named_session_slot_rect: None,
-            named_session_button_rect: None,
-            named_session_menu_rect: None,
-            named_session_close_rect: None,
-            named_session_row_rects: Vec::new(),
             named_session_generation: 0,
             persist_session_now: false,
             force_redraw: false,
@@ -2234,8 +2002,6 @@ impl App {
             agents_scroll: 0,
             agents_active_only,
             agents_this_workspace,
-            workspaces_area: Rect::ZERO,
-            agents_area: Rect::ZERO,
             sidebar_focus: None,
             workspace_cursor: 0,
             agent_cursor: 0,
@@ -2255,17 +2021,6 @@ impl App {
             agent_selected: None,
             workspace_row_cache: dock_filter::RowCache::default(),
             agent_row_cache: dock_filter::RowCache::default(),
-            workspace_hit_ids: HashMap::new(),
-            session_hit_ids: HashMap::new(),
-            workspace_clear_rect: None,
-            workspace_clear_is_search: false,
-            agent_clear_rect: None,
-            agent_clear_is_search: false,
-            file_search_clear_rect: None,
-            file_filter_clear_rect: None,
-            file_clear_is_search: false,
-            diff_clear_rect: None,
-            diff_clear_is_search: false,
             // Rooted at nothing; the first detect tick re-roots it to the active
             // node (set_root is a no-op when already correct).
             file_tree: {
@@ -2278,16 +2033,7 @@ impl App {
             },
             files_focused: false,
             pending_file_tree_api: Vec::new(),
-            files_area: Rect::ZERO,
-            file_tree_rects: Vec::new(),
-            file_hit_paths: HashMap::new(),
             files_mode: crate::diff::FilesMode::Files,
-            files_mode_rects: Vec::new(),
-            diff_row_rects: Vec::new(),
-            diff_hit_keys: HashMap::new(),
-            diff_source_rects: Vec::new(),
-            diff_note_rects: Vec::new(),
-            preview_link_rects: Vec::new(),
             diff_note_drag: None,
             diff: crate::diff::DiffState::default(),
             diff_agent_picker: None,
@@ -2316,7 +2062,6 @@ impl App {
             dock_menu: None,
             file_prompt: None,
             file_delete: None,
-            compact: false,
             switcher: false,
             search: None,
             pane_search: None,
@@ -2325,69 +2070,27 @@ impl App {
             switcher_scroll: 0,
             switcher_query: String::new(),
             switcher_scope: SwitcherScope::All,
-            switcher_rects: Vec::new(),
-            switcher_scope_rects: Vec::new(),
-            switcher_button_rect: None,
-            mobile_pane_prev_rect: None,
-            mobile_pane_next_rect: None,
-            switcher_close_rect: None,
             last_active_ws_shown: 0,
             hover: None,
             menu_scroll: MenuScroll::default(),
             app_tx,
-            last_pane_area: Rect::ZERO,
+            active_frame: crate::ui::FrameGeometry::default(),
             cell_width_px: 0,
             cell_height_px: 0,
             host_draw,
             kitty_pipeline,
             host_graphics_ready: false,
             render_display: None,
-            pane_rects: Vec::new(),
-            pane_content_rects: Vec::new(),
-            rendered_hyperlinks: Vec::new(),
             scroll_pane: None,
             resize_drag: None,
             hover_divider: None,
             sidebar_resize: None,
             hover_sidebar: None,
-            left_seam: None,
-            right_seam: None,
-            dock_dividers: Vec::new(),
             dock_resize: None,
-            last_main_area: Rect::ZERO,
-            tab_rects: Vec::new(),
-            ws_rects: Vec::new(),
-            git_section_rects: Vec::new(),
-            agents_filter_rects: Vec::new(),
-            agents_elsewhere_rect: None,
-            agent_rects: Vec::new(),
-            automation_rects: Vec::new(),
-            session_rects: Vec::new(),
-            tab_close_rects: Vec::new(),
-            new_ws_rect: None,
-            tab_prev_rect: None,
-            tab_next_rect: None,
-            pane_close_rect: None,
-            pane_zoom_rect: None,
-            sidebar_toggle_rect: None,
-            right_sidebar_toggle_rect: None,
-            version_rect: None,
-            changelog_modal_rect: None,
-            changelog_close_rect: None,
-            changelog_check_rect: None,
-            changelog_link_rects: Vec::new(),
-            changelog_copy_rects: Vec::new(),
             changelog_rows: None,
-            settings_icon_rect: None,
-            settings_close_rect: None,
-            settings_modal_rect: None,
-            settings_tab_rects: Vec::new(),
-            settings_ctl_rects: Vec::new(),
-            settings_theme_remove_rects: Vec::new(),
             pending_theme_uninstalls: HashMap::new(),
             deferred_theme_uninstalls: Vec::new(),
             theme_selection_revision: 0,
-            settings_arrow_rects: Vec::new(),
             modules,
             module_tokens,
             module_logs: Vec::new(),
@@ -2955,27 +2658,21 @@ impl App {
             agent_names,
             settings: None,
             commander: None,
-            commander_area: None,
             commander_height: COMMANDER_DEFAULT_HEIGHT,
             commander_resize: false,
             picker: None,
-            picker_rects: Vec::new(),
             help_open: false,
             help_scroll: 0,
-            help_scroll_max: 0,
             changelog_open: false,
             changelog_scroll: 0,
             update_available: None,
             cmd_inspect: None,
-            pane_title_rects: Vec::new(),
             worktree_prompt: None,
-            worktree_prompt_rect: None,
             worktree_open: None,
             worktree_open_generation: 0,
             picker_go_to_generation: 0,
             picker_go_to_inflight: false,
             picker_go_to_rescan: None,
-            worktree_open_rects: Vec::new(),
             tab_rename: None,
             tab_menu: None,
             ws_menu: None,
@@ -2987,8 +2684,6 @@ impl App {
             pinned_agents: std::collections::HashSet::new(),
             ws_rename: None,
             pane_rename: None,
-            modal_commit_rect: None,
-            modal_cancel_rect: None,
             worktree_repo: None,
             worktree_error: None,
             mode: Mode::Normal,
@@ -3002,9 +2697,7 @@ impl App {
             client_shell_owns_session_chrome: false,
             client_sidebar_input: false,
             client_files_visible: false,
-            client_shell_dock_rect: None,
             module_docks: std::collections::HashMap::new(),
-            module_dock_rects: Vec::new(),
             bar,
             zoomed: false,
             should_quit: false,
@@ -3026,18 +2719,11 @@ impl App {
             orch_detail_scroll: 0,
             orch_automation_preview: Vec::new(),
             orch_last_agent: 0,
-            orch_area: Rect::ZERO,
-            orch_hits: Vec::new(),
             orch_menu: None,
             orch_last_click: None,
             mission_scroll: 0,
             mission_cursor: 0,
             mission_scope: crate::mission::MissionScope::Workspace,
-            mission_scope_rects: Vec::new(),
-            mission_automation_rects: Vec::new(),
-            mission_row_rects: Vec::new(),
-            mission_refresh_rect: None,
-            mission_area: Rect::ZERO,
             mission_rows: Vec::new(),
             mission_detail: None,
             mission_answer: None,
@@ -3047,7 +2733,6 @@ impl App {
             mission_usage_attempted: HashSet::new(),
             reported_usage: std::collections::HashMap::new(),
             usage_mtimes: std::collections::HashMap::new(),
-            last_cursor: None,
             detach_requested: false,
             pending_session_switch: None,
             pending_machine_selector: false,
@@ -3056,11 +2741,6 @@ impl App {
             named_session_menu: None,
             named_session_cache: Vec::new(),
             pending_named_session_actions: HashMap::new(),
-            named_session_slot_rect: None,
-            named_session_button_rect: None,
-            named_session_menu_rect: None,
-            named_session_close_rect: None,
-            named_session_row_rects: Vec::new(),
             named_session_generation: 0,
             persist_session_now: scrub_snapshot,
             force_redraw: false,
@@ -3132,8 +2812,6 @@ impl App {
             agents_scroll: 0,
             agents_active_only,
             agents_this_workspace,
-            workspaces_area: Rect::ZERO,
-            agents_area: Rect::ZERO,
             sidebar_focus: None,
             workspace_cursor: 0,
             agent_cursor: 0,
@@ -3153,17 +2831,6 @@ impl App {
             agent_selected: None,
             workspace_row_cache: dock_filter::RowCache::default(),
             agent_row_cache: dock_filter::RowCache::default(),
-            workspace_hit_ids: HashMap::new(),
-            session_hit_ids: HashMap::new(),
-            workspace_clear_rect: None,
-            workspace_clear_is_search: false,
-            agent_clear_rect: None,
-            agent_clear_is_search: false,
-            file_search_clear_rect: None,
-            file_filter_clear_rect: None,
-            file_clear_is_search: false,
-            diff_clear_rect: None,
-            diff_clear_is_search: false,
             // Rooted at nothing; the first detect tick re-roots it to the active
             // node (set_root is a no-op when already correct).
             file_tree: {
@@ -3176,16 +2843,7 @@ impl App {
             },
             files_focused: false,
             pending_file_tree_api: Vec::new(),
-            files_area: Rect::ZERO,
-            file_tree_rects: Vec::new(),
-            file_hit_paths: HashMap::new(),
             files_mode: crate::diff::FilesMode::Files,
-            files_mode_rects: Vec::new(),
-            diff_row_rects: Vec::new(),
-            diff_hit_keys: HashMap::new(),
-            diff_source_rects: Vec::new(),
-            diff_note_rects: Vec::new(),
-            preview_link_rects: Vec::new(),
             diff_note_drag: None,
             diff: crate::diff::DiffState::default(),
             diff_agent_picker: None,
@@ -3214,7 +2872,6 @@ impl App {
             dock_menu: None,
             file_prompt: None,
             file_delete: None,
-            compact: false,
             switcher: false,
             search: None,
             pane_search: None,
@@ -3223,69 +2880,27 @@ impl App {
             switcher_scroll: 0,
             switcher_query: String::new(),
             switcher_scope: SwitcherScope::All,
-            switcher_rects: Vec::new(),
-            switcher_scope_rects: Vec::new(),
-            switcher_button_rect: None,
-            mobile_pane_prev_rect: None,
-            mobile_pane_next_rect: None,
-            switcher_close_rect: None,
             last_active_ws_shown: 0,
             hover: None,
             menu_scroll: MenuScroll::default(),
             app_tx,
-            last_pane_area: Rect::ZERO,
+            active_frame: crate::ui::FrameGeometry::default(),
             cell_width_px: 0,
             cell_height_px: 0,
             host_draw,
             kitty_pipeline,
             host_graphics_ready: false,
             render_display: None,
-            pane_rects: Vec::new(),
-            pane_content_rects: Vec::new(),
-            rendered_hyperlinks: Vec::new(),
             scroll_pane: None,
             resize_drag: None,
             hover_divider: None,
             sidebar_resize: None,
             hover_sidebar: None,
-            left_seam: None,
-            right_seam: None,
-            dock_dividers: Vec::new(),
             dock_resize: None,
-            last_main_area: Rect::ZERO,
-            tab_rects: Vec::new(),
-            ws_rects: Vec::new(),
-            git_section_rects: Vec::new(),
-            agents_filter_rects: Vec::new(),
-            agents_elsewhere_rect: None,
-            agent_rects: Vec::new(),
-            automation_rects: Vec::new(),
-            session_rects: Vec::new(),
-            tab_close_rects: Vec::new(),
-            new_ws_rect: None,
-            tab_prev_rect: None,
-            tab_next_rect: None,
-            pane_close_rect: None,
-            pane_zoom_rect: None,
-            sidebar_toggle_rect: None,
-            right_sidebar_toggle_rect: None,
-            version_rect: None,
-            changelog_modal_rect: None,
-            changelog_close_rect: None,
-            changelog_check_rect: None,
-            changelog_link_rects: Vec::new(),
-            changelog_copy_rects: Vec::new(),
             changelog_rows: None,
-            settings_icon_rect: None,
-            settings_close_rect: None,
-            settings_modal_rect: None,
-            settings_tab_rects: Vec::new(),
-            settings_ctl_rects: Vec::new(),
-            settings_theme_remove_rects: Vec::new(),
             pending_theme_uninstalls: HashMap::new(),
             deferred_theme_uninstalls: Vec::new(),
             theme_selection_revision: 0,
-            settings_arrow_rects: Vec::new(),
             modules,
             module_tokens,
             module_logs: Vec::new(),
