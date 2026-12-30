@@ -109,3 +109,29 @@ async fn a_rejected_token_brings_a_new_helper() {
     .expect("the supervisor never replaced the helper");
     assert_eq!(restored, "restored");
 }
+
+/// A helper revokes its token when asked to stop, so it gets the time to.
+#[cfg(unix)]
+#[test]
+fn a_helper_is_asked_to_stop_before_it_is_killed() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let stop = |on_term: &str| {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                &format!("trap '{on_term}' TERM; echo; while :; do sleep 0.05; done"),
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The trap is set once the shell has printed its line.
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut String::new())
+            .unwrap();
+        terminate(&mut child);
+        child.wait().unwrap()
+    };
+    assert_eq!(stop("exit 7").code(), Some(7));
+    assert_eq!(stop("").signal(), Some(libc::SIGKILL));
+}
