@@ -39,6 +39,19 @@ pub(crate) const BACKGROUND_OPTIONS: [&str; 9] = [
     "log.showSignature=false",
 ];
 
+/// Variables that make Git use another repository than the working folder.
+/// Test fixtures remove them, so a test run from a Git hook (which exports
+/// `GIT_DIR`) never writes to that repository.
+#[cfg(test)]
+pub(crate) const REPOSITORY_ENV: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 /// A `git` command with [`BACKGROUND_OPTIONS`] already set.
 pub(crate) fn background() -> Command {
     let mut command = Command::new("git");
@@ -81,14 +94,7 @@ mod tests {
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        ] {
+        for name in super::REPOSITORY_ENV {
             command.env_remove(name);
         }
         command

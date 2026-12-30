@@ -18,7 +18,19 @@ fn git() -> Command {
 
 /// Run `git <args>` in `cwd`, returning stdout (trimmed of a trailing newline).
 fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::platform::no_window(git().args(args).current_dir(cwd))
+    output(git().args(args).current_dir(cwd))
+}
+
+/// Git whose error text is compared against: untranslated, whatever the
+/// user's language (`LANGUAGE` is ignored under the C locale).
+fn untranslated_git() -> Command {
+    let mut command = git();
+    command.env("LC_ALL", "C").env_remove("LANGUAGE");
+    command
+}
+
+fn output(command: &mut Command) -> Result<String, String> {
+    let out = crate::platform::no_window(command)
         .output()
         .map_err(|e| format!("git not found: {e}"))?;
     if !out.status.success() {
@@ -33,13 +45,10 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
 /// when it is named. So after that refusal, and only then, the folder is named
 /// with `--git-dir`. Discovery elsewhere keeps refusing bare folders.
 fn run_repo(repo: &Path, args: &[&str]) -> Result<String, String> {
-    match run(repo, args) {
+    match output(untranslated_git().args(args).current_dir(repo)) {
         Err(error) if error.contains("cannot use bare repository") => {
             let git_dir = format!("--git-dir={}", repo.display());
-            let named: Vec<&str> = std::iter::once(git_dir.as_str())
-                .chain(args.iter().copied())
-                .collect();
-            run(repo, &named)
+            output(git().arg(git_dir).args(args).current_dir(repo))
         }
         result => result,
     }
@@ -72,8 +81,9 @@ pub enum RepoCheck {
 /// collapses "ran, exited non-zero" (the ordinary not-a-repo case) and "could
 /// not run at all" (the actual problem) into the same `Err`.
 pub fn repo_check(cwd: &Path) -> RepoCheck {
+    // The failure is told apart by Git's message, so it must be untranslated.
     match crate::platform::no_window(
-        git()
+        untranslated_git()
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(cwd),
     )
@@ -708,24 +718,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    /// Plain Git for a test fixture: no global or system config, and never a
+    /// repository chosen by the environment.
+    fn fixture_git(dir: &std::path::Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for name in crate::git::command::REPOSITORY_ENV {
+            command.env_remove(name);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Luvus's own Git calls inherit the environment. When it names another
+    /// repository, a test of those calls would act on that repository instead.
+    fn repository_chosen_by_environment() -> bool {
+        let chosen = crate::git::command::REPOSITORY_ENV
+            .iter()
+            .any(|name| std::env::var_os(name).is_some());
+        if chosen {
+            eprintln!("skipped: a GIT_DIR-style variable is set");
+        }
+        chosen
+    }
+
     /// A bare repository is not a work tree. Background Git refuses to open
     /// it, and that must stay a quiet `NotRepo`, so the git tab can still use
     /// a linked checkout the pane moved into.
     #[test]
     fn repo_check_treats_a_bare_repository_as_not_a_repo() {
         use super::{repo_check, RepoCheck};
+        if repository_chosen_by_environment() {
+            return;
+        }
 
-        let dir = std::env::temp_dir().join(format!("luvus-rc-bare-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::process::Command::new("git")
-            .args(["init", "-q", "--bare", dir.to_str().unwrap()])
-            .env_remove("GIT_DIR")
-            .output()
-            .unwrap();
+        let root = std::env::temp_dir().join(format!("luvus-rc-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        fixture_git(&root, &["init", "-q", "--bare", "repo.git"]);
 
-        assert!(matches!(repo_check(&dir), RepoCheck::NotRepo));
+        assert!(matches!(
+            repo_check(&root.join("repo.git")),
+            RepoCheck::NotRepo
+        ));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A worktree whose main repository is bare (the `.git` → `.bare` layout)
@@ -734,33 +779,18 @@ mod tests {
     #[test]
     fn worktrees_of_a_bare_main_repository_can_be_removed() {
         use super::{repo_worktrees, worktree_remove, worktrees};
+        if repository_chosen_by_environment() {
+            return;
+        }
 
         let root = std::env::temp_dir().join(format!("luvus-wt-bare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let git = |dir: &std::path::Path, args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&root, &["init", "-q", "--bare", ".bare"]);
-        std::fs::write(root.join(".git"), "gitdir: ./.bare\n").unwrap();
-        git(&root, &["worktree", "add", "-q", "-b", "main", "main"]);
-        let main = root.join("main");
-        git(
-            &main,
+        // Start from a commit: Git before 2.42 cannot add a worktree to a
+        // repository whose HEAD has none.
+        fixture_git(&root, &["init", "-q", "--initial-branch=main", "source"]);
+        fixture_git(
+            &root.join("source"),
             &[
                 "-c",
                 "user.email=t@t",
@@ -773,8 +803,11 @@ mod tests {
                 "i",
             ],
         );
-        git(
-            &main,
+        fixture_git(&root, &["clone", "-q", "--bare", "source", ".bare"]);
+        std::fs::write(root.join(".git"), "gitdir: ./.bare\n").unwrap();
+        fixture_git(&root, &["worktree", "add", "-q", "main", "main"]);
+        fixture_git(
+            &root.join("main"),
             &["worktree", "add", "-q", "-b", "feature", "../feature"],
         );
         let feature = root.join("feature");
