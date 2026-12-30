@@ -1352,6 +1352,7 @@ mod tests {
             for generation in ["before", "after"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
+                crate::web::uhp::tests::prove_identity(&mut stream).await;
                 let line = read_line(&mut stream, MAX_UPSTREAM_LINE).await.unwrap();
                 let asked: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(asked["method"], "uhp.capabilities");

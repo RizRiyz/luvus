@@ -94,10 +94,18 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Where the helper listens, and what to exchange with it.
+#[derive(Clone)]
+struct Helper {
+    port: u16,
+    /// Proves that the listener is the helper. See [`crate::uhp::identity`].
+    secret: String,
+    token: String,
+}
+
 struct Inner {
     child: Child,
-    port: u16,
-    token: String,
+    helper: Helper,
     authority: Authority,
     allowed: HashSet<String>,
     session: String,
@@ -191,15 +199,13 @@ impl UhpAccess {
         start: impl FnOnce(String, bool, &AtomicBool) -> Result<Inner, UhpError> + Send + 'static,
     ) -> Result<(), UhpError> {
         let _switch = self.switching.lock().await;
-        let (session, control, port, token, running) = {
+        let (session, control, helper, running) = {
             let mut inner = self.inner.lock().expect("web UHP state poisoned");
             let running = matches!(inner.child.try_wait(), Ok(None));
-            let token = inner.token.clone();
             (
                 inner.session.clone(),
                 inner.control,
-                inner.port,
-                token,
+                inner.helper.clone(),
                 running,
             )
         };
@@ -208,8 +214,7 @@ impl UhpAccess {
         let next = tokio::task::spawn_blocking(move || {
             let healthy = running
                 && sync_request(
-                    port,
-                    &token,
+                    &helper,
                     "native-web-health",
                     "uhp.capabilities",
                     json!({}),
@@ -268,19 +273,7 @@ impl UhpAccess {
     }
 
     pub async fn request(&self, method: &str, params: Value, id: &str) -> Result<Value, UhpError> {
-        let (port, token) = self.endpoint();
-        let mut stream = timeout(
-            CONNECT_TIMEOUT,
-            AsyncTcpStream::connect(("127.0.0.1", port)),
-        )
-        .await
-        .map_err(|_| UhpError::unavailable("upstream connection timed out"))?
-        .map_err(|error| UhpError::unavailable(error.to_string()))?;
-        let frame = json!({"id": id, "method": method, "params": params, "auth": token});
-        stream
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .map_err(|error| UhpError::unavailable(error.to_string()))?;
+        let mut stream = self.send(method, params, id).await?;
         stream
             .shutdown()
             .await
@@ -305,15 +298,23 @@ impl UhpAccess {
         params: Value,
         id: &str,
     ) -> Result<AsyncTcpStream, UhpError> {
-        let (port, token) = self.endpoint();
-        let mut stream = timeout(
-            CONNECT_TIMEOUT,
-            AsyncTcpStream::connect(("127.0.0.1", port)),
-        )
-        .await
-        .map_err(|_| UhpError::unavailable("upstream connection timed out"))?
-        .map_err(|error| UhpError::unavailable(error.to_string()))?;
-        let frame = json!({"id": id, "method": method, "params": params, "auth": token});
+        self.send(method, params, id).await
+    }
+
+    /// Send one request to the helper, once it has proven that it is the
+    /// helper. A dead helper's port can already belong to someone else.
+    async fn send(
+        &self,
+        method: &str,
+        params: Value,
+        id: &str,
+    ) -> Result<AsyncTcpStream, UhpError> {
+        let helper = self.helper();
+        let mut stream = timeout(CONNECT_TIMEOUT, connect(&helper))
+            .await
+            .map_err(|_| UhpError::unavailable("upstream connection timed out"))?
+            .inspect_err(|_| self.lost.notify_one())?;
+        let frame = json!({"id": id, "method": method, "params": params, "auth": helper.token});
         stream
             .write_all(format!("{frame}\n").as_bytes())
             .await
@@ -405,9 +406,12 @@ impl UhpAccess {
         tokio::task::spawn_blocking(move || drop(old));
     }
 
-    fn endpoint(&self) -> (u16, String) {
-        let inner = self.inner.lock().expect("web UHP state poisoned");
-        (inner.port, inner.token.clone())
+    fn helper(&self) -> Helper {
+        self.inner
+            .lock()
+            .expect("web UHP state poisoned")
+            .helper
+            .clone()
     }
 }
 
@@ -431,6 +435,7 @@ fn start_child(session: String, control: bool, stop: &AtomicBool) -> Result<Inne
             EXECUTABLE.get_or_init(|| path)
         }
     };
+    let secret = random_id()?;
     let mut command = Command::new(executable);
     command
         .args(["--session", &session, "uhp", "access"])
@@ -438,7 +443,7 @@ fn start_child(session: String, control: bool, stop: &AtomicBool) -> Result<Inne
         .arg("--no-expiry")
         .env_remove("LUVUS_SOCKET_PATH")
         .env_remove("LUVUS_SESSION")
-        .env(crate::uhp::STOP_WITH_STDIN_ENV, "1")
+        .env(crate::uhp::LAUNCHER_STDIN_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -460,6 +465,10 @@ fn start_child(session: String, control: bool, stop: &AtomicBool) -> Result<Inne
             .map_err(|error| error.to_string());
         let _ = sender.send(result);
     });
+    // A helper that exits before reading this reports it through its stdout.
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(format!("{secret}\n").as_bytes());
+    }
     let deadline = Instant::now() + DESCRIPTOR_TIMEOUT;
     let answer = loop {
         match receiver.recv_timeout(STOP_POLL) {
@@ -482,14 +491,19 @@ fn start_child(session: String, control: bool, stop: &AtomicBool) -> Result<Inne
             return Err(UhpError::unavailable("UHP access startup timed out"));
         }
     };
+    let mut helper = Helper {
+        port: 0,
+        secret,
+        token: String::new(),
+    };
     let setup = (|| {
         let descriptor: Descriptor = serde_json::from_str(line.trim_end())
             .map_err(|_| UhpError::unavailable("invalid UHP access descriptor"))?;
         validate_descriptor(&descriptor)?;
-        let token = pair(&descriptor, stop)?;
+        helper.port = descriptor.endpoint.port;
+        helper.token = pair(&helper, &descriptor.pairing.code, stop)?;
         let capabilities = sync_request(
-            descriptor.endpoint.port,
-            &token,
+            &helper,
             "native-web-capabilities",
             "uhp.capabilities",
             json!({}),
@@ -506,13 +520,12 @@ fn start_child(session: String, control: bool, stop: &AtomicBool) -> Result<Inne
                 })
             })
             .collect::<Result<HashSet<_>, _>>()?;
-        Ok::<_, UhpError>((descriptor, token, allowed))
+        Ok::<_, UhpError>((descriptor, allowed))
     })();
     match setup {
-        Ok((descriptor, token, allowed)) => Ok(Inner {
+        Ok((descriptor, allowed)) => Ok(Inner {
             child,
-            port: descriptor.endpoint.port,
-            token,
+            helper,
             authority: descriptor.authority,
             allowed,
             session,
@@ -541,14 +554,10 @@ fn validate_descriptor(descriptor: &Descriptor) -> Result<(), UhpError> {
     Ok(())
 }
 
-fn pair(descriptor: &Descriptor, stop: &AtomicBool) -> Result<String, UhpError> {
-    let mut stream = connect_sync(descriptor.endpoint.port)?;
-    writeln!(
-        stream,
-        "{}",
-        json!({"type": "pair", "code": descriptor.pairing.code})
-    )
-    .map_err(|error| UhpError::unavailable(error.to_string()))?;
+fn pair(helper: &Helper, code: &str, stop: &AtomicBool) -> Result<String, UhpError> {
+    let mut stream = connect_sync(helper, stop)?;
+    writeln!(stream, "{}", json!({"type": "pair", "code": code}))
+        .map_err(|error| UhpError::unavailable(error.to_string()))?;
     let _ = stream.shutdown(Shutdown::Write);
     let line = read_sync_line(&mut stream, stop)?;
     let frame: Value = serde_json::from_str(&line)
@@ -564,27 +573,62 @@ fn pair(descriptor: &Descriptor, stop: &AtomicBool) -> Result<String, UhpError> 
 }
 
 fn sync_request(
-    port: u16,
-    token: &str,
+    helper: &Helper,
     id: &str,
     method: &str,
     params: Value,
     stop: &AtomicBool,
 ) -> Result<Value, UhpError> {
-    let mut stream = connect_sync(port)?;
+    let mut stream = connect_sync(helper, stop)?;
     writeln!(
         stream,
         "{}",
-        json!({"id": id, "method": method, "params": params, "auth": token})
+        json!({"id": id, "method": method, "params": params, "auth": helper.token})
     )
     .map_err(|error| UhpError::unavailable(error.to_string()))?;
     let _ = stream.shutdown(Shutdown::Write);
     response_result(&read_sync_line(&mut stream, stop)?, id)
 }
 
-fn connect_sync(port: u16) -> Result<TcpStream, UhpError> {
-    let address = (std::net::Ipv4Addr::LOCALHOST, port).into();
-    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+fn random_id() -> Result<String, UhpError> {
+    crate::terminal::backend::random_id().map_err(UhpError::unavailable)
+}
+
+/// Whether `line` is the helper's own answer to `nonce`.
+fn check_identity(helper: &Helper, nonce: &str, line: &str) -> Result<(), UhpError> {
+    let expected = crate::uhp::identity::answer(&helper.secret, nonce);
+    if serde_json::from_str::<Value>(line).is_ok_and(|answer| answer == expected) {
+        return Ok(());
+    }
+    Err(UhpError::unavailable("UHP access helper is gone"))
+}
+
+/// Connect to the helper, and to nobody else that listens on its port.
+async fn connect(helper: &Helper) -> Result<AsyncTcpStream, UhpError> {
+    let nonce = random_id()?;
+    let exchange = async {
+        let mut stream = AsyncTcpStream::connect(("127.0.0.1", helper.port)).await?;
+        let challenge = crate::uhp::identity::challenge(&nonce);
+        stream
+            .write_all(format!("{challenge}\n").as_bytes())
+            .await?;
+        // The helper sends nothing more until it is asked, so the reader holds
+        // no bytes that would be lost with it.
+        let mut reader = tokio::io::BufReader::new(stream);
+        let line = read_line(&mut reader, MAX_LINE_BYTES).await?;
+        std::io::Result::Ok((reader.into_inner(), line))
+    };
+    let (stream, line) = exchange
+        .await
+        .map_err(|error| UhpError::unavailable(error.to_string()))?;
+    check_identity(helper, &nonce, &line)?;
+    Ok(stream)
+}
+
+/// [`connect`] for blocking callers.
+fn connect_sync(helper: &Helper, stop: &AtomicBool) -> Result<TcpStream, UhpError> {
+    let address = (std::net::Ipv4Addr::LOCALHOST, helper.port).into();
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|error| UhpError::unavailable(error.to_string()))?;
     stream
         .set_read_timeout(Some(STOP_POLL))
@@ -592,6 +636,11 @@ fn connect_sync(port: u16) -> Result<TcpStream, UhpError> {
     stream
         .set_write_timeout(Some(CONNECT_TIMEOUT))
         .map_err(|error| UhpError::unavailable(error.to_string()))?;
+    let nonce = random_id()?;
+    writeln!(stream, "{}", crate::uhp::identity::challenge(&nonce))
+        .map_err(|error| UhpError::unavailable(error.to_string()))?;
+    let line = read_sync_line(&mut stream, stop)?;
+    check_identity(helper, &nonce, &line)?;
     Ok(stream)
 }
 
@@ -710,4 +759,4 @@ pub(super) fn is_streaming(method: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

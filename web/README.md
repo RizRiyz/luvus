@@ -197,3 +197,7 @@ rate limits, bounded pending work, and outbound backpressure. If its child UHP
 access process exits, or the Luvus server restarts and forgets the child's
 delegated token, the native bridge starts a new child with backoff; paired
 browsers stay paired and reconnect on their own.
+
+Before the native bridge sends its child anything, the child proves on that
+connection that it knows a secret shared over a private pipe. A program that
+takes over the port of a child that died therefore learns nothing.

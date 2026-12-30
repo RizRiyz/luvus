@@ -1,6 +1,7 @@
 use super::*;
 
 const STAND_IN: &str = "LUVUS_TEST_UHP_HELPER";
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
 /// Not a check: the process that stands in for a running `uhp access` helper.
 /// It exits with 7 once its stdin closes, or ignores that for a minute.
@@ -14,6 +15,28 @@ fn stand_in_helper() {
         Ok(_) => std::thread::sleep(Duration::from_secs(60)),
         Err(_) => {}
     }
+}
+
+fn helper(port: u16, token: &str) -> Helper {
+    Helper {
+        port,
+        secret: SECRET.to_string(),
+        token: token.to_string(),
+    }
+}
+
+/// The start of every connection, as a real helper answers it.
+pub(in crate::web) async fn prove_identity(stream: &mut tokio::io::BufReader<AsyncTcpStream>) {
+    let line = read_line(stream, MAX_LINE_BYTES).await.unwrap();
+    let proof = proof_for(&line);
+    let written = stream.get_mut().write_all(proof.as_bytes()).await;
+    written.unwrap();
+}
+
+fn proof_for(challenge: &str) -> String {
+    let challenge: Value = serde_json::from_str(challenge).unwrap();
+    let nonce = challenge["nonce"].as_str().unwrap();
+    format!("{}\n", crate::uhp::identity::answer(SECRET, nonce))
 }
 
 fn spawn_stand_in(behavior: &str) -> Child {
@@ -30,8 +53,7 @@ impl Inner {
     fn stand_in(port: u16, token: &str, allowed: &[&str]) -> Self {
         Self {
             child: spawn_stand_in("obedient"),
-            port,
-            token: token.to_string(),
+            helper: helper(port, token),
             authority: Authority {
                 mode: "read_only".to_string(),
                 scopes: vec!["read".to_string()],
@@ -81,6 +103,7 @@ async fn a_rejected_token_brings_a_new_helper() {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = tokio::io::BufReader::new(stream);
+            prove_identity(&mut stream).await;
             let line = read_line(&mut stream, MAX_LINE_BYTES).await.unwrap();
             let asked: Value = serde_json::from_str(&line).unwrap();
             let answer = if asked["auth"] == "new" {
@@ -164,13 +187,75 @@ fn an_answer_that_arrives_in_pieces_is_read_whole() {
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let mut stream = listener.accept().unwrap().0;
+        let mut challenge = String::new();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        reader.read_line(&mut challenge).unwrap();
+        stream.write_all(proof_for(&challenge).as_bytes()).unwrap();
+        reader.read_line(&mut String::new()).unwrap();
         for piece in ["{\"id\":\"a\",", "\"result\":\"wh", "ole\"}\n"] {
             stream.write_all(piece.as_bytes()).unwrap();
             std::thread::sleep(STOP_POLL * 2);
         }
     });
     let wanted = AtomicBool::new(false);
-    let answer = sync_request(port, "token", "a", "ping", json!({}), &wanted);
+    let answer = sync_request(&helper(port, "token"), "a", "ping", json!({}), &wanted);
     assert_eq!(answer.unwrap(), "whole");
     server.join().unwrap();
+}
+
+/// Once a helper is gone, any user of the machine can listen on its port. That
+/// program must learn nothing, whatever it answers, and never be believed.
+#[tokio::test]
+async fn a_program_that_took_over_the_port_learns_nothing() {
+    const METHOD: &str = "uhp.capabilities";
+    let guesses = [
+        json!({"type": "proof", "proof": "0".repeat(64)}).to_string(),
+        json!({"id": "a", "result": "fake"}).to_string(),
+        json!({"type": "paired", "token": "fake"}).to_string(),
+        String::new(),
+    ];
+    for guess in guesses {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let impostor = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                heard.push(read_line(&mut stream, MAX_LINE_BYTES).await.unwrap());
+                let answer = format!("{guess}\n");
+                let _ = stream.get_mut().write_all(answer.as_bytes()).await;
+                // Whatever else arrives before the bridge hangs up.
+                heard.extend(read_line(&mut stream, MAX_LINE_BYTES).await);
+            }
+            heard
+        });
+        let access = UhpAccess::connected_to(port, &[METHOD]);
+        let private = || json!({"text": "private"});
+
+        let request = access.request(METHOD, private(), "a").await;
+        assert_eq!(request.unwrap_err().code, "unavailable");
+        let stream = access.open_stream(METHOD, private(), "a").await;
+        assert_eq!(stream.unwrap_err().code, "unavailable");
+        let blocking = tokio::task::spawn_blocking(move || {
+            let helper = helper(port, "old");
+            let wanted = AtomicBool::new(false);
+            let asked = sync_request(&helper, "a", METHOD, private(), &wanted);
+            (
+                asked.is_err(),
+                pair(&helper, "one-use-code", &wanted).is_err(),
+            )
+        });
+        assert_eq!(blocking.await.unwrap(), (true, true));
+
+        let heard = impostor.await.unwrap();
+        assert_eq!(heard.len(), 4, "only the challenges: {heard:?}");
+        for line in heard {
+            let challenge: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(challenge["type"], "prove");
+            assert_eq!(challenge.as_object().unwrap().len(), 2);
+        }
+    }
 }
