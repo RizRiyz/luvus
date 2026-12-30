@@ -103,15 +103,17 @@ impl App {
     /// scan it schedules stay on worker threads. Returns whether it re-rooted,
     /// so the caller repaints the dock's loading state right away.
     pub(crate) fn follow_active_file_root(&mut self) -> bool {
-        let shown = self.files_or_diff_visible();
+        let shown = self.git_status_on_screen();
         if shown != self.git_status_shown {
             self.git_status_shown = shown;
             if !shown {
-                // Nothing shows the Git status: stop watching for it.
+                // Nothing shows the Git status, or no client is attached:
+                // stop watching for it.
                 self.repo_watch = None;
                 return false;
             }
-            // Shown again after a stretch with no checks: read now.
+            // Shown again, or a client attached, after a stretch with no
+            // checks: read now.
             self.ensure_file_tree();
             return true;
         }
@@ -1422,6 +1424,13 @@ impl App {
     /// Whether anything shows the shared FILES/DIFF Git status.
     pub(super) fn files_or_diff_visible(&self) -> bool {
         self.files_dock_visible() || self.diff_view_visible()
+    }
+
+    /// Whether an attached client can show the Git status. A server with no
+    /// client keeps its layout, so FILES or DIFF can still count as visible
+    /// there, but nobody sees a scan's result.
+    pub(super) fn git_status_on_screen(&self) -> bool {
+        self.runtime_clients_attached && self.files_or_diff_visible()
     }
 
     /// After a create/rename/delete: re-read the tree, reveal the path, re-tint.

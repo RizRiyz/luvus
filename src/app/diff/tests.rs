@@ -3089,6 +3089,7 @@ fn app_with_watch(
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut app = App::new(120, 40, tx).unwrap();
     app.client_files_visible = true;
+    app.runtime_clients_attached = true;
     install_snapshot(&mut app);
     let root = app.ws().cwd.clone();
     app.diff.status_root = Some(root.clone());
@@ -3292,6 +3293,45 @@ fn a_files_dock_in_a_hidden_sidebar_counts_as_hidden() {
         !app.files_or_diff_visible(),
         "mounted in a hidden sidebar is not on screen"
     );
+}
+
+#[test]
+fn a_detached_server_stops_the_watch_and_attaching_reads_the_status() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-detached",
+        crate::diff::watch::WatchStatus::Active,
+        true,
+    );
+    app.git_status_shown = true;
+    // DIFF stays in the layout, but no client can show it.
+    app.runtime_clients_attached = false;
+    assert!(app.files_or_diff_visible());
+    let generation = app.diff.status_generation;
+    app.follow_active_file_root();
+    assert!(app.repo_watch.is_none(), "no client shows the status");
+    assert_eq!(app.diff.status_generation, generation, "and nothing scans");
+
+    app.runtime_clients_attached = true;
+    assert!(app.follow_active_file_root(), "the dock repaints");
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "the status is read as soon as a client attaches"
+    );
+}
+
+#[test]
+fn a_change_reported_after_the_last_client_detached_stops_the_watch() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-detached-change",
+        crate::diff::watch::WatchStatus::Active,
+        true,
+    );
+    app.runtime_clients_attached = false;
+    let generation = app.diff.status_generation;
+    app.on_repo_changed();
+    assert!(app.repo_watch.is_none());
+    assert_eq!(app.diff.status_generation, generation, "no scan for nobody");
 }
 
 #[test]

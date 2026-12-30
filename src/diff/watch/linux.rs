@@ -177,8 +177,11 @@ impl Inotify {
                 continue;
             }
             self.add_watch(&dir)?;
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if gone(&error) => continue,
+                // Its folders could not be listed, so they would go unseen.
+                Err(_) => return Err(Halt::Failed),
             };
             for entry in entries.flatten() {
                 // `file_type` does not follow links, so a link to a folder
@@ -201,10 +204,15 @@ impl Inotify {
         // SAFETY: `path` is NUL-terminated and outlives the call.
         let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), WATCH_MASK) };
         if wd < 0 {
-            return match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ENOSPC) | Some(libc::ENOMEM) => Err(Halt::Failed),
-                // A folder that vanished or cannot be read is skipped.
-                _ => Ok(()),
+            let error = std::io::Error::last_os_error();
+            return if gone(&error) {
+                // It vanished since it was listed.
+                Ok(())
+            } else {
+                // Out of watches or memory, or a folder that exists but cannot
+                // be watched, such as one without read permission. Changes
+                // inside it would go unseen, so timed scans take over.
+                Err(Halt::Failed)
             };
         }
         // The same folder seen again (after a move) keeps its watch number.
@@ -320,6 +328,15 @@ impl Inotify {
                 .as_ref()
                 .is_some_and(|path| self.spec.touches_index(path))
         });
+        // Drop the watches of folders that moved away before adding any, so
+        // two folders that swap places in one batch both stay watched.
+        for event in &events {
+            if event.mask & libc::IN_ISDIR != 0 && event.mask & libc::IN_MOVED_FROM != 0 {
+                if let Some(path) = &event.path {
+                    self.remove_tree(path);
+                }
+            }
+        }
         // Ask Git about new folders first, so a first `target/` is skipped
         // before any watch is added inside it.
         let reopened = shared.prepare_batch(&self.spec, &new_folders, index_changed);
@@ -351,9 +368,6 @@ impl Inotify {
             let Some(path) = event.path else {
                 continue;
             };
-            if event.mask & libc::IN_ISDIR != 0 && event.mask & libc::IN_MOVED_FROM != 0 {
-                self.remove_tree(&path);
-            }
             if event.mask & libc::IN_ISDIR != 0 && event.mask & appeared != 0 {
                 self.add_tree(&path, shared, stop)?;
             }
@@ -361,6 +375,14 @@ impl Inotify {
         }
         Ok(())
     }
+}
+
+/// Whether a failed call means the folder is no longer there.
+fn gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT) | Some(libc::ENOTDIR)
+    )
 }
 
 /// Whether the app dropped the watch: its pipe end was closed.

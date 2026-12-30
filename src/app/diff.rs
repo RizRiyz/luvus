@@ -387,7 +387,7 @@ impl App {
             .diff
             .snapshot
             .as_ref()
-            .filter(|_| self.files_or_diff_visible())
+            .filter(|_| self.git_status_on_screen())
             .map(|snapshot| snapshot.repo_root.clone());
         let keep = match (self.repo_watch.as_ref(), wanted.as_ref()) {
             (Some(watch), Some(root)) => {
@@ -435,8 +435,9 @@ impl App {
         {
             return false;
         }
-        if !self.files_or_diff_visible() {
-            // Nothing shows the Git status any more, so stop watching.
+        if !self.git_status_on_screen() {
+            // Nothing shows the Git status any more, so stop watching. A
+            // client that attaches later reads the status at once.
             self.repo_watch = None;
             return false;
         }

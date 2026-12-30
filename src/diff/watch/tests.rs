@@ -595,3 +595,118 @@ fn a_folder_moved_into_an_ignored_place_stops_reporting() {
     drop(watch);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_edit_to_an_included_config_file_makes_the_watch_out_of_date() {
+    let dir = temp_repo("include");
+    std::fs::write(dir.join("extra.inc"), "[core]\n\texcludesFile = ignore-a\n").unwrap();
+    std::fs::write(dir.join("empty.inc"), "").unwrap();
+    git(&dir, &["config", "--add", "include.path", "../extra.inc"]);
+    git(&dir, &["config", "--add", "include.path", "../empty.inc"]);
+    let files = config_files(&dir, None);
+    for name in ["config", "extra.inc", "empty.inc"] {
+        assert!(
+            files.iter().any(|path| file_name(path) == Some(name)),
+            "{name} in {files:?}"
+        );
+    }
+
+    let shared = Arc::new(Shared::new(Box::new(|| {})));
+    let _ = resolve_spec(&dir, &shared).expect("a repository");
+    let watch = RepoWatch {
+        root: dir.clone(),
+        shared: Arc::clone(&shared),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        _stop: None,
+    };
+    shared.set_status(WatchStatus::Active);
+    assert!(!watch.out_of_date());
+    // An empty included file can start naming another ignore file.
+    let handle = std::fs::File::options()
+        .write(true)
+        .open(dir.join("empty.inc"))
+        .unwrap();
+    handle
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(30))
+        .unwrap();
+    drop(handle);
+    assert!(watch.out_of_date(), "an edited included config file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_folders_that_swap_places_both_stay_watched() {
+    let dir = temp_repo("exchange");
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watch = RepoWatch::start(dir.clone(), move || {
+        let _ = tx.send(());
+    })
+    .expect("the watch thread starts");
+    assert!(
+        wait_for(&watch, WatchStatus::Active),
+        "status {:?}",
+        watch.status()
+    );
+    let wait = std::time::Duration::from_secs(10);
+    rx.recv_timeout(wait).expect("activation asks for one scan");
+    assert!(watch.take_change());
+
+    let a = std::ffi::CString::new(dir.join("a").as_os_str().as_encoded_bytes()).unwrap();
+    let b = std::ffi::CString::new(dir.join("b").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let swapped = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if swapped != 0 {
+        eprintln!(
+            "this file system cannot swap folders: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    rx.recv_timeout(wait).expect("the swap is reported");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    while rx.try_recv().is_ok() {}
+    let _ = watch.take_change();
+
+    for folder in ["a", "b"] {
+        std::fs::write(dir.join(folder).join("new.txt"), "new\n").unwrap();
+        rx.recv_timeout(wait)
+            .unwrap_or_else(|_| panic!("a new file in {folder}/ was not reported"));
+        assert!(watch.take_change());
+    }
+
+    drop(watch);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_that_cannot_be_watched_leaves_timed_scans_in_charge() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: plain syscall with no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("root can watch any folder");
+        return;
+    }
+    let dir = temp_repo("unreadable");
+    let locked = dir.join("src");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let watch = RepoWatch::start(dir.clone(), || {}).expect("the watch thread starts");
+    let failed = wait_for(&watch, WatchStatus::Failed);
+    let status = watch.status();
+    drop(watch);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failed, "status {status:?}");
+}

@@ -567,11 +567,57 @@ fn outside_files(git_cwd: &Path) -> Vec<PathBuf> {
         Some(configured) => files.push(git_cwd.join(configured)),
         None => files.extend(config.as_ref().map(|dir| dir.join("git").join("ignore"))),
     }
+    // The global config files may not exist yet, so Git does not list them.
     match std::env::var_os("GIT_CONFIG_GLOBAL") {
         Some(global) => files.push(PathBuf::from(global)),
-        None => files.extend(home.map(|home| home.join(".gitconfig"))),
+        None => files.extend(home.as_ref().map(|home| home.join(".gitconfig"))),
     }
     files.extend(config.map(|dir| dir.join("git").join("config")));
+    for file in config_files(git_cwd, home.as_deref()) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// Every config file Git reads for this repository, including those it
+/// loads through `include.path` and `includeIf`, plus the files those
+/// entries name, which may be empty or not exist yet.
+fn config_files(git_cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let args: Vec<OsString> = ["config", "--list", "--show-origin", "-z"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    let Ok(out) = super::git::run_git_bytes(git_cwd, &args, 1024 * 1024) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    // Each entry is its origin, then its key and value split by a newline.
+    let mut records = out.split(|byte| *byte == 0);
+    while let (Some(origin), Some(entry)) = (records.next(), records.next()) {
+        let Some(origin) = std::str::from_utf8(origin)
+            .ok()
+            .and_then(|origin| origin.strip_prefix("file:"))
+        else {
+            continue;
+        };
+        // The repository's own config is named relative to `git_cwd`.
+        let origin = git_cwd.join(origin);
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        let key = key.to_ascii_lowercase();
+        if key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) {
+            let target = match value.strip_prefix("~/") {
+                Some(rest) => home.map(|home| home.join(rest)),
+                None => origin.parent().map(|dir| dir.join(value)),
+            };
+            files.extend(target.filter(|target| !files.contains(target)));
+        }
+        if !files.contains(&origin) {
+            files.push(origin);
+        }
+    }
     files
 }
 
