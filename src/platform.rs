@@ -1871,6 +1871,10 @@ pub struct PaneCwdEvidence {
     pub owner_git_root: Option<PathBuf>,
     pub descendant_git_cwd: Option<PathBuf>,
     pub descendant_git_root: Option<PathBuf>,
+    /// Whether the descendant works in the owner's repository, possibly in
+    /// another worktree of it. A checkout of anything else can be a helper's
+    /// temporary folder.
+    pub descendant_same_repo: bool,
 }
 
 /// Resolve CWD evidence and, optionally, process identities from one platform
@@ -1948,12 +1952,17 @@ fn evidence_from_tree(
         Some((_, cwd, git_root)) => (Some(cwd), Some(git_root)),
         None => (None, None),
     };
+    let descendant_same_repo = match (&owner_git_root, &descendant_git_root) {
+        (Some(owner), Some(descendant)) => same_repository(owner, descendant),
+        _ => false,
+    };
     PaneCwdEvidence {
         pid: root,
         owner_cwd,
         owner_git_root,
         descendant_git_cwd,
         descendant_git_root,
+        descendant_same_repo,
     }
 }
 
@@ -1985,6 +1994,48 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     cwd.ancestors()
         .find(|dir| dir.join(".git").exists())
         .map(|dir| dir.to_path_buf())
+}
+
+/// Whether two checkout roots (see [`git_root`]) belong to one repository:
+/// the same checkout, or worktrees that share a Git folder. Reads at most two
+/// small files per root and never starts Git.
+pub fn same_repository(a: &Path, b: &Path) -> bool {
+    if same_path(a, b) {
+        return true;
+    }
+    match (shared_git_dir(a), shared_git_dir(b)) {
+        (Some(a), Some(b)) => same_path(&a, &b),
+        _ => false,
+    }
+}
+
+/// The Git folder that every worktree of the checkout at `root` shares.
+fn shared_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // A linked worktree has a file here: `gitdir: <folder>`.
+        root.join(read_git_link(&dot_git)?.strip_prefix("gitdir:")?.trim())
+    };
+    let shared = match read_git_link(&git_dir.join("commondir")) {
+        Some(common) => git_dir.join(common.trim()),
+        None => git_dir,
+    };
+    std::fs::canonicalize(shared).ok()
+}
+
+/// One of Git's one-line path files. Anything larger is not one.
+fn read_git_link(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX: u64 = 16 * 1024;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX).then_some(text)
 }
 
 /// Raise the OS timer resolution so the event loop's timed waits (`recv_timeout`,
@@ -2754,6 +2805,49 @@ mod tests {
             super::same_path(&found, &worktree),
             "git_root={found:?} worktree={worktree:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_repository_joins_worktrees_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!(
+            "luvus-same-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        // A checkout, a linked worktree of it, and a submodule inside it.
+        write("main/.git/HEAD", "ref: refs/heads/main\n");
+        write("main/.git/worktrees/linked/commondir", "../..\n");
+        let linked = root.join("main/.git/worktrees/linked");
+        write("linked/.git", &format!("gitdir: {}\n", linked.display()));
+        write("main/.git/modules/sub/HEAD", "ref: refs/heads/main\n");
+        write("main/sub/.git", "gitdir: ../.git/modules/sub\n");
+        // An unrelated clone, and the `.git` -> `.bare` layout.
+        write("clone/.git/HEAD", "ref: refs/heads/main\n");
+        write("bare/.bare/worktrees/wt/commondir", "../..\n");
+        write("bare/.git", "gitdir: ./.bare\n");
+        write("bare/wt/.git", "gitdir: ../.bare/worktrees/wt\n");
+        let same = |a: &str, b: &str| super::same_repository(&root.join(a), &root.join(b));
+
+        assert!(same("main", "main"));
+        assert!(same("main", "linked"));
+        assert!(same("linked", "main"));
+        assert!(same("bare", "bare/wt"));
+        assert!(!same("main", "clone"));
+        assert!(
+            !same("main", "main/sub"),
+            "a submodule is its own repository"
+        );
+        assert!(!same("main", "missing"));
+        assert!(!same("missing", "gone"), "two unknown folders never match");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

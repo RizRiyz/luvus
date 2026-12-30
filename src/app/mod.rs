@@ -1442,6 +1442,9 @@ pub struct App {
     /// Consecutive descendant-git cwd hits per pane. Rehome waits until the
     /// same git root appears twice so a short-lived helper cannot steal the tab.
     cwd_git_hits: HashMap<PaneId, (PathBuf, u8)>,
+    /// A pane's own folder while its `cwd` reports a program's checkout of
+    /// another repository. See `App::pane_start_cwd`.
+    pane_own_cwds: HashMap<PaneId, PathBuf>,
     /// Resumable agent sessions discovered on disk (for the AGENTS sidebar).
     pub resumable: Vec<crate::agent::SessionInfo>,
     /// Module-provided AGENTS sidebar titles for live panes. OSC still wins.
@@ -2182,6 +2185,7 @@ impl App {
             last_cwd_at: Instant::now(),
             cwd_scan_inflight: false,
             cwd_git_hits: HashMap::new(),
+            pane_own_cwds: HashMap::new(),
             resumable: Vec::new(),
             agent_title_panes: HashMap::new(),
             agent_title_sessions: HashMap::new(),
@@ -3079,6 +3083,7 @@ impl App {
             last_cwd_at: Instant::now(),
             cwd_scan_inflight: false,
             cwd_git_hits: HashMap::new(),
+            pane_own_cwds: HashMap::new(),
             resumable: Vec::new(),
             agent_title_panes: HashMap::new(),
             agent_title_sessions: HashMap::new(),

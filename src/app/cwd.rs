@@ -2,7 +2,9 @@
 //!
 //! Expensive process and Git inspection stays on workers. This module applies
 //! completed evidence on the single App owner. Pane working directories remain
-//! live while workspace roots and tab ownership remain stable.
+//! live while workspace roots and tab ownership remain stable. A folder that
+//! outlives the program in the pane (a new workspace, tab, or split) comes from
+//! [`App::pane_start_cwd`] instead.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -111,6 +113,8 @@ impl App {
         // consecutive evidence rather than treating absence as evidence loss.
         self.cwd_git_hits
             .retain(|id, _| self.panes.contains_key(id));
+        self.pane_own_cwds
+            .retain(|id, _| self.panes.contains_key(id));
         let mut changed = false;
         for (id, evidence) in panes {
             let Some(chosen) = self.choose_pane_cwd(id, &evidence) else {
@@ -161,16 +165,42 @@ impl App {
                 };
                 self.cwd_git_hits.insert(id, (root, hits));
                 if hits >= CWD_DESCENDANT_STABLE_SCANS {
+                    if evidence.descendant_same_repo {
+                        self.pane_own_cwds.remove(&id);
+                    } else if let Some(own) = evidence
+                        .owner_cwd
+                        .clone()
+                        .or_else(|| self.pane_start_cwd(id))
+                    {
+                        self.pane_own_cwds.insert(id, own);
+                    }
                     return Some(cwd);
                 }
             }
         } else {
             self.cwd_git_hits.remove(&id);
         }
-        evidence
+        let own = evidence
             .owner_cwd
             .clone()
-            .or_else(|| self.panes.get(&id).map(|pane| pane.cwd.clone()))
+            .or_else(|| self.pane_start_cwd(id));
+        self.pane_own_cwds.remove(&id);
+        own
+    }
+
+    /// Where something new opened from pane `id` starts: the pane's own folder.
+    ///
+    /// `Pane::cwd` can report the folder of a program inside the pane, so that
+    /// Git and agent sessions follow an agent into another worktree. The same
+    /// rule also catches a helper in a throwaway checkout, such as an agent
+    /// cloning a plugin, and a workspace opened there kept pointing at a folder
+    /// that was deleted a moment later. So another folder counts here only when
+    /// it is a worktree of the pane's own repository.
+    pub(super) fn pane_start_cwd(&self, id: PaneId) -> Option<PathBuf> {
+        self.pane_own_cwds
+            .get(&id)
+            .or_else(|| self.panes.get(&id).map(|pane| &pane.cwd))
+            .cloned()
     }
 }
 
@@ -187,7 +217,111 @@ mod tests {
             owner_git_root: git_root,
             descendant_git_cwd: None,
             descendant_git_root: None,
+            descendant_same_repo: false,
         }
+    }
+
+    /// A program inside the pane works in `child`, a checkout of its own.
+    fn child_evidence(
+        owner: &std::path::Path,
+        child: &std::path::Path,
+        same_repo: bool,
+    ) -> crate::platform::PaneCwdEvidence {
+        crate::platform::PaneCwdEvidence {
+            descendant_git_cwd: Some(child.to_path_buf()),
+            descendant_git_root: Some(child.to_path_buf()),
+            descendant_same_repo: same_repo,
+            ..owner_evidence(owner.to_path_buf(), Some(owner.to_path_buf()))
+        }
+    }
+
+    /// An app whose only pane sits in `<config>/project`, and a second folder
+    /// that a program in the pane moves to.
+    fn app_with_child_folder() -> (App, PaneId, PathBuf, PathBuf) {
+        let project = crate::persist::config_dir().join("project");
+        let child = crate::persist::config_dir().join("child");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        app.panes.get_mut(&pane).unwrap().cwd = project.clone();
+        (app, pane, project, child)
+    }
+
+    fn scan_twice(app: &mut App, pane: PaneId, evidence: crate::platform::PaneCwdEvidence) {
+        for _ in 0..CWD_DESCENDANT_STABLE_SCANS {
+            app.apply_cwd_scan(vec![(pane, evidence.clone())], Vec::new());
+        }
+    }
+
+    #[test]
+    fn a_helpers_temporary_checkout_never_becomes_a_workspace_tab_or_split() {
+        let _env = crate::persist::test_env("cwd-helper-checkout");
+        let (mut app, pane, project, temporary) = app_with_child_folder();
+        scan_twice(&mut app, pane, child_evidence(&project, &temporary, false));
+        assert_eq!(
+            app.panes[&pane].cwd, temporary,
+            "the pane still reports where its program works"
+        );
+
+        assert_eq!(app.spawn_cwds().first(), Some(&project), "tabs and splits");
+        app.new_workspace();
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.ws().cwd, project, "the new workspace");
+    }
+
+    #[test]
+    fn a_new_workspace_follows_an_agent_into_a_worktree_of_the_same_repository() {
+        let _env = crate::persist::test_env("cwd-agent-worktree");
+        let (mut app, pane, project, worktree) = app_with_child_folder();
+        scan_twice(&mut app, pane, child_evidence(&project, &worktree, true));
+
+        assert_eq!(app.spawn_cwds().first(), Some(&worktree));
+        app.new_workspace();
+        assert_eq!(app.ws().cwd, worktree);
+    }
+
+    #[test]
+    fn the_panes_own_folder_is_kept_only_while_a_program_hides_it() {
+        let _env = crate::persist::test_env("cwd-own-folder");
+        let (mut app, pane, project, temporary) = app_with_child_folder();
+        let elsewhere = crate::persist::config_dir().join("elsewhere");
+        scan_twice(&mut app, pane, child_evidence(&project, &temporary, false));
+
+        // The shell's folder cannot be read for a moment.
+        let mut unreadable = child_evidence(&project, &temporary, false);
+        unreadable.owner_cwd = None;
+        unreadable.owner_git_root = None;
+        scan_twice(&mut app, pane, unreadable);
+        assert_eq!(app.pane_start_cwd(pane), Some(project.clone()));
+
+        // The program ended, and still nothing can be read: back to the
+        // pane's own folder, not the one the program left.
+        let mut nothing = owner_evidence(project.clone(), None);
+        nothing.owner_cwd = None;
+        app.apply_cwd_scan(vec![(pane, nothing)], Vec::new());
+        assert_eq!(app.panes[&pane].cwd, project);
+
+        app.apply_cwd_scan(
+            vec![(pane, owner_evidence(elsewhere.clone(), None))],
+            Vec::new(),
+        );
+        assert_eq!(app.pane_start_cwd(pane), Some(elsewhere), "after a `cd`");
+        assert!(app.pane_own_cwds.is_empty());
+    }
+
+    #[test]
+    fn a_new_workspace_skips_a_folder_that_is_gone() {
+        let _env = crate::persist::test_env("cwd-new-workspace-gone");
+        let (mut app, pane, project, gone) = app_with_child_folder();
+        app.panes.get_mut(&pane).unwrap().cwd = gone.clone();
+        app.workspaces[0].cwd = project.clone();
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        app.new_workspace();
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.ws().cwd, project);
     }
 
     fn workspace_for_pane(app: &App, pane: PaneId) -> Option<usize> {
@@ -441,6 +575,7 @@ mod tests {
             owner_git_root: Some(parent.clone()),
             descendant_git_cwd: Some(child.clone()),
             descendant_git_root: Some(child.clone()),
+            descendant_same_repo: false,
         };
 
         assert!(!app.apply_cwd_scan(vec![(pane, evidence.clone())], Vec::new()));
