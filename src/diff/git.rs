@@ -712,6 +712,10 @@ fn run_git_bytes_truncating(
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
+        // `status` may otherwise rewrite the index to refresh file stat data.
+        // That write would wake the repository watch and start another scan,
+        // and its lock can make the user's own Git command fail.
+        .arg("--no-optional-locks")
         .arg("-c")
         .arg("color.ui=false")
         .arg("-c")

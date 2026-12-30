@@ -1627,6 +1627,9 @@ pub struct App {
     git_status_not_repo: bool,
     /// A background refresh was held back and should start when it is due.
     git_status_pending: bool,
+    /// Native watch on the active repository while FILES or DIFF is shown.
+    /// While it works, only real changes start background Git scans.
+    repo_watch: Option<crate::diff::watch::RepoWatch>,
     /// When the FILES tree last re-read its on-screen directories, to catch files
     /// created or deleted outside luvus (docs/38). Gated so a huge repo isn't
     /// re-scanned every tick.
@@ -2292,6 +2295,7 @@ impl App {
             git_status_interval: diff::GIT_STATUS_MIN_INTERVAL,
             git_status_not_repo: false,
             git_status_pending: false,
+            repo_watch: None,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -3186,6 +3190,7 @@ impl App {
             git_status_interval: diff::GIT_STATUS_MIN_INTERVAL,
             git_status_not_repo: false,
             git_status_pending: false,
+            repo_watch: None,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),

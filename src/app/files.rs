@@ -68,6 +68,8 @@ impl App {
     pub fn ensure_file_tree(&mut self) {
         let dock_visible = self.files_dock_visible();
         if !dock_visible && !self.diff_view_visible() {
+            // Nothing shows the Git status, so stop watching for it.
+            self.repo_watch = None;
             return;
         }
         let cwd = self.ws().cwd.clone();
@@ -220,8 +222,12 @@ impl App {
     }
 
     /// Refresh the shared FILES tint and DIFF index off the loop (docs/88).
-    /// One structured status scan preserves the existing two-second cadence.
+    /// Pane activity asks for this. A working native watch replaces it, so
+    /// then only real changes in the repository start a scan.
     fn refresh_git_status(&mut self) {
+        if self.repo_watch_covers_active_root() {
+            return;
+        }
         self.refresh_diff_status(false);
     }
 
@@ -1401,7 +1407,7 @@ impl App {
         self.last_git_status_at = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(10))
             .unwrap_or_else(std::time::Instant::now);
-        self.refresh_git_status();
+        self.refresh_diff_status(false);
     }
 
     /// Where `path` is already open in the active workspace, told apart by

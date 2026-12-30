@@ -1406,6 +1406,7 @@ impl App {
                 self.finish_pending_diff_api();
                 changed
             }
+            AppEvent::RepoChanged => self.on_repo_changed(),
             AppEvent::DiffLoaded { id, token, result } => {
                 if result.is_err() {
                     log_worker_failed(crate::logging::Worker::Diff, "load");
