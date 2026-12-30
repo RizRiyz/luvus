@@ -1868,8 +1868,9 @@ impl VtEngine for AlacrittyEngine {
         cell_width_px: u16,
         cell_height_px: u16,
     ) -> Vec<crate::terminal::kitty_graphics::VisiblePlacement> {
-        if !self.graphics.has_placements() {
-            return Vec::new();
+        let mut visible = self.visible_placeholders(cell_width_px, cell_height_px);
+        if !self.graphics.has_direct_placements() {
+            return visible;
         }
         let grid = self.term.grid();
         let display_offset = grid.display_offset() as i32;
@@ -1895,16 +1896,56 @@ impl VtEngine for AlacrittyEngine {
                 ));
             }
         }
-        self.graphics.visible(
+        visible.extend(self.graphics.visible(
             &anchors,
+            u32::from(cell_width_px),
+            u32::from(cell_height_px),
+            grid.display_offset() as u32,
+        ));
+        visible
+    }
+}
+
+impl AlacrittyEngine {
+    /// Images drawn through placeholder cells in the visible rows. Costs one
+    /// pointer check per cell, and nothing while no such image is stored.
+    fn visible_placeholders(
+        &self,
+        cell_width_px: u16,
+        cell_height_px: u16,
+    ) -> Vec<crate::terminal::kitty_graphics::VisiblePlacement> {
+        use crate::terminal::kitty_graphics::{PlaceholderCell, PlaceholderScan};
+        if !self.graphics.has_virtual_placements() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let mut scan = PlaceholderScan::default();
+        for row in 0..grid.screen_lines() as i32 {
+            let line = &grid[Line(row - grid.display_offset() as i32)];
+            for column in 0..grid.columns() {
+                let cell = &line[Column(column)];
+                let Some(marks) = cell.image_placeholder() else {
+                    continue;
+                };
+                scan.cell(
+                    row,
+                    column as u16,
+                    PlaceholderCell {
+                        image_low: color_number(cell.fg),
+                        placement_id: cell.underline_color().map_or(0, color_number),
+                        marks,
+                    },
+                );
+            }
+        }
+        self.graphics.visible_placeholders(
+            scan,
             u32::from(cell_width_px),
             u32::from(cell_height_px),
             grid.display_offset() as u32,
         )
     }
-}
 
-impl AlacrittyEngine {
     fn reconcile_kitty_pipeline(&mut self) {
         let generation = self.kitty_pipeline.generation();
         if generation == self.kitty_generation {
@@ -2321,7 +2362,7 @@ impl AlacrittyEngine {
 
     fn collect_graphics_garbage(&mut self) {
         const STEP: i32 = 128;
-        if !self.graphics.has_placements() {
+        if !self.graphics.has_direct_placements() {
             self.gc_active = false;
             self.gc_live.clear();
             self.gc_cooldown = 0;
@@ -2409,6 +2450,16 @@ fn push_color(s: &mut String, c: Color, base: u8) {
         Color::Indexed(i) => s.push_str(&format!(";{base};5;{i}")),
         Color::Rgb(r, g, b) => s.push_str(&format!(";{base};2;{r};{g};{b}")),
         _ => {}
+    }
+}
+
+/// Number a program stored in a color: 24 bits of RGB or a palette index.
+fn color_number(color: VtColor) -> u32 {
+    match color {
+        VtColor::Spec(rgb) => u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b),
+        VtColor::Indexed(index) => u32::from(index),
+        VtColor::Named(name) if (name as usize) < 16 => name as u32,
+        VtColor::Named(_) => 0,
     }
 }
 

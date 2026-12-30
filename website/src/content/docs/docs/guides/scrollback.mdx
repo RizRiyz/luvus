@@ -93,7 +93,8 @@ one-line note where the image would be, such as
 `[image hidden: turn on Show Kitty graphics in Settings]`, in the configured
 language. Full-screen programs on the alternate screen get no note, so their
 layout never shifts. Transfers without a display request, queries, and Unicode
-placeholder placements add nothing. While it is on, each
+placeholder placements add nothing, and placeholder cells stay blank. While it
+is on, each
 Unix client asks its host terminal once: when it attaches, or when the option is
 turned on. Only the reply to that question is taken from keyboard input, for at
 most five seconds. macOS Terminal and Windows Terminal (including WSL shells
@@ -105,8 +106,24 @@ answer, including a saved remote session. The image is kept, so a client in a
 terminal that draws images still shows it. Turning the option off deletes
 images this client already placed.
 
-Images use direct placements clipped to the pane, not Unicode placeholder cells.
-They follow retained rows when scrolling. Dragging to select text, or selecting
+Programs can draw an image at the cursor or through Unicode placeholder cells
+(`U+10EEEE` with a `U=1` virtual placement). A placeholder image belongs to its
+text cells: it scrolls, moves, and disappears with them, and text printed over
+part of it hides only that part. It keeps its shape, centered in the cells the
+program reserved, with edges rounded to whole cells. Placeholder cells count as
+spaces when you copy, search, or read pane text. One pane shows at most 128
+separate pieces of placeholder images at once.
+
+Claude Code shows previews of attached images this way, but only in terminals it
+knows by name. While **Show Kitty graphics** is on, new panes therefore start
+with `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`, unless you already set that variable.
+Panes that were open before you turned the option on keep their old environment,
+so open a new pane and start Claude Code there. A program running inside `tmux`
+in a pane cannot show images, because `tmux` drops them; unset the variable
+there to keep Claude Code from reserving empty space.
+
+Luvus draws both kinds as placements clipped to the pane. Images at the cursor
+follow retained rows when scrolling. Dragging to select text, or selecting
 in copy mode, clips images only at the highlighted cells on each display.
 Menus, submenus, and toasts hide only the part of an image they cover; closing
 them restores the image without retransmitting retained pixels. Dimmed

@@ -8,6 +8,10 @@ pub(in crate::agent) mod sessions;
 #[cfg(test)]
 pub(super) use sessions::{latest as claude_latest, recent as claude_recent};
 
+/// Claude Code draws image previews only in terminals it knows by name, so a
+/// pane that supports them has to say so.
+pub(super) const TERMINAL_IMAGE_ENV: (&str, &str) = ("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1");
+
 pub(super) const DESCRIPTOR: AgentDescriptor = AgentDescriptor {
     id: "claude",
     aliases: &[],

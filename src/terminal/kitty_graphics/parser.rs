@@ -1,18 +1,11 @@
-//! Incremental child APC framing and width-one placeholder sanitization.
-use super::{Keys, MAX_APC_BYTES, PLACEHOLDER};
+//! Incremental child APC framing.
+use super::{Keys, MAX_APC_BYTES};
 
 /// Child output with Kitty APC sequences removed is returned separately.
-/// Placeholder characters in the plain text are rewritten before the VT parser.
 #[derive(Debug, Default)]
 pub(crate) struct GraphicsParser {
     state: ParseState,
     pending: Vec<u8>,
-    /// Incomplete UTF-8, held so a placeholder split from its combining marks
-    /// is still rewritten as one space.
-    plain_carry: Vec<u8>,
-    /// The previous chunk replaced U+10EEEE. Leading marks belong to that
-    /// placeholder, not to the space that replaced it.
-    swallow_marks: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,7 +58,7 @@ pub(crate) enum StreamEvent {
 
 impl GraphicsParser {
     pub(super) fn holds_text(&self) -> bool {
-        !self.is_idle() || self.swallow_marks || !self.plain_carry.is_empty()
+        !self.is_idle()
     }
 
     pub(crate) fn is_idle(&self) -> bool {
@@ -73,21 +66,19 @@ impl GraphicsParser {
     }
 
     pub(super) fn abandon_stream(&mut self) -> Vec<u8> {
-        let mut plain = std::mem::take(&mut self.plain_carry);
-        plain.extend_from_slice(match self.state {
+        let framing: &[u8] = match self.state {
             ParseState::Ground => b"",
             ParseState::Esc => b"\x1b",
             ParseState::Apc | ParseState::Kitty | ParseState::Overflow => b"\x1b_",
             ParseState::KittyEsc | ParseState::OverflowEsc => b"\x1b_\x1b",
-        });
+        };
         *self = Self::default();
-        plain
+        framing.to_vec()
     }
 
     pub(crate) fn drain(&mut self, input: &[u8]) -> Vec<StreamEvent> {
         let mut events = Vec::new();
-        let mut plain = std::mem::take(&mut self.plain_carry);
-        let mut swallow_marks = self.swallow_marks;
+        let mut plain = Vec::new();
         let mut index = 0;
         while index < input.len() {
             match self.state {
@@ -145,7 +136,7 @@ impl GraphicsParser {
                 }
                 ParseState::KittyEsc => {
                     if input[index] == b'\\' {
-                        flush_plain(&mut plain, &mut events, &mut swallow_marks);
+                        flush_plain(&mut plain, &mut events);
                         if let Some(command) = parse_command(&self.pending) {
                             events.push(StreamEvent::Command(command));
                         }
@@ -190,82 +181,15 @@ impl GraphicsParser {
                 }
             }
         }
-        if self.state == ParseState::Ground {
-            let hold = trailing_incomplete_utf8(&plain);
-            if hold > 0 {
-                self.plain_carry = plain.split_off(plain.len() - hold);
-            }
-        }
-        flush_plain(&mut plain, &mut events, &mut swallow_marks);
-        self.swallow_marks = swallow_marks;
+        flush_plain(&mut plain, &mut events);
         events
     }
 }
 
-fn flush_plain(plain: &mut Vec<u8>, events: &mut Vec<StreamEvent>, swallow: &mut bool) {
-    if plain.is_empty() {
-        return;
+fn flush_plain(plain: &mut Vec<u8>, events: &mut Vec<StreamEvent>) {
+    if !plain.is_empty() {
+        events.push(StreamEvent::Plain(std::mem::take(plain)));
     }
-    let mut sanitized = Vec::with_capacity(plain.len());
-    emit_plain(plain, &mut sanitized, swallow);
-    plain.clear();
-    if !sanitized.is_empty() {
-        events.push(StreamEvent::Plain(sanitized));
-    }
-}
-
-fn trailing_incomplete_utf8(input: &[u8]) -> usize {
-    match std::str::from_utf8(input) {
-        Err(err) if err.error_len().is_none() => input.len() - err.valid_up_to(),
-        _ => 0,
-    }
-}
-
-pub(super) fn emit_plain(input: &[u8], out: &mut Vec<u8>, swallow: &mut bool) {
-    if !input.contains(&0xF4) && !*swallow {
-        out.extend_from_slice(input);
-        return;
-    }
-    let mut index = 0;
-    while index < input.len() {
-        if input[index..].starts_with(PLACEHOLDER) {
-            out.push(b' ');
-            *swallow = true;
-            index += PLACEHOLDER.len();
-            index = skip_zero_width(input, index);
-            continue;
-        }
-        if *swallow {
-            let next = skip_zero_width(input, index);
-            if next != index {
-                index = next;
-                continue;
-            }
-            *swallow = false;
-        }
-        out.push(input[index]);
-        index += 1;
-    }
-}
-
-/// Decodes one character at a time, so a long run of placeholders stays linear.
-fn skip_zero_width(input: &[u8], mut index: usize) -> usize {
-    while let Some(ch) = first_char(&input[index..]) {
-        if unicode_width::UnicodeWidthChar::width(ch) != Some(0) {
-            break;
-        }
-        index += ch.len_utf8();
-    }
-    index
-}
-
-fn first_char(input: &[u8]) -> Option<char> {
-    let window = &input[..input.len().min(4)];
-    let valid = match std::str::from_utf8(window) {
-        Ok(text) => text,
-        Err(error) => std::str::from_utf8(&window[..error.valid_up_to()]).ok()?,
-    };
-    valid.chars().next()
 }
 
 /// The protocol defines about thirty keys. Each one costs far more memory
