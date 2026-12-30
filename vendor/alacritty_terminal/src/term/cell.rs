@@ -140,6 +140,7 @@ pub struct CellExtra {
     hyperlink: Option<Hyperlink>,
     /// The cell is an [`IMAGE_PLACEHOLDER`]. Its `zerowidth` characters say
     /// which part of the image it shows and are not text.
+    #[cfg_attr(feature = "serde", serde(default))]
     image_placeholder: bool,
 }
 

@@ -315,6 +315,21 @@ fn replacing_an_image_drops_its_old_virtual_placement() {
 }
 
 #[test]
+fn a_placement_id_names_one_placement_of_either_kind() {
+    let areas = |engine: &AlacrittyEngine| -> Vec<_> {
+        let shown = pieces(engine).into_iter();
+        shown.map(|(at, size, _)| (at, size)).collect()
+    };
+    let mut engine = claude_image();
+    let direct = format!("\x1b[9;1H\x1b_Ga=p,q=2,i={CLAUDE_ID},p=1,c=2,r=1\x1b\\");
+    engine.advance(direct.as_bytes());
+    assert_eq!(areas(&engine), [((0, 8), (2, 1))]);
+    let placeholder = format!("\x1b_Ga=p,U=1,q=2,i={CLAUDE_ID},p=1,c=12,r=4\x1b\\");
+    engine.advance(placeholder.as_bytes());
+    assert_eq!(areas(&engine), [((2, 1), (12, 4))]);
+}
+
+#[test]
 fn the_alternate_screen_hides_and_restores_an_image() {
     let mut engine = claude_image();
     engine.advance(b"\x1b[?1049h");

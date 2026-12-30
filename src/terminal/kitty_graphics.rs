@@ -748,6 +748,11 @@ impl PaneGraphics {
                 !(existing.image_id == placement.image_id
                     && existing.child_placement_id == placement.child_placement_id)
             });
+            // One placement ID names one placement, whichever kind it is.
+            self.virtual_placements.retain(|existing| {
+                existing.image_id != placement.image_id
+                    || existing.placement_id != placement.child_placement_id
+            });
         }
         self.placements.push(Placement {
             anchor,
@@ -870,6 +875,12 @@ impl PaneGraphics {
             existing.image_id != placement.image_id
                 || existing.placement_id != placement.placement_id
         });
+        if placement.placement_id != 0 {
+            self.placements.retain(|existing| {
+                existing.image_id != placement.image_id
+                    || existing.child_placement_id != placement.placement_id
+            });
+        }
         if self.virtual_placements.len() == MAX_PLACEMENTS {
             self.virtual_placements.remove(0);
         }
