@@ -13,6 +13,25 @@ fn ping_exposes_the_binary_transport_protocol_for_upgrade_preflight() {
 }
 
 #[test]
+fn server_stop_marks_a_restart_only_when_asked() {
+    let (_env, mut app) = app("server-stop-restart");
+    assert!(app
+        .dispatch("server.stop", &json!({"restart":"yes"}))
+        .is_err());
+    assert!(!app.should_quit, "a rejected stop must not stop the server");
+
+    app.dispatch("server.stop", &json!({"restart":true}))
+        .unwrap();
+    assert!(app.should_quit);
+    assert!(app.restart_requested);
+
+    // A plain stop in the same batch wins: terminals exit.
+    app.dispatch("server.stop", &json!({})).unwrap();
+    assert!(app.should_quit);
+    assert!(!app.restart_requested);
+}
+
+#[test]
 fn config_patch_rejects_unknown_fields_without_mutation() {
     let (_env, mut app) = app("socket-config");
     let before = serde_json::to_value(&app.config).unwrap();

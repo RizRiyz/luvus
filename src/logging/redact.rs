@@ -536,6 +536,7 @@ pub enum EventKind {
     UhpSubscriptionOpen,
     UhpSubscriptionClose,
     ProgramResume,
+    ServerStall,
 }
 
 impl EventKind {
@@ -593,6 +594,7 @@ impl EventKind {
             Self::UhpSubscriptionOpen => "uhp.subscription.open",
             Self::UhpSubscriptionClose => "uhp.subscription.close",
             Self::ProgramResume => "program.resume",
+            Self::ServerStall => "server.stall",
         }
     }
 
@@ -611,7 +613,8 @@ impl EventKind {
             | Self::ClientMachineCatalog
             | Self::LogWriteRecovered
             | Self::UhpRequestFailed
-            | Self::UhpRequestRejected => Level::Warn,
+            | Self::UhpRequestRejected
+            | Self::ServerStall => Level::Warn,
             Self::PersistSave
             | Self::ServerClientResize
             | Self::TabOpen
@@ -724,6 +727,7 @@ impl EventKind {
                 matches!(key, F::RequestId | F::Method | F::Reason | F::IdOmitted)
             }
             E::ProgramResume => matches!(key, F::PaneId | F::Program),
+            E::ServerStall => matches!(key, F::DurationMs),
             E::ServerStop
             | E::ClientStop
             | E::ClientConnect

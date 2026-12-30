@@ -129,11 +129,22 @@ impl App {
     }
 
     pub(super) fn api_server_stop(&mut self, method: &str, p: &Value) -> DispatchResult {
-        let _ = (method, p);
-        {
-            self.should_quit = true;
-            Ok(json!({"type":"ok"}))
-        }
+        let _ = method;
+        // `restart: true` comes from a caller that starts the replacement
+        // itself, so attached terminals wait for it instead of exiting.
+        let restart = match p.get("restart") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(restart)) => *restart,
+            Some(_) => {
+                return Err((
+                    "invalid_request".to_string(),
+                    "restart must be a boolean".to_string(),
+                ))
+            }
+        };
+        self.should_quit = true;
+        self.restart_requested = restart;
+        Ok(json!({"type":"ok"}))
     }
 }
 

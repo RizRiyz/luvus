@@ -230,14 +230,8 @@ where
             crate::print_detached_status_for(crate::i18n::cli::Context::configured(), &selected);
             Ok(())
         }
-        ClientExit::ServerStopped => {
-            let context = crate::i18n::cli::Context::configured();
-            let session = selected;
-            let rows = [
-                (context.text("status"), context.text("stopped")),
-                (context.text("session"), session.as_str()),
-            ];
-            crate::cli::print_status_card("Luvus session", &rows);
+        ClientExit::ServerStopped | ClientExit::ServerGone { .. } => {
+            print_session_stopped(&selected);
             Ok(())
         }
         ClientExit::SwitchSession(name) => switch_session_process(&name),
@@ -248,6 +242,11 @@ pub(super) enum ClientExit {
     Done,
     Detached,
     ServerStopped,
+    /// The server went away without a deliberate stop. `announced` means it
+    /// said it is restarting, so the client waits longer for the replacement.
+    ServerGone {
+        announced: bool,
+    },
     SwitchSession(String),
 }
 
@@ -921,6 +920,94 @@ fn switched_args(raw: &[String], name: &str) -> Vec<String> {
         break;
     }
     out
+}
+
+pub(super) fn print_session_stopped(session: &str) {
+    let context = crate::i18n::cli::Context::configured();
+    let rows = [
+        (context.text("status"), context.text("stopped")),
+        (context.text("session"), session),
+    ];
+    crate::cli::print_status_card("Luvus session", &rows);
+}
+
+/// How long a terminal waits for the replacement after the server said it is
+/// restarting. Restoring a large session can take a while.
+const ANNOUNCED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a terminal waits after its connection dropped without notice.
+const UNANNOUNCED_LOSS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const REATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs after the TUI is torn down. Waits for a server to answer for this
+/// session, then runs the same command again to attach to it. It never starts
+/// a server: if none comes back, it reports the session as stopped.
+pub(super) fn reattach_after_server_loss(announced: bool) -> Result<()> {
+    let session = crate::session::display_name();
+    let (wait, what) = if announced {
+        (ANNOUNCED_RESTART_WAIT, "is restarting")
+    } else {
+        (UNANNOUNCED_LOSS_WAIT, "went away")
+    };
+    eprintln!("luvus: the server for session {session} {what}; reconnecting… (Ctrl+C to quit)");
+    let answered = wait_for_server(wait, REATTACH_POLL, || {
+        crate::server_version_with_timeout(std::time::Duration::from_secs(1)).is_ok()
+    });
+    if answered {
+        return rerun_client_command();
+    }
+    print_session_stopped(&session);
+    Ok(())
+}
+
+fn wait_for_server(
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+    mut answers: impl FnMut() -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let attempt = std::time::Instant::now();
+        if answers() {
+            return true;
+        }
+        if attempt >= deadline {
+            return false;
+        }
+        thread::sleep(poll.saturating_sub(attempt.elapsed()));
+    }
+}
+
+/// Runs this process's own command line again, so reconnecting does exactly
+/// what typing the command again would do.
+fn rerun_client_command() -> Result<()> {
+    let mut command = std::process::Command::new(rerun_executable(std::env::current_exe()?));
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        // Wait so the calling shell does not read the console alongside it.
+        let status = command.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+/// After an upgrade replaced the binary, Linux reports the running one as
+/// "<path> (deleted)". The new binary at the original path is the one to run.
+fn rerun_executable(current: std::path::PathBuf) -> std::path::PathBuf {
+    if current.exists() {
+        return current;
+    }
+    match current
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+    {
+        Some(original) => std::path::PathBuf::from(original),
+        None => current,
+    }
 }
 
 fn input_loop(
@@ -3116,5 +3203,43 @@ mod paint_tests {
     #[test]
     fn grok_prompt_caret_stays_put() {
         assert_eq!(super::ime_position(Some((4, 20)), 80, 24), Some((4, 20)));
+    }
+}
+
+#[cfg(test)]
+mod reattach_tests {
+    use super::{rerun_executable, wait_for_server};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reattach_waits_until_a_server_answers() {
+        let mut probes = 0;
+        let answered = wait_for_server(Duration::from_secs(5), Duration::from_millis(1), || {
+            probes += 1;
+            probes == 3
+        });
+        assert!(answered);
+        assert_eq!(probes, 3);
+    }
+
+    #[test]
+    fn reattach_gives_up_when_no_server_returns() {
+        let started = Instant::now();
+        let answered = wait_for_server(Duration::from_millis(30), Duration::from_millis(5), || {
+            false
+        });
+        assert!(!answered);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rerun_uses_the_upgraded_binary_at_the_original_path() {
+        let missing = std::env::temp_dir().join("luvus-reattach-missing-binary");
+        let deleted = std::path::PathBuf::from(format!("{} (deleted)", missing.display()));
+        assert_eq!(rerun_executable(deleted), missing);
+        let present = std::env::current_exe().expect("test binary path");
+        assert_eq!(rerun_executable(present.clone()), present);
+        assert_eq!(rerun_executable(missing.clone()), missing);
     }
 }

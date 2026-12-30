@@ -38,6 +38,21 @@ fn pty_rearm_interval(history_maintenance: bool, terminal_streams: usize) -> Dur
     }
 }
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// One main-loop pass this long delays every frame, keystroke and API reply.
+const MAIN_LOOP_STALL_LOG: Duration = Duration::from_secs(1);
+
+/// Logs a main-loop pass long enough to freeze the UI, so a reported hang
+/// can be matched to the server's own timeline.
+fn log_main_loop_stall(busy: Duration) {
+    if busy < MAIN_LOOP_STALL_LOG {
+        return;
+    }
+    let duration_ms = u64::try_from(busy.as_millis()).unwrap_or(u64::MAX);
+    crate::logging::event(
+        crate::logging::EventKind::ServerStall,
+        &[crate::logging::Field::DurationMs(duration_ms)],
+    );
+}
 
 fn frame_wait(elapsed_since_attempt: Duration) -> Duration {
     FRAME_INTERVAL
@@ -338,6 +353,7 @@ pub fn run() -> Result<()> {
     // Every pane costs a few descriptors; an inherited 256 soft limit stalls
     // PTY spawns and FILES/git workers near 60 panes.
     let _ = crate::platform::raise_open_file_limit();
+    super::main_loop::start();
     let (tx, rx) = mpsc::channel::<AppEvent>();
 
     // Every process targeting one selected session serializes startup here. This is
@@ -517,6 +533,11 @@ pub fn run() -> Result<()> {
             && ((app.persist_session_now && !immediate_save_attempted)
                 || (app.session_dirty && last_save.elapsed() >= SESSION_SAVE_DEBOUNCE));
         let rearm_due = app.has_pending_pty_output() && last_rearm.elapsed() >= rearm_interval;
+        // Mark the wait so a client can tell this loop is alive while a ping
+        // queued behind a long batch is still unanswered.
+        if let Some(busy) = super::main_loop::enter_wait() {
+            log_main_loop_stall(busy);
+        }
         let received = if persist_due || rearm_due {
             // Already-due persist/re-arm must not `recv_timeout(0)`: that busy-loops
             // until the 100ms re-arm cadence elapses.
@@ -562,6 +583,7 @@ pub fn run() -> Result<()> {
                 },
             }
         };
+        super::main_loop::leave_wait();
         if received.is_some() {
             LOOP_EVENT_WAKES.fetch_add(1, Ordering::Relaxed);
         }
@@ -585,10 +607,15 @@ pub fn run() -> Result<()> {
             record_event_render_request(source, changed, &mut render_request);
         }
         if app.should_quit {
+            let reason = if app.restart_requested {
+                protocol::SHUTDOWN_RESTARTING
+            } else {
+                protocol::SHUTDOWN_STOPPED
+            };
             broadcast(
                 &mut clients,
                 ServerMessage::ServerShutdown {
-                    reason: "server stopped".into(),
+                    reason: reason.into(),
                 },
             );
             break;
@@ -600,7 +627,7 @@ pub fn run() -> Result<()> {
             broadcast(
                 &mut clients,
                 ServerMessage::ServerShutdown {
-                    reason: "server terminated".into(),
+                    reason: protocol::SHUTDOWN_TERMINATED.into(),
                 },
             );
             break;

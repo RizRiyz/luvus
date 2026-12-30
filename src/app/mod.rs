@@ -1245,6 +1245,9 @@ pub struct App {
     pub bar: crate::bar::BarState,
     pub zoomed: bool,
     pub should_quit: bool,
+    /// The quit is a restart: attached terminals reconnect to the
+    /// replacement server instead of exiting.
+    pub restart_requested: bool,
     /// True when this `App` is owned by the background server. A server session
     /// outlives its windows. Closing the last project replaces it with a neutral
     /// terminal rooted at `$HOME`; only `server stop` ends the server.
@@ -2110,6 +2113,7 @@ impl App {
             bar,
             zoomed: false,
             should_quit: false,
+            restart_requested: false,
             server_mode: false,
             session_dirty: true,
             events: api::new_bus(),
@@ -3008,6 +3012,7 @@ impl App {
             bar,
             zoomed: false,
             should_quit: false,
+            restart_requested: false,
             server_mode: false,
             session_dirty: scrub_snapshot,
             events: api::new_bus(),

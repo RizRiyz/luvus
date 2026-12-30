@@ -35,6 +35,7 @@ mod search;
 mod session;
 mod shell_syntax;
 mod skill;
+mod slow_server;
 mod sound;
 mod terminal;
 mod theme;
@@ -607,13 +608,19 @@ fn autodetect_and_attach() -> Result<()> {
 }
 
 fn ensure_server_ready(sock: &Path) -> Result<()> {
-    ensure_server_ready_with_timeouts(sock, SERVER_CONTROL_TIMEOUT, SERVER_RECOVERY_TIMEOUT)
+    ensure_server_ready_with_timeouts(
+        sock,
+        SERVER_CONTROL_TIMEOUT,
+        SERVER_RECOVERY_TIMEOUT,
+        slow_server::BUSY_PATIENCE,
+    )
 }
 
 fn ensure_server_ready_with_timeouts(
     sock: &Path,
     control_timeout: Duration,
     recovery_timeout: Duration,
+    patience: Duration,
 ) -> Result<()> {
     match ipc::transport::connect_timeout(sock, control_timeout) {
         Ok(_) => match retry_control_probe(control_timeout, recovery_timeout, |timeout| {
@@ -621,11 +628,9 @@ fn ensure_server_ready_with_timeouts(
         }) {
             Ok(running) => report_server_version(running),
             // Accept threads stay alive after the app loop dies. Connect is not
-            // liveness, but one ordinary timeout is not proof of death either.
-            // Recycle only after the longer confirmation probe also fails.
-            Err(_) => {
-                recycle_unresponsive_server_with_timeouts(sock, control_timeout, recovery_timeout)
-            }
+            // liveness, but two missed pings are not proof of death either: a
+            // loaded machine can hold the app loop for seconds.
+            Err(_) => wait_for_slow_server(sock, control_timeout, recovery_timeout, patience),
         },
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
             // A saturated client listener is not proof that the app loop died.
@@ -636,11 +641,58 @@ fn ensure_server_ready_with_timeouts(
                     "luvus client endpoint is busy but the server remains responsive; retry attach"
                 ));
             }
-            recycle_unresponsive_server_with_timeouts(sock, control_timeout, recovery_timeout)
+            wait_for_slow_server(sock, control_timeout, recovery_timeout, patience)
         }
         Err(_) => {
             spawn_server()?;
             wait_for_socket(sock)
+        }
+    }
+}
+
+/// Waits for a server that accepted a connection but missed its pings.
+/// Restarting ends every agent in every pane, so it happens only when the
+/// server shows its main loop is stuck, or stays silent for all of `patience`.
+fn wait_for_slow_server(
+    sock: &Path,
+    control_timeout: Duration,
+    recovery_timeout: Duration,
+    patience: Duration,
+) -> Result<()> {
+    // Paces retries when a probe fails at once, such as a refused connection.
+    const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+    eprintln!("luvus: the server is slow to answer; waiting for it…");
+    let started = Instant::now();
+    let mut seen_alive = false;
+    loop {
+        let attempt = Instant::now();
+        let health = match server_control_request_with_timeout("uhp.stats", recovery_timeout) {
+            Ok(response) => slow_server::health_from_stats(&response),
+            Err(_) => slow_server::LoopHealth::Silent,
+        };
+        seen_alive |= matches!(health, slow_server::LoopHealth::Reported(_));
+        match slow_server::decide(health, seen_alive, started.elapsed(), patience) {
+            slow_server::SlowServer::Restart => {
+                return recycle_unresponsive_server_with_timeouts(
+                    sock,
+                    control_timeout,
+                    recovery_timeout,
+                )
+            }
+            slow_server::SlowServer::LeaveRunning => {
+                return Err(anyhow!(
+                    "the luvus server is busy and did not answer within {}s; it was left running \
+                     with your panes. Try again, or run `luvus server restart`.",
+                    patience.as_secs()
+                ))
+            }
+            slow_server::SlowServer::Wait => {}
+        }
+        if let Ok(running) = server_version_with_timeout(recovery_timeout) {
+            return report_server_version(running);
+        }
+        if let Some(rest) = RETRY_INTERVAL.checked_sub(attempt.elapsed()) {
+            thread::sleep(rest);
         }
     }
 }
@@ -654,6 +706,7 @@ fn recycle_unresponsive_server_with_timeouts(
         control_timeout,
         recovery_timeout,
         RecoveryEvidence::ConfirmedUnresponsive,
+        StopIntent::Restart,
     )?;
     // The old process may still own API or client pipes after stop
     // returns. Spawning now makes the replacement see those endpoints and
@@ -1214,7 +1267,7 @@ fn server_stop(context: i18n::cli::Context) -> Result<()> {
 /// the way to load a newly-installed binary without rebooting a live session.
 fn server_restart(context: i18n::cli::Context) -> Result<()> {
     let sock = persist::client_socket_path();
-    if send_server_stop()? {
+    if send_server_stop_for(StopIntent::Restart)? {
         wait_for_shutdown(&sock)?;
     }
     spawn_server()?;
@@ -1375,7 +1428,16 @@ fn print_detached_status_for(context: i18n::cli::Context, session: &str) {
 
 /// Send `server.stop` to a running server; returns whether one was present.
 fn send_server_stop() -> Result<bool> {
-    send_server_stop_with_timeouts(SERVER_CONTROL_TIMEOUT, SERVER_RECOVERY_TIMEOUT)
+    send_server_stop_for(StopIntent::Stop)
+}
+
+fn send_server_stop_for(intent: StopIntent) -> Result<bool> {
+    send_server_stop_with_evidence(
+        SERVER_CONTROL_TIMEOUT,
+        SERVER_RECOVERY_TIMEOUT,
+        RecoveryEvidence::RequireConfirmation,
+        intent,
+    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1384,6 +1446,24 @@ enum RecoveryEvidence {
     ConfirmedUnresponsive,
 }
 
+/// Whether a replacement server follows the stop. Attached terminals exit on
+/// a plain stop and reconnect after a restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopIntent {
+    Stop,
+    Restart,
+}
+
+impl StopIntent {
+    fn params(self) -> serde_json::Value {
+        match self {
+            Self::Stop => serde_json::json!({}),
+            Self::Restart => serde_json::json!({"restart": true}),
+        }
+    }
+}
+
+#[cfg(test)]
 fn send_server_stop_with_timeouts(
     control_timeout: Duration,
     recovery_timeout: Duration,
@@ -1392,6 +1472,7 @@ fn send_server_stop_with_timeouts(
         control_timeout,
         recovery_timeout,
         RecoveryEvidence::RequireConfirmation,
+        StopIntent::Stop,
     )
 }
 
@@ -1399,6 +1480,7 @@ fn send_server_stop_with_evidence(
     control_timeout: Duration,
     recovery_timeout: Duration,
     evidence: RecoveryEvidence,
+    intent: StopIntent,
 ) -> Result<bool> {
     let client_socket = persist::client_socket_path();
     let api = persist::socket_path();
@@ -1428,7 +1510,8 @@ fn send_server_stop_with_evidence(
         return force_stop_unresponsive(pid, &client_socket);
     }
 
-    let response = match server_control_request_with_timeout("server.stop", control_timeout) {
+    let stop = server_control_request_with_params("server.stop", intent.params(), control_timeout);
+    let response = match stop {
         Ok(response) => response,
         Err(error) => {
             // A mute app loop still accepts on dedicated listener threads.
@@ -1517,9 +1600,18 @@ fn server_control_request_with_timeout(
     method: &str,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
+    server_control_request_with_params(method, serde_json::json!({}), timeout)
+}
+
+fn server_control_request_with_params(
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     let mut stream = ipc::transport::connect_timeout(&persist::socket_path(), timeout)
         .map_err(|error| anyhow!("cannot connect to luvus server: {error}"))?;
-    writeln!(stream, r#"{{"id":"1","method":"{method}","params":{{}}}}"#)?;
+    let request = serde_json::json!({"id": "1", "method": method, "params": params});
+    writeln!(stream, "{request}")?;
     let frame = ipc::api::read_response_frame_with_deadline(&mut stream, timeout)?;
     let response: serde_json::Value = serde_json::from_str(&frame)
         .map_err(|error| anyhow!("invalid server control response: {error}"))?;
@@ -1892,6 +1984,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_restart_asks_terminals_to_reconnect() {
+        assert_eq!(StopIntent::Stop.params(), serde_json::json!({}));
+        assert_eq!(
+            StopIntent::Restart.params(),
+            serde_json::json!({"restart": true})
+        );
+    }
+
+    #[test]
     fn send_server_stop_reports_absent_when_no_sockets() {
         let _env = crate::persist::test_env("stop-absent");
         crate::persist::ensure_session_dir();
@@ -1947,6 +2048,7 @@ mod tests {
             &client,
             Duration::from_millis(40),
             Duration::from_millis(120),
+            Duration::from_millis(200),
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -1955,6 +2057,59 @@ mod tests {
         assert!(
             result.is_err(),
             "fail closed rather than attach to a mute loop: {result:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_server_ready_leaves_a_busy_server_running() {
+        let _env = crate::persist::test_env("ready-busy-server");
+        crate::persist::ensure_session_dir();
+        let client = crate::persist::client_socket_path();
+        let api = crate::persist::socket_path();
+        let _client_listener = crate::ipc::transport::bind(&client).expect("client listener");
+        let api_listener = crate::ipc::transport::bind(&api).expect("API listener");
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&methods);
+        // Answers stats like a server whose main loop is mid-batch, and never
+        // answers a ping. Connections stay open so no reply is cut short.
+        thread::spawn(move || {
+            let mut open = Vec::new();
+            for mut conn in crate::ipc::transport::incoming(&api_listener) {
+                let mut line = String::new();
+                let mut reader = io::BufReader::new(conn.clone());
+                if io::BufRead::read_line(&mut reader, &mut line).is_err() {
+                    continue;
+                }
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                if method == "uhp.stats" {
+                    let reply = serde_json::json!({"id":"1","result":{
+                        "type":"uhp_stats","main_loop":{"state":"busy","busy_ms":3000}}});
+                    let _ = writeln!(conn, "{reply}");
+                    let _ = conn.flush();
+                }
+                seen.lock().unwrap().push(method);
+                open.push(conn);
+            }
+        });
+        let started = Instant::now();
+        let result = ensure_server_ready_with_timeouts(
+            &client,
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+            Duration::from_millis(400),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let error = result.expect_err("a busy server cannot be attached yet");
+        assert!(error.to_string().contains("left running"), "{error}");
+        let methods = methods.lock().unwrap();
+        assert!(
+            methods.iter().any(|method| method == "uhp.stats"),
+            "{methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|method| method == "server.stop"),
+            "a busy server must not be stopped: {methods:?}"
         );
     }
 

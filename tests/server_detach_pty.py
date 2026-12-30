@@ -275,6 +275,39 @@ class DetachedServerTests(unittest.TestCase):
         self.drain(second_master)
         self.assertEqual(second.wait(timeout=TIMEOUT), 0)
 
+    def test_attached_client_follows_a_restart_and_exits_on_stop(self):
+        name = "reconnect"
+        client, master = self.client(name)
+        pid = self.server_pid(name)
+        self.cli(["--session", name, "server", "restart"])
+        self.assertNotEqual(self.server_pid(name), pid)
+        output = bytearray()
+
+        def reattached():
+            output.extend(self.drain(master, 0.05))
+            self.assertIsNone(client.poll(), bytes(output))
+            notice = output.find(b"reconnecting")
+            return notice >= 0 and output.find(b"WORKSPACES", notice) >= 0
+
+        wait_until(reattached, f"client did not reattach after restart: {bytes(output)!r}")
+        # The same terminal process now drives the replacement server.
+        os.write(master, b"\x00q")
+        self.drain(master)
+        self.assertEqual(client.wait(timeout=TIMEOUT), 0)
+
+        # A deliberate stop still ends attached terminals.
+        client, master = self.client(name)
+        self.cli(["--session", name, "server", "stop"])
+        output = bytearray()
+
+        def exited():
+            output.extend(self.drain(master, 0.05))
+            return client.poll() is not None
+
+        wait_until(exited, f"client did not exit after stop: {bytes(output)!r}")
+        self.assertEqual(client.returncode, 0, bytes(output))
+        self.assertNotIn(b"reconnecting", output)
+
     def test_remote_bridge_preserves_a_live_server_and_recovers_a_crashed_one(self):
         name = "remote-recovery"
         client, master = self.client(name)

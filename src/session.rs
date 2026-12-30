@@ -427,6 +427,12 @@ fn server_identity_for(
 }
 
 pub fn stop_session(name: Option<&str>) -> Result<SessionInfo, String> {
+    stop_session_with(name, false)
+}
+
+/// `restart` tells attached terminals a replacement server follows, so they
+/// reconnect instead of exiting.
+fn stop_session_with(name: Option<&str>, restart: bool) -> Result<SessionInfo, String> {
     let api = api_socket_path_for(name);
     let client = client_socket_path_for(name);
     let mut stream = crate::ipc::transport::connect(&api).map_err(|err| {
@@ -439,7 +445,11 @@ pub fn stop_session(name: Option<&str>) -> Result<SessionInfo, String> {
     writeln!(
         stream,
         "{}",
-        serde_json::json!({"id":"cli:session:stop","method":"server.stop","params":{}})
+        serde_json::json!({
+            "id": "cli:session:stop",
+            "method": "server.stop",
+            "params": if restart { serde_json::json!({"restart": true}) } else { serde_json::json!({}) },
+        })
     )
     .map_err(|err| err.to_string())?;
     stream.flush().map_err(|err| err.to_string())?;
@@ -598,7 +608,7 @@ fn server_start_command(name: Option<&str>) -> Result<Command, String> {
 
 pub fn restart_session(name: Option<&str>) -> Result<SessionInfo, String> {
     if session_info(name).running {
-        stop_session(name)?;
+        stop_session_with(name, true)?;
     }
     start_session(name)
 }

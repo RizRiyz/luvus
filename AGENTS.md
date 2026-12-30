@@ -109,9 +109,12 @@ boundaries are:
   `vendor/vte/` and `vendor/alacritty_terminal/` are intentional local patched
   crates published under Luvus package names.
 - `src/ipc/server.rs`: headless event loop, client ownership, rendering cadence,
-  backpressure, and frame delivery.
-- `src/ipc/client.rs`: terminal client, input forwarding, frame application, and
-  client-side effects.
+  backpressure, and frame delivery. `src/ipc/main_loop.rs` records whether that
+  loop is waiting or busy, readable off the loop through `uhp.stats`.
+- `src/ipc/client.rs`: terminal client, input forwarding, frame application,
+  client-side effects, and reattaching after a server restart.
+- `src/slow_server.rs`: the attach-time rule for a server that misses its pings:
+  wait while its main loop moves, restart only a stuck or silent one.
 - `src/ipc/federated.rs` and `src/machine/`: client-owned local/remote endpoint
   switching, SSH transport and recovery, per-local-session saved-machine
   catalogs, and explicit remote setup/provisioning.

@@ -24,6 +24,20 @@ pub const PROTOCOL_VERSION: u32 = 25;
 const V0141_PROTOCOL_VERSION: u32 = 17;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
+/// `ServerShutdown` reason for a deliberate stop: terminals exit.
+pub const SHUTDOWN_STOPPED: &str = "server stopped";
+/// `ServerShutdown` reason when a replacement server is being started.
+pub const SHUTDOWN_RESTARTING: &str = "server restarting";
+/// `ServerShutdown` reason for a termination signal.
+pub const SHUTDOWN_TERMINATED: &str = "server terminated";
+
+/// Whether a shutdown with `reason` may be followed by a replacement server.
+/// Older servers send [`SHUTDOWN_STOPPED`] for every stop, so they keep the
+/// old exit behavior.
+pub fn shutdown_may_restart(reason: &str) -> bool {
+    reason != SHUTDOWN_STOPPED
+}
+
 /// Local display cell size in pixels, or `(0, 0)` when the host does not report it.
 pub fn local_cell_pixels() -> (u16, u16) {
     crate::platform::terminal_cell_pixels().unwrap_or((0, 0))
@@ -218,6 +232,8 @@ pub enum ServerMessage {
     },
     /// Tell the client to detach (server keeps running).
     Detach,
+    /// The server is exiting. `reason` is [`SHUTDOWN_STOPPED`] for a
+    /// deliberate stop; any other reason means a replacement may follow.
     ServerShutdown {
         reason: String,
     },
@@ -1624,5 +1640,17 @@ mod size_probe {
             "DIFF, full-screen redraw : {d3} bytes  ({}x smaller)",
             full / d3.max(1)
         );
+    }
+}
+
+#[cfg(test)]
+mod shutdown_reason_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_deliberate_stop_ends_attached_terminals() {
+        assert!(!shutdown_may_restart(SHUTDOWN_STOPPED));
+        assert!(shutdown_may_restart(SHUTDOWN_RESTARTING));
+        assert!(shutdown_may_restart(SHUTDOWN_TERMINATED));
     }
 }

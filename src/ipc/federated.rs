@@ -508,14 +508,11 @@ pub(super) fn run(
             Ok(())
         }
         super::client::ClientExit::ServerStopped => {
-            let context = crate::i18n::cli::Context::configured();
-            let session = crate::session::display_name();
-            let rows = [
-                (context.text("status"), context.text("stopped")),
-                (context.text("session"), session.as_str()),
-            ];
-            crate::cli::print_status_card("Luvus session", &rows);
+            super::client::print_session_stopped(&crate::session::display_name());
             Ok(())
+        }
+        super::client::ClientExit::ServerGone { announced } => {
+            super::client::reattach_after_server_loss(announced)
         }
         super::client::ClientExit::SwitchSession(name) => {
             super::client::switch_session_process(&name)
@@ -1064,7 +1061,9 @@ fn run_inner(
                     continue;
                 }
                 if active == Endpoint::Local {
-                    exit = super::client::ClientExit::ServerStopped;
+                    // No deliberate stop arrived first, so the server may come
+                    // back, for example after another client restarted it.
+                    exit = super::client::ClientExit::ServerGone { announced: false };
                     break;
                 }
                 dock.warning = Some("local session is offline".into());
@@ -2391,7 +2390,12 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
         ServerMessage::Detach if endpoint == *active => {
             return Ok(Some(super::client::ClientExit::Detached));
         }
-        ServerMessage::ServerShutdown { .. } if endpoint == *active => match endpoint {
+        ServerMessage::ServerShutdown { reason } if endpoint == *active => match endpoint {
+            Endpoint::Local if protocol::shutdown_may_restart(&reason) => {
+                return Ok(Some(super::client::ClientExit::ServerGone {
+                    announced: reason == protocol::SHUTDOWN_RESTARTING,
+                }))
+            }
             Endpoint::Local => return Ok(Some(super::client::ClientExit::ServerStopped)),
             Endpoint::Remote { .. } => {
                 // One remote session ending must not tear down the owner-local
