@@ -8,18 +8,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use anyhow::{anyhow, Result};
-use ratatui::backend::Backend;
-use ratatui::buffer::Cell;
-use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event,
-};
-use ratatui::crossterm::execute;
-use ratatui::layout::Position;
-use ratatui::{DefaultTerminal, Terminal};
+use ratatui::crossterm::event::Event;
 
-use crate::ipc::protocol::{self, ClientMessage, FrameData, FrameDiff, ServerMessage};
+use crate::ipc::protocol::{self, ClientMessage, ServerMessage};
 use crate::ipc::transport;
+
+use super::federated::host_display::{
+    self, ClientExit, HandshakeProbes, HandshakeRequest, HostCapabilities, HostDisplay, HostEffect,
+};
 
 #[cfg(unix)]
 pub trait ClientRead: Read + std::os::fd::AsRawFd {}
@@ -88,39 +84,8 @@ impl<F: FnMut(&str)> Drop for CompletionReader<F> {
     }
 }
 
-#[derive(Debug)]
-struct HandshakeIoError(std::io::Error);
-
-impl std::fmt::Display for HandshakeIoError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "connection failed before the Luvus handshake: {}",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for HandshakeIoError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
 pub(crate) fn is_handshake_io_error(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<HandshakeIoError>().is_some()
-}
-
-fn read_handshake_message<R: Read>(reader: &mut R) -> Result<ServerMessage> {
-    protocol::read_message(reader).map_err(|error| HandshakeIoError(error).into())
-}
-
-fn read_welcome_message<R: Read>(reader: &mut R) -> Result<(u32, Option<String>)> {
-    protocol::read_welcome_message(reader).map_err(|error| HandshakeIoError(error).into())
-}
-
-fn write_handshake_message<W: Write>(writer: &mut W, message: &ClientMessage) -> Result<()> {
-    protocol::write_message(writer, message).map_err(|error| HandshakeIoError(error).into())
+    host_display::is_handshake_io_error(error)
 }
 
 /// Attach to the local server over its Unix socket.
@@ -175,12 +140,10 @@ where
     R: ClientRead + 'static,
     W: Write + Send + 'static,
 {
-    let mut terminal = ratatui::init();
-    crate::install_tui_panic_hook();
+    let mut display = HostDisplay::init_stdio();
     let mut input = ClientInput::default();
     let mut selected = crate::session::display_name();
-    let mut host_cursor = AppliedHostCursor::default();
-    let allow_local_file_links = local && host_terminal_shares_local_filesystem();
+    let allow_local_file_links = local && host_display::host_terminal_shares_local_filesystem();
     let result = (|| {
         let mut reader: Box<dyn ClientRead> = Box::new(reader);
         let mut writer: Box<dyn Write + Send> = Box::new(writer);
@@ -188,11 +151,10 @@ where
             let exit = run_inner(
                 reader,
                 writer,
-                &mut terminal,
+                &mut display,
                 &mut input,
                 &selected,
                 allow_local_file_links,
-                &mut host_cursor,
             )?;
             input.route.replace(None);
             match exit {
@@ -213,84 +175,30 @@ where
         }
     })();
     input.route.close();
-    #[cfg(windows)]
-    drop(input.windows_input_mode.take());
-    let _ = execute!(
-        std::io::stdout(),
-        crossterm::event::PopKeyboardEnhancementFlags,
-        DisableFocusChange,
-        DisableMouseCapture,
-        DisableBracketedPaste
-    );
-    let _ = restore_applied_host_cursor(&mut std::io::stdout(), &host_cursor);
-    ratatui::restore();
-    match result? {
-        ClientExit::Done => Ok(()),
-        ClientExit::Detached => {
-            crate::print_detached_status_for(crate::i18n::cli::Context::configured(), &selected);
-            Ok(())
-        }
-        ClientExit::ServerStopped => {
-            let context = crate::i18n::cli::Context::configured();
-            let session = selected;
-            let rows = [
-                (context.text("status"), context.text("stopped")),
-                (context.text("session"), session.as_str()),
-            ];
-            crate::cli::print_status_card("Luvus session", &rows);
-            Ok(())
-        }
-        ClientExit::SwitchSession(name) => switch_session_process(&name),
-    }
-}
-
-pub(super) enum ClientExit {
-    Done,
-    Detached,
-    ServerStopped,
-    SwitchSession(String),
-}
-
-#[derive(Clone, Default)]
-struct HostColorCache {
-    generation: u64,
-    colors: Option<crate::terminal::theme_probe::TerminalColors>,
-}
-
-impl HostColorCache {
-    fn store(&mut self, colors: Option<crate::terminal::theme_probe::TerminalColors>) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.colors = colors;
-        self.generation
-    }
+    display.restore_stdio();
+    host_display::finish_client_exit(result?, &selected)
 }
 
 #[derive(Default)]
 struct ClientInput {
     route: InputRoute,
     started: bool,
-    colors: std::sync::Arc<std::sync::Mutex<HostColorCache>>,
-    graphics_supported: bool,
-    #[cfg(windows)]
-    windows_input_mode: Option<crate::terminal::host_input::WindowsInputModeGuard>,
+    capabilities: HostCapabilities,
 }
 
 fn run_inner<W>(
     reader: Box<dyn ClientRead>,
     mut writer: W,
-    terminal: &mut DefaultTerminal,
+    display: &mut HostDisplay<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     input: &mut ClientInput,
     selected: &str,
     allow_local_file_links: bool,
-    host_cursor: &mut AppliedHostCursor,
 ) -> Result<ClientExit>
 where
     W: Write + Send + 'static,
 {
-    let truecolor = protocol::truecolor_supported();
-    input.route.colors = std::sync::Arc::clone(&input.colors);
-    let size = terminal.size()?;
-    write_handshake_message(&mut writer, &hello_message(size.width, size.height))?;
+    input.route.capabilities = input.capabilities.clone();
+    let (cols, rows) = display.size()?;
 
     #[cfg(unix)]
     let (completion, wake) = crate::clipboard::Completion::channel()?;
@@ -303,135 +211,34 @@ where
     };
     #[cfg(not(unix))]
     let completion = crate::clipboard::Completion::local();
-    let mut reader = BufReader::new(reader);
-    let (server_protocol, handshake_error) = read_welcome_message(&mut reader)?;
-    match handshake_error {
-        // The one user-facing handshake failure is an old server after an
-        // upgrade — tell them the fix, not just the symptom.
-        Some(error) => {
-            crate::logging::event(
-                crate::logging::EventKind::ClientHandshakeRejected,
-                &[
-                    crate::logging::Field::Reason(crate::logging::Reason::VersionMismatch),
-                    crate::logging::Field::ProtocolVersion(u64::from(protocol::PROTOCOL_VERSION)),
-                ],
-            );
-            return Err(anyhow!(
-                "server: {error}\nAn older luvus server is likely still running — \
-                 run `luvus server restart` to load this version (your session is saved)."
-            ));
-        }
-        None if server_protocol == protocol::PROTOCOL_VERSION => {}
-        None => {
-            crate::logging::event(
-                crate::logging::EventKind::ClientHandshakeRejected,
-                &[
-                    crate::logging::Field::Reason(crate::logging::Reason::VersionMismatch),
-                    crate::logging::Field::ProtocolVersion(u64::from(server_protocol)),
-                ],
-            );
-            return Err(anyhow!(
-                "server protocol {server_protocol} does not match client protocol {}\n\
-                 Run `luvus server restart` to load this version (your session is saved).",
-                protocol::PROTOCOL_VERSION
-            ));
-        }
-    }
+    let reader = BufReader::new(reader);
 
-    let (probe_terminal, probe_graphics) = match read_handshake_message(&mut reader)? {
-        ServerMessage::Ready {
-            probe_terminal,
-            probe_graphics,
-        } => (probe_terminal, probe_graphics),
-        _ => return Err(anyhow!("unexpected handshake negotiation")),
-    };
-    let mut pending = Vec::new();
-    #[cfg(not(windows))]
-    let mut partial = crate::terminal::theme_probe::ColorAccumulator::default();
-    if probe_terminal && !input.started {
-        let probe = crate::terminal::theme_probe::probe();
-        if let Ok(mut colors) = input.colors.lock() {
-            colors.store(probe.colors);
-        }
-        write_cached_terminal_colors(&input.route, &mut writer)?;
-        pending = probe.pending;
-        #[cfg(not(windows))]
-        {
-            partial = probe.partial;
-        }
-    } else if probe_terminal {
-        // The sole input reader already owns stdin after initial attach.
-        write_cached_terminal_colors(&input.route, &mut writer)?;
-    }
-    // Graphics off: never ask the terminal, exactly like a build without them.
-    if probe_graphics && !input.started {
-        let (graphics, extra) = crate::terminal::theme_probe::probe_kitty_graphics();
-        input.graphics_supported = graphics == Some(true);
-        remember_graphics_supported(input.graphics_supported);
-        pending.extend(extra);
-        if crate::terminal::kitty_graphics::cell_size_query_required(
-            input.graphics_supported,
-            reported_ioctl_cells(),
-        ) {
-            let (cells, extra) = crate::terminal::theme_probe::probe_host_cell_size();
-            pending.extend(extra);
-            remember_cell_fallback(cells);
-        }
-    } else if probe_graphics {
-        // The input reader owns stdin after the first attach. Ask once; the
-        // answer arrives as input and reaches the server as `HostGraphics`.
-        let _ = crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout());
-        input.graphics_supported = graphics_supported();
-    }
-    protocol::write_message(
+    let outcome = host_display::negotiate_session(
+        reader,
         &mut writer,
-        &ClientMessage::HostGraphics {
-            supported: input.graphics_supported,
+        HandshakeRequest {
+            cols,
+            rows,
+            input_started: input.started,
         },
+        &input.capabilities,
+        Ok,
+        HandshakeProbes::host(),
     )?;
-    crate::logging::event(
-        crate::logging::EventKind::ClientHandshake,
-        &[
-            crate::logging::Field::ProtocolVersion(u64::from(protocol::PROTOCOL_VERSION)),
-            crate::logging::Field::Cols(u64::from(size.width)),
-            crate::logging::Field::Rows(u64::from(size.height)),
-        ],
-    );
-
-    // Cell pixels ride a post-handshake message, never `Hello`: both peers have
-    // now agreed on the protocol version, so this shape is safe to extend. The
-    // server needs it before the first split, not only after a resize.
-    protocol::write_message(&mut writer, &cell_pixels_message())?;
-
-    // Enable input protocols only after probing. That bounds the pending-input
-    // decoder to ordinary terminal key sequences and avoids mouse/paste replies
-    // becoming interleaved with OSC palette responses.
-    let _ = execute!(
-        std::io::stdout(),
-        EnableBracketedPaste,
-        EnableMouseCapture,
-        // Focus reporting: regaining focus (e.g. after moving the window or tabbing
-        // back) is our cue that the terminal may have been repainted underneath us,
-        // so we ask the server for a full frame (see the input loop).
-        EnableFocusChange,
-        crossterm::terminal::SetTitle(if selected == crate::session::DEFAULT_SESSION_NAME {
-            match std::env::var("TERM_PROGRAM") {
-                Ok(program) if program == "Apple_Terminal" => String::new(),
-                _ => "luvus".to_string(),
-            }
-        } else {
-            format!("luvus · {selected}")
-        })
-    );
-    #[cfg(windows)]
-    if !input.started {
-        input.windows_input_mode = Some(crate::terminal::host_input::enable_input_mode());
+    if let Some(generation) = outcome.delivered_color_generation {
+        input.route.note_delivered_terminal_colors(generation);
     }
-    // Let the terminal report Shift+Enter et al. as distinct keys, so agents get
-    // a real "new line" key instead of a bare CR (see `push_key_protocol`).
+    let mut reader = outcome.reader_state;
+    let pending = outcome.pending;
+    #[cfg(not(windows))]
+    let partial = outcome.partial;
+
+    // Enable input protocols only after probing so pending-input decoding stays
+    // bounded to ordinary terminal key sequences.
+    let initial_attach = !input.started;
+    display.enable_input_modes(host_display::session_window_title(selected), initial_attach);
     input.route.replace(Some(Box::new(writer)));
-    if !input.started {
-        crate::push_key_protocol();
+    if initial_attach {
         let route = input.route.clone();
         #[cfg(windows)]
         thread::spawn(move || input_loop(route, pending));
@@ -440,35 +247,12 @@ where
         input.started = true;
     }
 
-    // Main thread: paint frames as they arrive. A full frame repaints the screen; a
-    // diff writes only its changed cells straight to the terminal (no full re-blit,
-    // no reconstructed frame) — so a busy session costs O(changed cells), not O(screen).
-    // `last_cursor` parks IME when this frame hid the PTY caret: CUP onto the
-    // pane even after `?25l`, so composition does not follow chrome.
-    let mut last_cursor = None;
+    display.reset_cursor_tracking();
     let exit = loop {
         let message = protocol::read_message::<_, ServerMessage>(&mut reader);
         match message {
-            // A full frame repaints the whole screen; a diff writes *only its changed
-            // cells* straight to the terminal (O(changed), not a whole re-blit). Each
-            // is wrapped in a DEC 2026 synchronized update so it paints atomically.
             Ok(ServerMessage::Frame(frame)) => {
-                sync_begin();
-                let r = paint_host_frame(
-                    terminal,
-                    &frame_cells(&frame, truecolor),
-                    frame.cursor,
-                    frame.cursor_visible,
-                    true,
-                    &mut last_cursor,
-                    frame.cursor_style,
-                    host_cursor,
-                    |backend| {
-                        write_hyperlink_runs(backend, &frame, truecolor, allow_local_file_links)?;
-                        write_host_graphics(backend, &frame.graphics)
-                    },
-                );
-                sync_end();
+                let r = display.paint_frame(&frame, allow_local_file_links, false, false);
                 if r.is_err() {
                     crate::logging::event(
                         crate::logging::EventKind::ClientRenderFailed,
@@ -480,19 +264,7 @@ where
                 r?;
             }
             Ok(ServerMessage::FrameDiff(diff)) => {
-                sync_begin();
-                let r = paint_host_frame(
-                    terminal,
-                    &diff_cells(&diff, truecolor),
-                    diff.cursor,
-                    diff.cursor_visible,
-                    false,
-                    &mut last_cursor,
-                    diff.cursor_style,
-                    host_cursor,
-                    |backend| write_host_graphics(backend, &diff.graphics),
-                );
-                sync_end();
+                let r = display.paint_diff(&diff, false);
                 if r.is_err() {
                     crate::logging::event(
                         crate::logging::EventKind::ClientRenderFailed,
@@ -503,46 +275,31 @@ where
                 }
                 r?;
             }
-            Ok(ServerMessage::Notify(msg)) => crate::emit_notification(&msg),
-            Ok(ServerMessage::Sound(signal)) => crate::emit_sound(signal),
+            Ok(ServerMessage::Notify(msg)) => {
+                host_display::apply_host_effect(&HostEffect::Notify(msg), completion.clone())
+            }
+            Ok(ServerMessage::Sound(signal)) => {
+                host_display::apply_host_effect(&HostEffect::Sound(signal), completion.clone())
+            }
             Ok(ServerMessage::Clipboard(text)) => {
-                crate::emit_clipboard_to(&text, completion.clone());
-                if let Some(message) = completion.take() {
-                    crate::emit_notification(message);
-                }
+                host_display::apply_host_effect(&HostEffect::Clipboard(text), completion.clone())
             }
             Ok(ServerMessage::ClipboardTracked { text, receipt }) => {
                 let route = input.route.clone();
                 let generation = route.generation();
-                crate::emit_clipboard_tracked_to(&text, completion.clone(), move || {
+                host_display::apply_tracked_clipboard(&text, completion.clone(), move || {
                     route.send_if_generation(
                         generation,
                         ClientMessage::ClipboardSucceeded { receipt },
                     );
                 });
-                if let Some(message) = completion.take() {
-                    crate::emit_notification(message);
-                }
             }
-            Ok(ServerMessage::OpenUrl(url)) => crate::platform::open_url(&url),
+            Ok(ServerMessage::OpenUrl(url)) => {
+                host_display::apply_host_effect(&HostEffect::OpenUrl(url), completion.clone())
+            }
             Ok(ServerMessage::ProbeHostGraphics) => {
-                // Graphics were turned on after attach. Ask the terminal once;
-                // if this process already asked, report the answer it got.
-                let message =
-                    if crate::terminal::theme_probe::request_kitty_graphics(&mut std::io::stdout())
-                        .unwrap_or(false)
-                    {
-                        // A terminal that prints the unknown question as text is
-                        // healed by a full frame, as after regaining focus.
-                        crossterm::terminal::size()
-                            .ok()
-                            .map(|(cols, rows)| resize_message(cols, rows))
-                    } else {
-                        Some(ClientMessage::HostGraphics {
-                            supported: graphics_supported(),
-                        })
-                    };
-                if let Some(message) = message {
+                if let Some(message) = host_display::probe_host_graphics_reply(&input.capabilities)
+                {
                     input
                         .route
                         .send_if_generation(input.route.generation(), message);
@@ -595,7 +352,7 @@ struct InputRoute {
     writer: Arc<Mutex<RouteWriter>>,
     writer_ready: Arc<Condvar>,
     closed: Arc<AtomicBool>,
-    colors: std::sync::Arc<std::sync::Mutex<HostColorCache>>,
+    capabilities: HostCapabilities,
 }
 
 #[derive(Default)]
@@ -712,7 +469,7 @@ impl InputRoute {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        let Some(message) = event_message(event) else {
+        let Some(message) = self.capabilities.event_message(event) else {
             return true;
         };
         self.send_message(message)
@@ -879,50 +636,6 @@ impl InputRoute {
     }
 }
 
-/// Hand this thin client process to the same launch mode targeting another
-/// logical session. Unix replaces the process. Windows starts the successor
-/// and immediately lets this process exit, so the old terminal-input thread is
-/// never left reading alongside the new client. Local launches and `--remote`
-/// retain their existing arguments and SSH options.
-pub(super) fn switch_session_process(name: &str) -> Result<()> {
-    crate::session::validate_name(name).map_err(anyhow::Error::msg)?;
-    let raw: Vec<String> = std::env::args().collect();
-    let args = switched_args(&raw, name);
-    let exe = std::env::current_exe()?;
-    let mut command = std::process::Command::new(exe);
-    command.args(args).env_remove("LUVUS_SOCKET_PATH");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec().into())
-    }
-    #[cfg(not(unix))]
-    {
-        command.spawn()?;
-        Ok(())
-    }
-}
-
-fn switched_args(raw: &[String], name: &str) -> Vec<String> {
-    let mut out = vec!["--session".to_string(), name.to_string()];
-    let mut index = 1;
-    while index < raw.len() {
-        if raw[index] == "--session" {
-            index = (index + 2).min(raw.len());
-            continue;
-        }
-        if raw[index].starts_with("--session=") {
-            index += 1;
-            continue;
-        }
-        // Only replace an initial global selector. Later flags belong to the
-        // command itself, for example `pane report --session <native-id>`.
-        out.extend_from_slice(&raw[index..]);
-        break;
-    }
-    out
-}
-
 fn input_loop(
     route: InputRoute,
     pending: Vec<Event>,
@@ -936,10 +649,11 @@ fn input_loop(
     #[cfg(not(windows))]
     {
         let reports = route.clone();
+        let capabilities = route.capabilities.clone();
         crate::terminal::theme_probe::set_host_report_handler(move |report| {
             let message = match report {
                 crate::terminal::theme_probe::HostReport::Graphics(supported) => {
-                    remember_graphics_supported(supported);
+                    capabilities.remember_graphics_supported(supported);
                     ClientMessage::HostGraphics { supported }
                 }
             };
@@ -950,139 +664,10 @@ fn input_loop(
             partial,
             |event| route.send(event),
             |colors| {
-                let generation = route
-                    .colors
-                    .lock()
-                    .ok()
-                    .map(|mut cached| cached.store(Some(colors.clone())))
-                    .unwrap_or(0);
+                let generation = route.capabilities.store_colors(Some(colors.clone()));
                 route.publish_terminal_colors(generation, Some(colors))
             },
         );
-    }
-}
-
-fn handshake_terminal_colors(
-    colors: &std::sync::Arc<std::sync::Mutex<HostColorCache>>,
-) -> (u64, Option<crate::terminal::theme_probe::TerminalColors>) {
-    colors
-        .lock()
-        .map(|colors| (colors.generation, colors.colors.clone()))
-        .unwrap_or_default()
-}
-
-fn write_cached_terminal_colors<W: std::io::Write>(
-    route: &InputRoute,
-    writer: &mut W,
-) -> std::io::Result<()> {
-    let (generation, colors) = handshake_terminal_colors(&route.colors);
-    protocol::write_message(writer, &ClientMessage::TerminalColors(colors))?;
-    route.note_delivered_terminal_colors(generation);
-    Ok(())
-}
-
-fn hello_message(cols: u16, rows: u16) -> ClientMessage {
-    ClientMessage::Hello {
-        version: protocol::PROTOCOL_VERSION,
-        cols,
-        rows,
-    }
-}
-
-fn graphics_support_slot() -> &'static std::sync::Mutex<bool> {
-    static SLOT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
-    SLOT.get_or_init(|| std::sync::Mutex::new(false))
-}
-
-pub(crate) fn remember_graphics_supported(supported: bool) {
-    *graphics_support_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = supported;
-}
-
-pub(crate) fn graphics_supported() -> bool {
-    *graphics_support_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
-
-fn cell_fallback_slot() -> &'static std::sync::Mutex<Option<(u16, u16)>> {
-    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<(u16, u16)>>> =
-        std::sync::OnceLock::new();
-    SLOT.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-pub(super) fn remember_cell_fallback(size: Option<(u16, u16)>) {
-    *cell_fallback_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = size;
-}
-
-pub(crate) fn reported_ioctl_cells() -> Option<(u16, u16)> {
-    let (width, height) = protocol::local_cell_pixels();
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-fn resolved_cell_pixels() -> (u16, u16) {
-    if let Some(size) = reported_ioctl_cells() {
-        return size;
-    }
-    cell_fallback_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .unwrap_or((0, 0))
-}
-
-pub(super) fn cell_pixels_message() -> ClientMessage {
-    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
-    ClientMessage::CellPixels {
-        cell_width_px,
-        cell_height_px,
-    }
-}
-
-pub(super) fn resize_message(cols: u16, rows: u16) -> ClientMessage {
-    let (cell_width_px, cell_height_px) = resolved_cell_pixels();
-    ClientMessage::Resize {
-        cols,
-        rows,
-        cell_width_px,
-        cell_height_px,
-    }
-}
-
-pub(super) fn event_message(event: Event) -> Option<ClientMessage> {
-    event_message_with_image(event, crate::platform::clipboard_image)
-}
-
-fn event_message_with_image(
-    event: Event,
-    image: impl FnOnce() -> Option<Vec<u8>>,
-) -> Option<ClientMessage> {
-    match crate::terminal::host_key::normalize_platform_modifiers(event) {
-        Event::Key(k) if crate::clipboard_image::is_image_paste_key(&k) => image()
-            .map(ClientMessage::ClipboardImage)
-            .or(Some(ClientMessage::Key(k))),
-        Event::Key(k) => Some(ClientMessage::Key(k)),
-        Event::Mouse(m) => Some(ClientMessage::Mouse(m)),
-        Event::Resize(cols, rows) => {
-            crate::logging::event(
-                crate::logging::EventKind::ClientResize,
-                &[
-                    crate::logging::Field::Cols(u64::from(cols)),
-                    crate::logging::Field::Rows(u64::from(rows)),
-                ],
-            );
-            Some(resize_message(cols, rows))
-        }
-        Event::Paste(s) => Some(ClientMessage::Paste(s)),
-        // Regained focus: the window may have moved or been repainted while we
-        // were away, and luvus never saw it. Re-send the current size, which the
-        // server treats as a forced full repaint, healing any stale cells.
-        Event::FocusGained => crossterm::terminal::size()
-            .ok()
-            .map(|(cols, rows)| resize_message(cols, rows)),
-        _ => None,
     }
 }
 
@@ -1092,10 +677,6 @@ fn event_message_with_image(
 /// over the pipe unchanged.
 pub fn remote_bridge(sock: &Path) -> Result<()> {
     let conn = transport::connect(sock).map_err(|_| anyhow!("cannot connect to luvus server"))?;
-    // This is a dedicated stdio bridge process, never the server or a TUI.
-    // Either EOF must end the process. Dropping only the input-side clone
-    // leaves the output-side socket alive and can orphan the bridge forever
-    // when a suspended endpoint produces no more frames.
     let (closed, receiver) = std::sync::mpsc::sync_channel(2);
     let input_closed = closed.clone();
     let mut writer = conn.clone();
@@ -1114,18 +695,13 @@ pub fn remote_bridge(sock: &Path) -> Result<()> {
             let result = copy_and_flush(&mut reader, &mut std::io::stdout());
             let _ = closed.send(result);
         })?;
-    // Do not join the opposite direction: it may legitimately be blocked.
-    // Returning from this process-only role lets process teardown reclaim it
-    // on every platform without stopping the independent Luvus server.
     receiver
         .recv()
         .map_err(|_| anyhow!("bridge workers disconnected"))??;
     Ok(())
 }
 
-/// Copy a stream without adding user-space batching latency. `Read` may return
-/// any protocol fragment, so flushing per read preserves byte transparency
-/// while making every currently available chunk visible to the next hop.
+/// Copy a stream without adding user-space batching latency.
 fn copy_and_flush<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> std::io::Result<u64> {
     let mut buf = [0u8; 16 * 1024];
     let mut copied = 0u64;
@@ -1145,410 +721,16 @@ fn copy_and_flush<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> std::io:
     }
 }
 
-/// Begin/end a DEC 2026 synchronized update so a frame paints atomically (no
-/// tearing). Terminals without it ignore the sequence.
-pub(super) fn sync_begin() {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(b"\x1b[?2026h");
-    let _ = out.flush();
-}
-pub(super) fn sync_end() {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(b"\x1b[?2026l");
-    let _ = out.flush();
-}
-
-/// Build one ratatui `Cell` from wire fields (control chars → space; 256-color
-/// downsampling on non-truecolor terminals).
-pub(super) fn make_cell(sym: &str, fg: u32, bg: u32, mods: u16, truecolor: bool) -> Cell {
-    let adjust = |c| if truecolor { c } else { protocol::to_256(c) };
-    // ratatui panics on control chars in a symbol; the server filters, but never
-    // trust the wire. (Empty symbols are wide-char continuations and are already
-    // skipped by `frame_cells`/`diff_cells`, so they never reach here.)
-    let s = if sym.chars().any(|c| c.is_control()) {
-        " "
-    } else {
-        sym
-    };
-    let mut cell = Cell::default();
-    cell.set_symbol(s); // copies into the cell (no borrow), unlike `Cell::new`
-    cell.set_fg(adjust(protocol::unpack(fg)));
-    cell.set_bg(adjust(protocol::unpack(bg)));
-    cell.modifier = protocol::unpack_mods(mods);
-    cell
-}
-
-/// Every cell of a full frame as `(x, y, Cell)`.
-pub(super) fn frame_cells(frame: &FrameData, truecolor: bool) -> Vec<(u16, u16, Cell)> {
-    frame
-        .cells
-        .iter()
-        .enumerate()
-        // An empty symbol is a wide-char continuation (the cell right of a
-        // double-width glyph — the renderer marks it so). It must NOT be drawn:
-        // the glyph already covers that column, and blitting a space there would
-        // overwrite the glyph's right half and shift the row. Skipping it also
-        // makes the next real cell non-contiguous, so crossterm re-anchors with a
-        // MoveTo — keeping the whole row aligned.
-        .filter(|(_, c)| !c.symbol.is_empty())
-        .map(|(i, c)| {
-            let i = i as u16;
-            (
-                i % frame.width,
-                i / frame.width,
-                make_cell(&c.symbol, c.fg, c.bg, c.mods, truecolor),
-            )
-        })
-        .collect()
-}
-
-/// Only the changed cells of a diff as `(x, y, Cell)` — the whole point: O(changed).
-pub(super) fn diff_cells(diff: &FrameDiff, truecolor: bool) -> Vec<(u16, u16, Cell)> {
-    let w = diff.width as u32;
-    let mut cells = Vec::new();
-    for run in &diff.runs {
-        for (k, sym) in run.symbols.iter().enumerate() {
-            if sym.is_empty() {
-                continue; // wide-char continuation — see `frame_cells`
-            }
-            let i = run.start + k as u32;
-            cells.push((
-                (i % w) as u16,
-                (i / w) as u16,
-                make_cell(sym, run.fg, run.bg, run.mods, truecolor),
-            ));
-        }
-    }
-    cells
-}
-
-fn valid_host_hyperlink(uri: &str, allow_local_files: bool) -> bool {
-    uri.len() <= 4_096
-        && !uri.is_empty()
-        && !uri.chars().any(char::is_control)
-        && ((allow_local_files && crate::links::file_uri_path(uri).is_some())
-            || crate::platform::is_openable_url(uri))
-}
-
-/// Whether file URIs from a server on this machine also name files on the
-/// machine that owns the outer terminal. A local socket proves where the client
-/// process runs, not where its terminal emulator runs, so only direct terminal
-/// ownership evidence opts in. SSH and tmux remain unknown and fail closed.
-pub(super) fn host_terminal_shares_local_filesystem() -> bool {
-    host_terminal_shares_local_filesystem_with(|key| std::env::var_os(key))
-}
-
-fn host_terminal_shares_local_filesystem_with(
-    mut read_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
-) -> bool {
-    let has_value =
-        |value: Option<std::ffi::OsString>| value.is_some_and(|value| !value.is_empty());
-    // Windows Terminal is local, but it claims a `Ctrl`+click on any hyperlink
-    // under the pointer instead of forwarding it (microsoft/terminal#9396), and
-    // it does not open these `file://` targets either: a projected path turns
-    // the gesture into a silent no-op. Leave the click to luvus.
-    if [
-        "SSH_CONNECTION",
-        "SSH_CLIENT",
-        "SSH_TTY",
-        "TMUX",
-        "WT_SESSION",
-    ]
-    .into_iter()
-    .any(|key| has_value(read_env(key)))
-    {
-        return false;
-    }
-
-    // These variables are created by the terminal emulator for a direct local
-    // child. Generic TERM/COLORTERM values are deliberately insufficient: SSH
-    // transports them too, and their absence must remain unknown rather than
-    // silently opting into a host-handled file URI.
-    [
-        "TERM_PROGRAM",
-        "KITTY_WINDOW_ID",
-        "VTE_VERSION",
-        "KONSOLE_VERSION",
-    ]
-    .into_iter()
-    .any(|key| has_value(read_env(key)))
-}
-
-fn write_osc8<W: Write>(
-    writer: &mut W,
-    uri: Option<&str>,
-    allow_local_files: bool,
-) -> std::io::Result<()> {
-    writer.write_all(b"\x1b]8;;")?;
-    if let Some(uri) = uri.filter(|uri| valid_host_hyperlink(uri, allow_local_files)) {
-        writer.write_all(uri.as_bytes())?;
-    }
-    writer.write_all(b"\x1b\\")
-}
-
-/// Overlay sparse OSC 8 runs after the ordinary cell blit and before the final
-/// cursor placement. The server sends a full frame whenever this projection
-/// changes, so clearing that frame also clears links which disappeared without
-/// changing their visible label. This must not show the cursor: the following
-/// CUP is the position where a new bar may appear.
-pub(super) fn write_hyperlink_runs<B>(
-    backend: &mut B,
-    frame: &FrameData,
-    truecolor: bool,
-    allow_local_file_links: bool,
-) -> std::io::Result<()>
-where
-    B: Backend<Error = std::io::Error> + Write,
-{
-    if frame.width == 0 || frame.hyperlinks.is_empty() {
-        return Ok(());
-    }
-    let size = backend.size()?;
-    for run in &frame.hyperlinks {
-        write_osc8(backend, Some(&run.uri), allow_local_file_links)?;
-        let cells = (run.start..run.end)
-            .filter_map(|index| {
-                let cell = frame.cells.get(index as usize)?;
-                if cell.symbol.is_empty() {
-                    return None;
-                }
-                let x = (index % u32::from(frame.width)) as u16;
-                let y = (index / u32::from(frame.width)) as u16;
-                (x < size.width && y < size.height).then(|| {
-                    (
-                        x,
-                        y,
-                        make_cell(&cell.symbol, cell.fg, cell.bg, cell.mods, truecolor),
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        let draw_result = backend.draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)));
-        let close_result = write_osc8(backend, None, allow_local_file_links);
-        draw_result?;
-        close_result?;
-    }
-    Ok(())
-}
-
-/// Visible in-bounds pane cell. Does not remap a compact/mobile row-0/1 caret
-/// onto the status line, and does not invent a prompt row.
-fn ime_position(cursor: Option<(u16, u16)>, tw: u16, th: u16) -> Option<(u16, u16)> {
-    cursor.filter(|(x, y)| *x < tw && *y < th)
-}
-
-/// Styles actually written to the host during this client session.
-#[derive(Default)]
-pub(crate) struct AppliedHostCursor {
-    last: Option<protocol::HostCursorStyle>,
-    /// A DECSCUSR other than CSI 0 q was written.
-    shape_changed: bool,
-    /// OSC 12 was written. OSC 112 on exit is not sent unless this is set.
-    color_changed: bool,
-}
-
-pub(crate) fn write_host_graphics(
-    out: &mut impl std::io::Write,
-    graphics: &[u8],
-) -> std::io::Result<()> {
-    if graphics.is_empty() {
-        return Ok(());
-    }
-    out.write_all(graphics)
-}
-
-pub(crate) fn apply_host_cursor(
-    out: &mut impl std::io::Write,
-    style: protocol::HostCursorStyle,
-    session: &mut AppliedHostCursor,
-) -> std::io::Result<()> {
-    if session.last == Some(style) {
-        return Ok(());
-    }
-    let previous = session.last.replace(style);
-    // CSI 0 q restores the host terminal default. It is not a steady block:
-    // the parser treats 0 as "use the configured cursor" and 2 as the explicit
-    // steady block. Beam and underline stay explicit so the bar can breathe.
-    let shape = if !style.explicit {
-        "\u{1b}[0 q"
-    } else {
-        match (style.shape, style.blinking) {
-            (1, true) => "\u{1b}[3 q",
-            (1, false) => "\u{1b}[4 q",
-            (2, true) => "\u{1b}[5 q",
-            (2, false) => "\u{1b}[6 q",
-            (_, true) => "\u{1b}[1 q",
-            (_, false) => "\u{1b}[2 q",
-        }
-    };
-    write!(out, "{shape}")?;
-    if shape != "\u{1b}[0 q" {
-        session.shape_changed = true;
-    }
-    match style.color {
-        Some(color) => {
-            write!(out, "\u{1b}]12;#{:06x}\u{1b}\\", color & 0x00ff_ffff)?;
-            session.color_changed = true;
-        }
-        None if previous.is_some_and(|previous| previous.color.is_some()) => {
-            write!(out, "\u{1b}]112\u{1b}\\")?;
-        }
-        None => {}
-    }
-    Ok(())
-}
-
-/// Give the host terminal its own cursor back before leaving the alternate screen.
-pub(super) fn restore_applied_host_cursor(
-    out: &mut impl std::io::Write,
-    session: &AppliedHostCursor,
-) -> std::io::Result<()> {
-    if session.shape_changed {
-        write!(out, "\u{1b}[0 q")?;
-    }
-    if session.color_changed {
-        write!(out, "\u{1b}]112\u{1b}\\")?;
-    }
-    if session.shape_changed || session.color_changed {
-        out.flush()?;
-    }
-    Ok(())
-}
-
-fn restore_host_cursor<B: Backend>(
-    backend: &mut B,
-    width: u16,
-    height: u16,
-    cursor: Option<(u16, u16)>,
-    cursor_visible: bool,
-    last_cursor: &mut Option<(u16, u16)>,
-) -> std::result::Result<(), B::Error> {
-    match ime_position(cursor, width, height) {
-        Some((x, y)) => {
-            *last_cursor = Some((x, y));
-            backend.set_cursor_position(Position::new(x, y))?;
-            if cursor_visible {
-                backend.show_cursor()
-            } else {
-                backend.hide_cursor()
-            }
-        }
-        None => {
-            if let Some((x, y)) = *last_cursor {
-                if x < width && y < height {
-                    backend.set_cursor_position(Position::new(x, y))?;
-                }
-            }
-            backend.hide_cursor()
-        }
-    }
-}
-
-/// Write `cells` straight to the terminal via the backend (no full re-blit / no
-/// ratatui double-buffer), position the cursor, and flush. `clear` first wipes the
-/// screen (full frame / resync); diffs paint over what's already there.
-///
-/// Hide, write cells, CUP to the pane PTY (hidden still parks), then show/hide.
-/// `backend.draw` walks the hardware cursor onto the last cell (e.g. a
-/// `working` spinner); IME must not observe that cell.
-///
-/// Cursor shape is not applied here. [`paint_host_frame`] writes it after the
-/// final CUP and before the cursor is shown.
-pub(super) fn paint<B>(
-    terminal: &mut Terminal<B>,
-    cells: &[(u16, u16, Cell)],
-    cursor: Option<(u16, u16)>,
-    cursor_visible: bool,
-    clear: bool,
-    last_cursor: &mut Option<(u16, u16)>,
-) -> Result<()>
-where
-    B: Backend,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
-    // Clamp to the terminal size so a resize race can't index out of bounds.
-    let size = terminal.size()?;
-    let (tw, th) = (size.width, size.height);
-    let backend = terminal.backend_mut();
-    backend.hide_cursor()?;
-    if clear {
-        backend.clear()?;
-    }
-    backend.draw(
-        cells
-            .iter()
-            .filter(|(x, y, _)| *x < tw && *y < th)
-            .map(|(x, y, c)| (*x, *y, c)),
-    )?;
-    restore_host_cursor(backend, tw, th, cursor, cursor_visible, last_cursor)?;
-    backend.flush()?;
-    Ok(())
-}
-
-/// Hide, draw cells, run `overlay` while the cursor stays hidden, CUP to the
-/// final cell, then write DECSCUSR / OSC 12 only if that cursor will be shown.
-/// A hidden caret only parks its position, so a new bar cannot cover a cell
-/// from the previous frame.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_host_frame<B, F>(
-    terminal: &mut Terminal<B>,
-    cells: &[(u16, u16, Cell)],
-    cursor: Option<(u16, u16)>,
-    cursor_visible: bool,
-    clear: bool,
-    last_cursor: &mut Option<(u16, u16)>,
-    style: protocol::HostCursorStyle,
-    host_cursor: &mut AppliedHostCursor,
-    overlay: F,
-) -> Result<()>
-where
-    B: Backend<Error = std::io::Error> + Write,
-    F: FnOnce(&mut B) -> std::io::Result<()>,
-{
-    let size = terminal.size()?;
-    let (tw, th) = (size.width, size.height);
-    let backend = terminal.backend_mut();
-    backend.hide_cursor()?;
-    if clear {
-        backend.clear()?;
-    }
-    backend.draw(
-        cells
-            .iter()
-            .filter(|(x, y, _)| *x < tw && *y < th)
-            .map(|(x, y, c)| (*x, *y, c)),
-    )?;
-    overlay(backend)?;
-    match ime_position(cursor, tw, th) {
-        Some((x, y)) => {
-            *last_cursor = Some((x, y));
-            backend.set_cursor_position(Position::new(x, y))?;
-            if cursor_visible {
-                apply_host_cursor(backend, style, host_cursor)?;
-                backend.show_cursor()?;
-            } else {
-                backend.hide_cursor()?;
-            }
-        }
-        None => {
-            if let Some((x, y)) = *last_cursor {
-                if x < tw && y < th {
-                    backend.set_cursor_position(Position::new(x, y))?;
-                }
-            }
-            backend.hide_cursor()?;
-        }
-    }
-    Backend::flush(backend)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod host_cursor_style {
+    use super::host_display::{
+        apply_host_cursor, restore_applied_host_cursor, AppliedHostCursor, HostDisplay,
+    };
+
     fn cursor_style_bytes(style: crate::ipc::protocol::HostCursorStyle) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut session = super::AppliedHostCursor::default();
-        super::apply_host_cursor(&mut out, style, &mut session).unwrap();
+        let mut session = AppliedHostCursor::default();
+        apply_host_cursor(&mut out, style, &mut session).unwrap();
         out
     }
 
@@ -1576,23 +758,23 @@ mod host_cursor_style {
 
     #[test]
     fn exit_restores_shape_only_after_a_change_and_color_only_after_osc12() {
-        let mut session = super::AppliedHostCursor::default();
+        let mut session = AppliedHostCursor::default();
         let mut out = Vec::new();
-        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        restore_applied_host_cursor(&mut out, &session).unwrap();
         assert!(out.is_empty());
 
-        super::apply_host_cursor(
+        apply_host_cursor(
             &mut out,
             crate::ipc::protocol::HostCursorStyle::default(),
             &mut session,
         )
         .unwrap();
         out.clear();
-        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        restore_applied_host_cursor(&mut out, &session).unwrap();
         assert!(out.is_empty());
 
-        let mut session = super::AppliedHostCursor::default();
-        super::apply_host_cursor(
+        let mut session = AppliedHostCursor::default();
+        apply_host_cursor(
             &mut Vec::new(),
             crate::ipc::protocol::HostCursorStyle {
                 shape: 2,
@@ -1603,12 +785,12 @@ mod host_cursor_style {
             &mut session,
         )
         .unwrap();
-        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        restore_applied_host_cursor(&mut out, &session).unwrap();
         assert_eq!(out, b"\x1b[0 q");
 
         out.clear();
-        let mut session = super::AppliedHostCursor::default();
-        super::apply_host_cursor(
+        let mut session = AppliedHostCursor::default();
+        apply_host_cursor(
             &mut Vec::new(),
             crate::ipc::protocol::HostCursorStyle {
                 color: Some(0x00ff_ffff),
@@ -1617,7 +799,7 @@ mod host_cursor_style {
             &mut session,
         )
         .unwrap();
-        super::restore_applied_host_cursor(&mut out, &session).unwrap();
+        restore_applied_host_cursor(&mut out, &session).unwrap();
         assert_eq!(out, b"\x1b]112\x1b\\");
     }
 
@@ -1734,56 +916,36 @@ mod host_cursor_style {
             cursor: Position::ORIGIN,
             visible: true,
         };
-        let mut terminal = Terminal::with_options(
+        let terminal = Terminal::with_options(
             backend,
             TerminalOptions {
                 viewport: Viewport::Fixed(Rect::new(0, 0, 8, 4)),
             },
         )
         .unwrap();
-        let mut last_cursor = None;
-        let mut last_style = super::AppliedHostCursor::default();
-        super::paint_host_frame(
-            &mut terminal,
-            &cells,
-            Some((3, 1)),
-            false,
-            false,
-            &mut last_cursor,
-            style,
-            &mut last_style,
-            |backend| {
+        let mut display = HostDisplay::with_terminal(terminal, true, false);
+        display
+            .paint_styled_frame(&cells, Some((3, 1)), false, false, style, |backend| {
                 backend.set_cursor_position(Position::new(0, 0))?;
                 Ok(())
-            },
-        )
-        .unwrap();
-        let hidden = terminal.backend_mut().bytes.clone();
-        let hidden = String::from_utf8(hidden).unwrap();
+            })
+            .unwrap();
+        let hidden = String::from_utf8(display.backend().bytes.clone()).unwrap();
         assert!(hidden.contains("\u{1b}[2;4H"), "{hidden:?}");
         assert!(!hidden.contains("\u{1b}[5 q"), "{hidden:?}");
         assert!(!hidden.contains("\u{1b}[?25h"), "{hidden:?}");
-        assert!(last_style.last.is_none());
-        assert!(!last_style.shape_changed);
-        assert!(!last_style.color_changed);
+        assert!(display.applied_cursor().last.is_none());
+        assert!(!display.applied_cursor().shape_changed);
+        assert!(!display.applied_cursor().color_changed);
 
-        terminal.backend_mut().bytes.clear();
-        super::paint_host_frame(
-            &mut terminal,
-            &cells,
-            Some((3, 1)),
-            true,
-            false,
-            &mut last_cursor,
-            style,
-            &mut last_style,
-            |backend| {
+        display.backend_mut().bytes.clear();
+        display
+            .paint_styled_frame(&cells, Some((3, 1)), true, false, style, |backend| {
                 backend.set_cursor_position(Position::new(0, 0))?;
                 Ok(())
-            },
-        )
-        .unwrap();
-        let shown = String::from_utf8(terminal.backend_mut().bytes.clone()).unwrap();
+            })
+            .unwrap();
+        let shown = String::from_utf8(display.backend().bytes.clone()).unwrap();
         let cup = shown.rfind("\u{1b}[2;4H").expect(&shown);
         let style_at = shown
             .find("\u{1b}[5 q\u{1b}]12;#ffffff\u{1b}\\")
@@ -1797,12 +959,33 @@ mod host_cursor_style {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::host_display::{
+        diff_cells, frame_cells, is_handshake_io_error, read_handshake_message,
+        read_welcome_message, write_handshake_message, HostCapabilities,
+    };
+    use super::{copy_and_flush, ClientMessage, InputRoute, ServerMessage};
+    use crate::ipc::protocol::{self, PROTOCOL_VERSION};
+    use std::cell::RefCell;
+    use std::io::{Cursor, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[test]
+    fn host_capabilities_are_isolated_per_client_instance() {
+        let first = HostCapabilities::default();
+        let second = HostCapabilities::default();
+        first.remember_graphics_supported(true);
+        first.remember_cell_fallback(Some((12, 24)));
+        assert!(first.graphics_supported());
+        assert!(!second.graphics_supported());
+        assert_eq!(first.cell_fallback(), Some((12, 24)));
+        assert_eq!(second.cell_fallback(), None);
+    }
+
     #[test]
     fn clipboard_receipt_waits_for_busy_input_writer() {
-        use super::{ClientMessage, InputRoute};
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
-
         #[derive(Clone, Default)]
         struct Capture(Arc<Mutex<Vec<u8>>>);
         impl Write for Capture {
@@ -1828,15 +1011,13 @@ mod tests {
         route.finish_write(generation, writer);
         let bytes = capture.0.lock().unwrap().clone();
         assert!(matches!(
-            crate::ipc::protocol::read_message(&mut std::io::Cursor::new(bytes)).unwrap(),
+            protocol::read_message(&mut Cursor::new(bytes)).unwrap(),
             ClientMessage::ClipboardSucceeded { receipt: 42 }
         ));
     }
 
     #[test]
     fn clipboard_completion_wakes_idle_and_partial_frame_reads() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1844,15 +1025,12 @@ mod tests {
             let (source, mut server) = UnixStream::pair().unwrap();
             let (completion, wake) = crate::clipboard::Completion::channel().unwrap();
             let mut frame = Vec::new();
-            crate::ipc::protocol::write_message(
-                &mut frame,
-                &super::ServerMessage::Notify("server message".into()),
-            )
-            .unwrap();
+            protocol::write_message(&mut frame, &ServerMessage::Notify("server message".into()))
+                .unwrap();
             server.write_all(&frame[..prefix]).unwrap();
             let (notified, received) = mpsc::channel();
             let retained = completion.clone();
-            let reader_thread = std::thread::spawn(move || {
+            let reader_thread = thread::spawn(move || {
                 let mut reader = super::CompletionReader {
                     source: Box::new(source),
                     wake,
@@ -1861,17 +1039,12 @@ mod tests {
                         notified.send(message.to_owned()).unwrap();
                     },
                 };
-                let message =
-                    crate::ipc::protocol::read_message::<_, super::ServerMessage>(&mut reader)
-                        .unwrap();
-                assert!(
-                    matches!(message, super::ServerMessage::Notify(text) if text == "server message")
-                );
+                let message = protocol::read_message::<_, ServerMessage>(&mut reader).unwrap();
+                assert!(matches!(message, ServerMessage::Notify(text) if text == "server message"));
                 assert_eq!(reader.read(&mut []).unwrap(), 0);
             });
             retained.publish("clipboard failed");
             let notification = received.recv_timeout(Duration::from_secs(3));
-            // Always unblock the reader even when the wakeup assertion fails.
             server.write_all(&frame[prefix..]).unwrap();
             reader_thread.join().unwrap();
             assert_eq!(notification.unwrap(), "clipboard failed");
@@ -1879,17 +1052,6 @@ mod tests {
             assert_eq!(retained.take(), None);
         }
     }
-
-    use super::{
-        copy_and_flush, is_handshake_io_error, read_handshake_message, read_welcome_message,
-        write_handshake_message,
-    };
-    use crate::ipc::protocol::{ClientMessage, PROTOCOL_VERSION};
-    use std::cell::RefCell;
-    use std::io::{Cursor, Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::rc::Rc;
-    use std::thread;
 
     #[test]
     fn empty_remote_stream_is_classified_as_a_handshake_failure() {
@@ -1917,7 +1079,7 @@ mod tests {
         }
 
         let mut frozen = Vec::new();
-        crate::ipc::protocol::write_message(
+        protocol::write_message(
             &mut frozen,
             &FrozenServerMessage::Welcome {
                 version: 5,
@@ -1931,7 +1093,7 @@ mod tests {
         );
 
         let mut v0141 = Vec::new();
-        crate::ipc::protocol::write_message(
+        protocol::write_message(
             &mut v0141,
             &V0141ServerMessage::Welcome {
                 version: 17,
@@ -1981,8 +1143,7 @@ mod tests {
 
     #[test]
     fn rgb_color_depth_is_consistent_for_full_and_diff_frames() {
-        use super::{diff_cells, frame_cells};
-        use crate::ipc::protocol::{self, pack, CellData, DiffRun, FrameData, FrameDiff};
+        use crate::ipc::protocol::{pack, CellData, DiffRun, FrameData, FrameDiff};
         use ratatui::style::Color;
 
         let (fg, bg) = (Color::Rgb(17, 34, 51), Color::Rgb(68, 85, 102));
@@ -1998,7 +1159,7 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
         let diff = FrameDiff {
@@ -2013,7 +1174,7 @@ mod tests {
             }],
             cursor: None,
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
         for truecolor in [true, false] {
@@ -2029,9 +1190,6 @@ mod tests {
         }
     }
 
-    /// The blit skips wide-char continuation cells (empty symbol) instead of
-    /// drawing a space into the glyph's right half — the emoji-glitch fix. The
-    /// real char after the emoji stays at its column.
     #[test]
     fn blit_skips_wide_char_continuation() {
         use crate::ipc::protocol::{pack, CellData, FrameData};
@@ -2042,7 +1200,6 @@ mod tests {
             bg: pack(Color::Reset),
             mods: 0,
         };
-        // Row: [🔴][continuation ""][A][B]
         let frame = FrameData {
             width: 4,
             height: 1,
@@ -2050,15 +1207,14 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        let cells = super::frame_cells(&frame, true);
+        let cells = frame_cells(&frame, true);
         let syms: Vec<(u16, String)> = cells
             .iter()
             .map(|(x, _, cell)| (*x, cell.symbol().to_string()))
             .collect();
-        // The continuation cell (x=1) is absent; the emoji, A, B keep their x.
         assert!(
             !syms.iter().any(|(x, _)| *x == 1),
             "continuation cell skipped"
@@ -2070,14 +1226,12 @@ mod tests {
 
     #[test]
     fn streaming_copy_handles_bidirectional_bridge_traffic() {
-        // `client_side` simulates the local server socket the bridge connects to;
-        // `server_side` is the (fake) server on the other end.
         let (client_side, mut server_side) = UnixStream::pair().unwrap();
         let srv = thread::spawn(move || {
             let mut got = [0u8; 5];
-            server_side.read_exact(&mut got).unwrap(); // the forwarded input
-            server_side.write_all(b"world").unwrap(); // the reply
-            got // drop server_side after → client read EOFs, relay returns
+            server_side.read_exact(&mut got).unwrap();
+            server_side.write_all(b"world").unwrap();
+            got
         });
 
         let mut reader = client_side.try_clone().unwrap();
@@ -2165,16 +1319,8 @@ mod tests {
         assert_eq!(state.flushes, 3, "two chunk flushes plus the EOF flush");
     }
 
-    /// A real scratch server must negotiate a client-owned terminal palette and
-    /// return a frame. The byte-transparent bridge is covered separately by
-    /// `relay_pumps_both_directions`.
-    /// This remains Unix-only because the surrounding relay tests use
-    /// `UnixStream`. A filtered copy of the current test executable runs the
-    /// real server, so this works in a clean target directory without requiring
-    /// a separate `cargo build` first.
     #[test]
     fn real_server_accepts_a_terminal_palette() {
-        use crate::ipc::protocol::{self, ClientMessage, ServerMessage, PROTOCOL_VERSION};
         use std::process::{Command, Stdio};
 
         let bin = std::env::current_exe().unwrap();
@@ -2192,10 +1338,7 @@ mod tests {
         )
         .unwrap();
 
-        // Keep startup diagnostics out of pipes, which can fill and block the
-        // child. Only a bounded excerpt is read if startup fails.
         let diagnostics = std::fs::File::create(home.join("startup.log")).unwrap();
-        // A real server on a scratch home.
         let server = Command::new(&bin)
             .args([
                 "--exact",
@@ -2205,8 +1348,6 @@ mod tests {
             ])
             .env("LUVUS_TEST_PALETTE_SERVER", "1")
             .env("LUVUS_HOME", &home)
-            // An agent pane inherits the live session's socket. The scratch
-            // server and its cleanup must never escape this test home.
             .env_remove("LUVUS_SOCKET_PATH")
             .env_remove("LUVUS_SESSION")
             .env_remove("LUVUS_PANE_ID")
@@ -2259,7 +1400,6 @@ mod tests {
         let mut writer = conn.clone();
         let mut reader = std::io::BufReader::new(conn);
 
-        // Drive the same handshake used by local and SSH-relayed clients.
         protocol::write_message(
             &mut writer,
             &ClientMessage::Hello {
@@ -2271,8 +1411,6 @@ mod tests {
         .unwrap();
         writer.flush().unwrap();
 
-        // Welcome is backward-decodable, then the server explicitly requests
-        // the palette from the terminal displaying this remote client.
         match protocol::read_message::<_, ServerMessage>(&mut reader).unwrap() {
             ServerMessage::Welcome { version, error } => {
                 assert_eq!(version, PROTOCOL_VERSION);
@@ -2318,17 +1456,14 @@ mod tests {
             got_frame,
             "the server returned a real frame after palette negotiation"
         );
-
-        // `server` kills only the child handle spawned above, even if an
-        // assertion panics. It never addresses an inherited production socket.
     }
 
     #[test]
     fn reconnect_handshake_uses_the_latest_cached_host_colors() {
-        let cached = std::sync::Arc::new(std::sync::Mutex::new(super::HostColorCache::default()));
-        let route = super::InputRoute {
-            colors: std::sync::Arc::clone(&cached),
-            ..super::InputRoute::default()
+        let capabilities = HostCapabilities::default();
+        let route = InputRoute {
+            capabilities: capabilities.clone(),
+            ..InputRoute::default()
         };
         let latest = crate::terminal::theme_probe::TerminalColors {
             fg: [3, 3, 3],
@@ -2336,17 +1471,15 @@ mod tests {
             palette: [[0; 3]; 16],
             palette_mask: 1,
         };
-        if let Ok(mut slot) = route.colors.lock() {
-            slot.store(Some(latest.clone()));
-        }
-        assert_eq!(super::handshake_terminal_colors(&cached).1, Some(latest));
+        route.capabilities.store_colors(Some(latest.clone()));
+        assert_eq!(capabilities.colors_with_generation().1, Some(latest));
     }
 
     #[test]
     fn handoff_keeps_the_latest_terminal_colors_until_the_writer_returns() {
         #[derive(Clone, Default)]
-        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(bytes);
                 Ok(bytes.len())
@@ -2361,7 +1494,7 @@ mod tests {
             palette: [[0; 3]; 16],
             palette_mask: 0,
         };
-        let route = super::InputRoute::default();
+        let route = InputRoute::default();
         let first = Capture::default();
         route.replace(Some(Box::new(first.clone())));
         assert!(route.publish_terminal_colors(1, Some(colors(1))));
@@ -2372,17 +1505,14 @@ mod tests {
         let second = Capture::default();
         route.replace(Some(Box::new(second.clone())));
         let bytes = second.0.lock().unwrap().clone();
-        let mut cursor = std::io::Cursor::new(bytes);
-        match super::protocol::read_message::<_, ClientMessage>(&mut cursor).unwrap() {
+        let mut cursor = Cursor::new(bytes);
+        match protocol::read_message::<_, ClientMessage>(&mut cursor).unwrap() {
             ClientMessage::TerminalColors(Some(reported)) => assert_eq!(reported.bg, [3, 3, 3]),
             _ => panic!("expected the newest host colors"),
         }
         assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
     }
 
-    /// Subprocess entry point for `real_server_accepts_a_terminal_palette`.
-    /// The ordinary test-suite invocation returns immediately; only the
-    /// explicitly marked child process enters the blocking server loop.
     #[test]
     fn terminal_palette_server_helper() {
         if std::env::var_os("LUVUS_TEST_PALETTE_SERVER").is_some() {
@@ -2393,8 +1523,13 @@ mod tests {
 
 #[cfg(test)]
 mod render_tests {
+    use super::host_display::{
+        diff_cells, frame_cells, switched_args, HostCapabilities, HostDisplay,
+    };
     use super::*;
+    use crate::ipc::protocol::{FrameData, FrameDiff};
     use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
 
     #[test]
     fn input_waits_for_busy_receipt_writer_and_wakes_on_route_change() {
@@ -2609,7 +1744,6 @@ mod render_tests {
                     done_tx.send(()).unwrap();
                 });
                 let completed = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
-                // Always release and join the workers, including on regression.
                 release_tx.send(()).unwrap();
                 sending.join().unwrap();
                 replacing.join().unwrap();
@@ -2683,8 +1817,9 @@ mod render_tests {
 
     #[test]
     fn paste_event_preserves_windows_paths_quotes_and_unicode() {
+        let capabilities = HostCapabilities::default();
         let command = r#".\.venv\Scripts\python.exe .\youtube_folder_uploader.py --folder "E:\Vídeos\Pendientes €""#;
-        let message = event_message(Event::Paste(command.to_string()));
+        let message = capabilities.event_message(Event::Paste(command.to_string()));
         assert!(matches!(
             message,
             Some(ClientMessage::Paste(text)) if text == command
@@ -2693,16 +1828,17 @@ mod render_tests {
 
     #[test]
     fn image_paste_chord_uses_binary_data_and_falls_back_to_the_key() {
+        let capabilities = HostCapabilities::default();
         let key = ratatui::crossterm::event::KeyEvent::new(
             ratatui::crossterm::event::KeyCode::Char('v'),
             ratatui::crossterm::event::KeyModifiers::CONTROL,
         );
         assert!(matches!(
-            event_message_with_image(Event::Key(key), || Some(vec![1, 2, 3])),
+            capabilities.event_message_with_image(Event::Key(key), || Some(vec![1, 2, 3])),
             Some(ClientMessage::ClipboardImage(bytes)) if bytes == [1, 2, 3]
         ));
         assert!(matches!(
-            event_message_with_image(Event::Key(key), || None),
+            capabilities.event_message_with_image(Event::Key(key), || None),
             Some(ClientMessage::Key(fallback)) if fallback == key
         ));
     }
@@ -2763,7 +1899,7 @@ mod render_tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
         let f1 = FrameData {
@@ -2773,45 +1909,35 @@ mod render_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 0)),
             cursor_visible: true,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
 
-        let mut term = Terminal::new(TestBackend::new(3, 1)).unwrap();
-        let mut last_cursor = None;
-        // Paint a full frame, then apply a diff that changes only one cell.
-        paint(
-            &mut term,
-            &frame_cells(&f0, true),
-            f0.cursor,
-            f0.cursor_visible,
-            true,
-            &mut last_cursor,
-        )
-        .unwrap();
+        let mut display =
+            HostDisplay::with_terminal(Terminal::new(TestBackend::new(3, 1)).unwrap(), true, false);
+        display
+            .paint_cells(&frame_cells(&f0, true), f0.cursor, f0.cursor_visible, true)
+            .unwrap();
         let diff = FrameDiff {
             width: 3,
             height: 1,
             runs: protocol::diff_runs(&f0, &f1),
             cursor: f1.cursor,
             cursor_visible: f1.cursor_visible,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        paint(
-            &mut term,
-            &diff_cells(&diff, true),
-            diff.cursor,
-            diff.cursor_visible,
-            false,
-            &mut last_cursor,
-        )
-        .unwrap();
+        display
+            .paint_cells(
+                &diff_cells(&diff, true),
+                diff.cursor,
+                diff.cursor_visible,
+                false,
+            )
+            .unwrap();
 
-        // The terminal now shows f1 — the client stays correct without ever
-        // re-blitting the whole frame.
         let got = protocol::frame_from_buffer(
-            term.backend().buffer(),
+            display.backend().buffer(),
             None,
             false,
             protocol::HostCursorStyle::default(),
@@ -2822,7 +1948,10 @@ mod render_tests {
 
 #[cfg(test)]
 mod paint_tests {
-    use super::{host_terminal_shares_local_filesystem_with, paint, write_osc8};
+    use super::host_display::{
+        diff_cells, frame_cells, host_terminal_shares_local_filesystem_with, ime_position,
+        write_osc8, HostDisplay,
+    };
     use crate::ipc::protocol::{self, FrameData, FrameDiff};
     use ratatui::backend::{Backend, TestBackend};
     use ratatui::layout::Position;
@@ -2895,8 +2024,6 @@ mod paint_tests {
                 _ => None,
             }
         }));
-        // Windows Terminal would take the Ctrl+click for itself, even when
-        // another variable on its own would count as local terminal evidence.
         assert!(!host_terminal_shares_local_filesystem_with(|key| {
             match key {
                 "TERM_PROGRAM" => Some(std::ffi::OsString::from("vscode")),
@@ -2908,7 +2035,8 @@ mod paint_tests {
 
     #[test]
     fn pty_visible_cursor_is_restored_after_spinner_like_diff() {
-        let mut term = Terminal::new(TestBackend::new(8, 8)).unwrap();
+        let mut display =
+            HostDisplay::with_terminal(Terminal::new(TestBackend::new(8, 8)).unwrap(), true, false);
         let mut cells = vec![cell(" "); 64];
         let f0 = FrameData {
             width: 8,
@@ -2917,23 +2045,15 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        let mut last = None;
-        paint(
-            &mut term,
-            &super::frame_cells(&f0, true),
-            f0.cursor,
-            f0.cursor_visible,
-            true,
-            &mut last,
-        )
-        .unwrap();
+        display
+            .paint_cells(&frame_cells(&f0, true), f0.cursor, f0.cursor_visible, true)
+            .unwrap();
 
-        // Crossterm's draw walks the hardware cursor onto each cell. TestBackend
-        // does not, so park it on the bottom-right spinner cell the same way.
-        term.backend_mut()
+        display
+            .backend_mut()
             .set_cursor_position(Position::new(7, 7))
             .unwrap();
 
@@ -2945,7 +2065,7 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
         let diff = FrameDiff {
@@ -2954,29 +2074,29 @@ mod paint_tests {
             runs: protocol::diff_runs(&f0, &f1),
             cursor: Some((1, 4)),
             cursor_visible: true,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        paint(
-            &mut term,
-            &super::diff_cells(&diff, true),
-            diff.cursor,
-            diff.cursor_visible,
-            false,
-            &mut last,
-        )
-        .unwrap();
+        display
+            .paint_cells(
+                &diff_cells(&diff, true),
+                diff.cursor,
+                diff.cursor_visible,
+                false,
+            )
+            .unwrap();
 
         assert_eq!(
-            term.backend_mut().get_cursor_position().unwrap(),
+            display.backend_mut().get_cursor_position().unwrap(),
             Position::new(1, 4)
         );
-        assert!(term.backend().cursor_visible());
+        assert!(display.backend().cursor_visible());
     }
 
     #[test]
     fn hidden_pty_cursor_does_not_show_a_luvus_caret() {
-        let mut term = Terminal::new(TestBackend::new(8, 8)).unwrap();
+        let mut display =
+            HostDisplay::with_terminal(Terminal::new(TestBackend::new(8, 8)).unwrap(), true, false);
         let mut cells = vec![cell(" "); 64];
         let f0 = FrameData {
             width: 8,
@@ -2985,22 +2105,16 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        let mut last = None;
-        paint(
-            &mut term,
-            &super::frame_cells(&f0, true),
-            f0.cursor,
-            f0.cursor_visible,
-            true,
-            &mut last,
-        )
-        .unwrap();
-        assert!(term.backend().cursor_visible());
+        display
+            .paint_cells(&frame_cells(&f0, true), f0.cursor, f0.cursor_visible, true)
+            .unwrap();
+        assert!(display.backend().cursor_visible());
 
-        term.backend_mut()
+        display
+            .backend_mut()
             .set_cursor_position(Position::new(7, 7))
             .unwrap();
 
@@ -3012,7 +2126,7 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
         let diff = FrameDiff {
@@ -3021,30 +2135,29 @@ mod paint_tests {
             runs: protocol::diff_runs(&f0, &f1),
             cursor: Some((1, 4)),
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        paint(
-            &mut term,
-            &super::diff_cells(&diff, true),
-            diff.cursor,
-            diff.cursor_visible,
-            false,
-            &mut last,
-        )
-        .unwrap();
+        display
+            .paint_cells(
+                &diff_cells(&diff, true),
+                diff.cursor,
+                diff.cursor_visible,
+                false,
+            )
+            .unwrap();
 
         assert_eq!(
-            term.backend_mut().get_cursor_position().unwrap(),
+            display.backend_mut().get_cursor_position().unwrap(),
             Position::new(1, 4)
         );
-        assert!(!term.backend().cursor_visible());
+        assert!(!display.backend().cursor_visible());
     }
 
     #[test]
     fn out_of_bounds_cursor_hides_caret() {
-        let mut term = Terminal::new(TestBackend::new(8, 8)).unwrap();
-        let mut last = None;
+        let mut display =
+            HostDisplay::with_terminal(Terminal::new(TestBackend::new(8, 8)).unwrap(), true, false);
         let cells = vec![cell(" "); 64];
         let f0 = FrameData {
             width: 8,
@@ -3053,32 +2166,28 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 4)),
             cursor_visible: true,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        paint(
-            &mut term,
-            &super::frame_cells(&f0, true),
-            f0.cursor,
-            f0.cursor_visible,
-            true,
-            &mut last,
-        )
-        .unwrap();
+        display
+            .paint_cells(&frame_cells(&f0, true), f0.cursor, f0.cursor_visible, true)
+            .unwrap();
 
-        paint(&mut term, &[], Some((99, 99)), false, false, &mut last).unwrap();
+        display
+            .paint_cells(&[], Some((99, 99)), false, false)
+            .unwrap();
 
         assert_eq!(
-            term.backend_mut().get_cursor_position().unwrap(),
+            display.backend_mut().get_cursor_position().unwrap(),
             Position::new(1, 4)
         );
-        assert!(!term.backend().cursor_visible());
+        assert!(!display.backend().cursor_visible());
     }
 
     #[test]
     fn hidden_in_view_pty_parks_without_showing() {
-        let mut term = Terminal::new(TestBackend::new(8, 8)).unwrap();
-        let mut last = None;
+        let mut display =
+            HostDisplay::with_terminal(Terminal::new(TestBackend::new(8, 8)).unwrap(), true, false);
         let cells = vec![cell(" "); 64];
         let f0 = FrameData {
             width: 8,
@@ -3087,34 +2196,28 @@ mod paint_tests {
             hyperlinks: Vec::new(),
             cursor: Some((3, 5)),
             cursor_visible: false,
-            cursor_style: crate::ipc::protocol::HostCursorStyle::default(),
+            cursor_style: protocol::HostCursorStyle::default(),
             graphics: Vec::new(),
         };
-        paint(
-            &mut term,
-            &super::frame_cells(&f0, true),
-            f0.cursor,
-            f0.cursor_visible,
-            true,
-            &mut last,
-        )
-        .unwrap();
+        display
+            .paint_cells(&frame_cells(&f0, true), f0.cursor, f0.cursor_visible, true)
+            .unwrap();
 
         assert_eq!(
-            term.backend_mut().get_cursor_position().unwrap(),
+            display.backend_mut().get_cursor_position().unwrap(),
             Position::new(3, 5)
         );
-        assert!(!term.backend().cursor_visible());
+        assert!(!display.backend().cursor_visible());
     }
 
     #[test]
     fn tab_row_caret_stays_put_on_a_tall_screen() {
-        assert_eq!(super::ime_position(Some((3, 0)), 80, 24), Some((3, 0)));
-        assert_eq!(super::ime_position(Some((3, 1)), 80, 24), Some((3, 1)));
+        assert_eq!(ime_position(Some((3, 0)), 80, 24), Some((3, 0)));
+        assert_eq!(ime_position(Some((3, 1)), 80, 24), Some((3, 1)));
     }
 
     #[test]
     fn grok_prompt_caret_stays_put() {
-        assert_eq!(super::ime_position(Some((4, 20)), 80, 24), Some((4, 20)));
+        assert_eq!(ime_position(Some((4, 20)), 80, 24), Some((4, 20)));
     }
 }
