@@ -716,6 +716,10 @@ fn run_git_bytes_truncating(
         .arg("color.ui=false")
         .arg("-c")
         .arg("core.quotepath=false")
+        // A repository's own config can name a file-monitor command, and
+        // `status` and `diff` would run it. Background scans never do.
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .args(args)
         .current_dir(cwd)
         .env("LC_ALL", "C")

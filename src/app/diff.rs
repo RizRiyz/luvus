@@ -225,11 +225,14 @@ impl App {
             .as_deref()
             .is_none_or(|root| !crate::platform::same_path(root, &visible_root));
         if self.git_status_inflight && !root_changed {
+            // A change can land while Git runs. Scan once more when due.
+            self.git_status_pending = true;
             return;
         }
         if !force && !root_changed && !self.git_status_due(&visible_root) {
             return;
         }
+        self.git_status_pending = false;
         if root_changed {
             self.git_status_interval = GIT_STATUS_MIN_INTERVAL;
             self.git_status_not_repo = false;
@@ -272,22 +275,57 @@ impl App {
     /// the workspace. Otherwise each unchanged result doubles the wait, up to
     /// `GIT_STATUS_MAX_INTERVAL`. A folder that is not a Git repository is not
     /// scanned again until a `.git` entry appears in it or above it.
+    ///
+    /// A request that arrives early is kept, and the runtime loop starts it
+    /// when it is due, so a change followed by silence is still shown.
     fn git_status_due(&mut self, root: &Path) -> bool {
         let now = std::time::Instant::now();
-        let elapsed = now.duration_since(self.last_git_status_at);
-        if elapsed < GIT_STATUS_MIN_INTERVAL {
-            return false;
-        }
-        if elapsed < self.git_status_interval && !self.active_workspace_has_working_agent() {
+        if now < self.git_status_due_at() {
+            self.git_status_pending = true;
             return false;
         }
         if self.git_status_not_repo && !git_marker_exists(root) {
             // Checking for `.git` costs a few metadata reads, unlike starting
             // Git. Restart the timer so the check also keeps this cadence.
+            // Nothing is left to retry until new activity asks again.
             self.last_git_status_at = now;
+            self.git_status_pending = false;
             return false;
         }
         true
+    }
+
+    /// When the next background scan may start.
+    fn git_status_due_at(&self) -> std::time::Instant {
+        let wait = if self.git_status_interval <= GIT_STATUS_MIN_INTERVAL
+            || self.active_workspace_has_working_agent()
+        {
+            GIT_STATUS_MIN_INTERVAL
+        } else {
+            self.git_status_interval
+        };
+        self.last_git_status_at + wait
+    }
+
+    /// When the runtime loop must wake to start a held-back background scan.
+    /// `None` while nothing waits, a scan runs, or FILES and DIFF are hidden.
+    pub(crate) fn git_status_retry_at(&self) -> Option<std::time::Instant> {
+        let has_active_workspace = self
+            .workspaces
+            .get(self.active_ws)
+            .is_some_and(|workspace| !workspace.tabs.is_empty());
+        (self.git_status_pending
+            && !self.git_status_inflight
+            && has_active_workspace
+            && self.files_or_diff_visible())
+        .then(|| self.git_status_due_at())
+    }
+
+    /// Start a held-back background scan once it is due.
+    pub(crate) fn retry_pending_git_status(&mut self, now: std::time::Instant) {
+        if self.git_status_retry_at().is_some_and(|due| due <= now) {
+            self.refresh_diff_status(false);
+        }
     }
 
     fn active_workspace_has_working_agent(&self) -> bool {
@@ -304,6 +342,13 @@ impl App {
     /// returns to the shortest interval.
     pub(super) fn note_git_status_activity(&mut self) {
         self.git_status_interval = GIT_STATUS_MIN_INTERVAL;
+    }
+
+    /// Input sent to a pane through the API counts as typing once it lands.
+    pub(super) fn note_pane_input_result<T, E>(&mut self, result: &Result<T, E>) {
+        if result.is_ok() {
+            self.note_git_status_activity();
+        }
     }
 
     pub fn apply_diff_status(
@@ -358,8 +403,15 @@ impl App {
                 self.file_git_status = tint;
                 self.diff.error = None;
                 self.git_status_not_repo = false;
+                // Each file's fingerprint includes its size and modification
+                // time, so it also catches an edit that keeps the line counts.
+                let files_changed = snapshot.files.len() != old_fingerprints.len()
+                    || snapshot
+                        .files
+                        .iter()
+                        .any(|file| old_fingerprints.get(&file.key) != Some(&file.fingerprint));
                 self.git_status_interval =
-                    next_git_status_interval(self.git_status_interval, changed);
+                    next_git_status_interval(self.git_status_interval, changed || files_changed);
                 let review =
                     crate::diff::notes::review_id_for(&snapshot.repo_id, &snapshot.worktree_id);
                 if self.diff.loaded_review.as_deref() != Some(review.as_str()) {
@@ -2438,9 +2490,11 @@ fn next_git_status_interval(current: std::time::Duration, changed: bool) -> std:
 }
 
 /// Whether `root` or a folder above it has a `.git` entry. Git looks for the
-/// same entry, a folder or a worktree's file, when it finds a repository.
+/// same entry, a folder or a worktree's file, when it finds a repository. Git
+/// walks up from the real folder, so a linked root is resolved first.
 fn git_marker_exists(root: &Path) -> bool {
-    root.ancestors()
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    real.ancestors()
         .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
 }
 

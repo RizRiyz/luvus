@@ -1625,6 +1625,8 @@ pub struct App {
     git_status_interval: Duration,
     /// The last background scan found no Git repository at the active root.
     git_status_not_repo: bool,
+    /// A background refresh was held back and should start when it is due.
+    git_status_pending: bool,
     /// When the FILES tree last re-read its on-screen directories, to catch files
     /// created or deleted outside luvus (docs/38). Gated so a huge repo isn't
     /// re-scanned every tick.
@@ -2289,6 +2291,7 @@ impl App {
                 .unwrap_or_else(Instant::now),
             git_status_interval: diff::GIT_STATUS_MIN_INTERVAL,
             git_status_not_repo: false,
+            git_status_pending: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -3182,6 +3185,7 @@ impl App {
                 .unwrap_or_else(Instant::now),
             git_status_interval: diff::GIT_STATUS_MIN_INTERVAL,
             git_status_not_repo: false,
+            git_status_pending: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),

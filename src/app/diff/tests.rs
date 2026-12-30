@@ -2782,3 +2782,230 @@ fn not_a_repository_errors_are_recognized_in_old_and_new_git_wording() {
     ));
     assert!(!is_not_a_repository(""));
 }
+
+#[test]
+fn a_files_change_retints_right_away_after_scans_slowed_down() {
+    let _env = crate::persist::test_env("diff-status-files-change");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let root = app.ws().cwd.clone();
+    app.diff.status_root = Some(root.clone());
+    app.git_status_interval = GIT_STATUS_MAX_INTERVAL;
+    idle_for(&mut app, std::time::Duration::from_secs(3));
+    let generation = app.diff.status_generation;
+
+    app.after_fs_change(&root.join("created-by-files.txt"));
+
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "scans right away"
+    );
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+}
+
+#[test]
+fn a_held_back_status_scan_runs_when_due_without_more_activity() {
+    let _env = crate::persist::test_env("diff-status-retry");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.client_files_visible = true;
+    app.diff.status_root = Some(app.ws().cwd.clone());
+    app.git_status_interval = GIT_STATUS_MAX_INTERVAL;
+    idle_for(&mut app, std::time::Duration::from_secs(3));
+    let generation = app.diff.status_generation;
+
+    app.refresh_diff_status(false);
+    assert_eq!(app.diff.status_generation, generation, "too early to scan");
+    assert!(app.git_status_pending, "the request is kept");
+    let due = app
+        .git_status_retry_at()
+        .expect("the loop knows when to retry");
+    assert_eq!(due, app.last_git_status_at + GIT_STATUS_MAX_INTERVAL);
+    let now = std::time::Instant::now();
+    assert!(app
+        .next_runtime_deadline(now, true)
+        .is_some_and(|deadline| deadline <= due));
+
+    app.retry_pending_git_status(now);
+    assert_eq!(app.diff.status_generation, generation, "still not due");
+
+    idle_for(&mut app, std::time::Duration::from_secs(20));
+    app.retry_pending_git_status(std::time::Instant::now());
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "the held-back scan runs"
+    );
+    assert!(!app.git_status_pending);
+    assert!(
+        app.git_status_retry_at().is_none(),
+        "nothing waits while Git runs"
+    );
+}
+
+#[test]
+fn a_status_request_during_a_running_scan_is_kept_for_later() {
+    let _env = crate::persist::test_env("diff-status-inflight-pending");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.diff.status_root = Some(app.ws().cwd.clone());
+    app.git_status_inflight = true;
+    let generation = app.diff.status_generation;
+
+    app.refresh_diff_status(true);
+
+    assert_eq!(app.diff.status_generation, generation);
+    assert!(app.git_status_pending);
+}
+
+#[test]
+fn an_edit_that_keeps_line_counts_still_counts_as_a_change() {
+    let _env = crate::persist::test_env("diff-status-same-size-edit");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    install_snapshot(&mut app);
+    let root = app.ws().cwd.clone();
+    let snapshot = app.diff.snapshot.clone().unwrap();
+    let token = app.diff.status_generation;
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL * 2);
+
+    // Same paths, status, and counts, so the snapshot fingerprint is equal.
+    // The file's own fingerprint moves with its size and modification time.
+    let mut edited = snapshot;
+    edited.files[0].fingerprint = "edited-in-place".into();
+    app.apply_diff_status(token, root, Ok(edited));
+
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+}
+
+#[test]
+fn input_sent_through_the_api_counts_as_typing() {
+    let _env = crate::persist::test_env("diff-status-api-input");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let pane = app.layout().focus.0.to_string();
+
+    app.git_status_interval = GIT_STATUS_MAX_INTERVAL;
+    assert!(app
+        .dispatch(
+            "pane.send_input",
+            &serde_json::json!({"pane": "missing", "text": "x"})
+        )
+        .is_err());
+    assert_eq!(
+        app.git_status_interval, GIT_STATUS_MAX_INTERVAL,
+        "nothing was typed"
+    );
+
+    app.dispatch(
+        "pane.send_input",
+        &serde_json::json!({"pane": pane, "text": "x"}),
+    )
+    .unwrap();
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+}
+
+#[cfg(unix)]
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "luvus-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_notices_a_repository_created_above_its_real_path() {
+    let base = unique_temp_dir("diff-linked-root");
+    if git_marker_exists(&base) {
+        let _ = std::fs::remove_dir_all(&base);
+        return; // The test needs a folder with no repository above it.
+    }
+    let real = base.join("physical").join("project");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = base.join("alias");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(!git_marker_exists(&link));
+
+    std::fs::create_dir(base.join("physical").join(".git")).unwrap();
+
+    assert!(
+        git_marker_exists(&link),
+        "Git finds the repository from the link"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A repository whose own `.git/config` sets `key` to a script that leaves a
+/// marker file when Git runs it. Returns the repository and the marker path.
+#[cfg(unix)]
+fn repo_with_planted_command(tag: &str, key: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = unique_temp_dir(tag);
+    let marker = dir.join("command-ran");
+    let script = dir.join("planted.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+    git(&["config", key, script.to_str().unwrap()]);
+    (dir, marker)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_status_scan_never_runs_a_repository_fsmonitor_command() {
+    let (repo, marker) = repo_with_planted_command("diff-fsmonitor", "core.fsmonitor");
+
+    let snapshot = crate::diff::git::scan(&repo, 1).expect("the scan still works");
+
+    assert!(snapshot
+        .files
+        .iter()
+        .any(|file| file.key.layer == DiffLayer::Worktree));
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor ran during the status scan"
+    );
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_change_markers_never_run_a_repository_diff_command() {
+    let (repo, marker) = repo_with_planted_command("file-ext-diff", "diff.external");
+
+    let changes = crate::git::local::file_changes(&repo.join("a.txt"));
+
+    assert!(
+        !changes.is_empty(),
+        "the built-in diff still finds the edit"
+    );
+    assert!(!marker.exists(), "diff.external ran for the change markers");
+    let _ = std::fs::remove_dir_all(&repo);
+}
