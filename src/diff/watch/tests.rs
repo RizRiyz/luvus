@@ -197,6 +197,18 @@ fn temp_repo(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn a_watch_that_stops_working_asks_for_one_scan() {
+    let shared = Shared::new(Box::new(|| {}));
+    shared.set_status(WatchStatus::Active);
+    shared.fail();
+    assert_eq!(shared.status(), WatchStatus::Failed);
+    assert!(
+        shared.take_change(),
+        "so a change it already saw is not lost"
+    );
+}
+
+#[test]
 fn lost_events_make_the_watch_start_again() {
     let shared = Shared::new(Box::new(|| {}));
     shared.set_status(WatchStatus::Active);
@@ -634,10 +646,12 @@ fn an_edit_to_an_included_config_file_makes_the_watch_out_of_date() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Swap `a/` and `b/` under a running watch, then write only into `folder`.
+/// Returns whether that write was reported, or `None` when this file system
+/// cannot swap folders.
 #[cfg(target_os = "linux")]
-#[test]
-fn two_folders_that_swap_places_both_stay_watched() {
-    let dir = temp_repo("exchange");
+fn swap_then_write(folder: &str) -> Option<bool> {
+    let dir = temp_repo(&format!("exchange-{folder}"));
     std::fs::create_dir_all(dir.join("a")).unwrap();
     std::fs::create_dir_all(dir.join("b")).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -671,22 +685,31 @@ fn two_folders_that_swap_places_both_stay_watched() {
             "this file system cannot swap folders: {}",
             std::io::Error::last_os_error()
         );
-        return;
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
     }
     rx.recv_timeout(wait).expect("the swap is reported");
     std::thread::sleep(std::time::Duration::from_millis(500));
     while rx.try_recv().is_ok() {}
     let _ = watch.take_change();
 
-    for folder in ["a", "b"] {
-        std::fs::write(dir.join(folder).join("new.txt"), "new\n").unwrap();
-        rx.recv_timeout(wait)
-            .unwrap_or_else(|_| panic!("a new file in {folder}/ was not reported"));
-        assert!(watch.take_change());
-    }
-
+    std::fs::write(dir.join(folder).join("new.txt"), "new\n").unwrap();
+    let reported = rx.recv_timeout(wait).is_ok();
     drop(watch);
     let _ = std::fs::remove_dir_all(&dir);
+    Some(reported)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_folders_that_swap_places_both_stay_watched() {
+    // Each folder gets its own run, so a late event from one can never
+    // stand in for a missing watch on the other.
+    for folder in ["a", "b"] {
+        if let Some(reported) = swap_then_write(folder) {
+            assert!(reported, "a new file in {folder}/ was not reported");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

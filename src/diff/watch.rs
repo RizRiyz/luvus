@@ -188,6 +188,13 @@ impl Shared {
         }
     }
 
+    /// The watch stopped working. Report it once, so the app rescans
+    /// anything the watch already saw and timed scans take over.
+    fn fail(&self) {
+        self.set_status(WatchStatus::Failed);
+        self.signal();
+    }
+
     /// The watch no longer matches the repository: changes were lost, ignore
     /// rules changed, or a watched folder went away. The app scans, then
     /// starts a fresh watch.

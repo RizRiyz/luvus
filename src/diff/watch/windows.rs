@@ -78,8 +78,8 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
     std::thread::Builder::new()
         .name("luvus-repo-watch".to_string())
         .spawn(move || {
-            if let Some(status) = run(&root, &shared, &stop) {
-                shared.set_status(status);
+            if run(&root, &shared, &stop) == Some(WatchStatus::Failed) {
+                shared.fail();
             }
         })
         .ok()?;

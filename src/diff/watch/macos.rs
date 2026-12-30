@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::mpsc;
 use std::sync::Arc;
 
-use super::{Shared, Spec, WatchStatus};
+use super::{Shared, Spec};
 
 type CFIndex = isize;
 type CFAllocatorRef = *const c_void;
@@ -121,14 +121,14 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
         .spawn(move || {
             let (spec, listed) = match super::resolve_spec(&root, &shared) {
                 Ok(resolved) => resolved,
-                Err(_) => return shared.set_status(WatchStatus::Failed),
+                Err(_) => return shared.fail(),
             };
             if matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
                 return;
             }
             let git_cwd = spec.git_cwd.clone();
             let Some(stream) = Stream::start(spec, Arc::clone(&shared)) else {
-                return shared.set_status(WatchStatus::Failed);
+                return shared.fail();
             };
             shared.activate(&git_cwd, &listed);
             // Block until the app drops the watch.
