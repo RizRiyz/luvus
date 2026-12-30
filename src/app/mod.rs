@@ -1630,10 +1630,10 @@ pub struct App {
     /// Native watch on the active repository while FILES or DIFF is shown.
     /// While it works, only real changes start background Git scans.
     repo_watch: Option<crate::diff::watch::RepoWatch>,
-    /// When a watch was last replaced because a changed file sat in a folder
-    /// it skipped. Limits that replacement to once a minute, so a skip list
-    /// Git keeps producing can never restart the watch in a loop.
-    repo_watch_skip_restart_at: Option<Instant>,
+    /// Whether the watch skips the folder of a file the last scan reported
+    /// changed. Until it covers that file, pane activity keeps starting
+    /// scans within the usual limits.
+    repo_watch_skips_changes: bool,
     /// Whether FILES or DIFF was on screen at the last loop turn, so showing
     /// one again reads the status at once and hiding both stops the watch.
     git_status_shown: bool,
@@ -2303,7 +2303,7 @@ impl App {
             git_status_not_repo: false,
             git_status_pending: false,
             repo_watch: None,
-            repo_watch_skip_restart_at: None,
+            repo_watch_skips_changes: false,
             git_status_shown: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
@@ -3200,7 +3200,7 @@ impl App {
             git_status_not_repo: false,
             git_status_pending: false,
             repo_watch: None,
-            repo_watch_skip_restart_at: None,
+            repo_watch_skips_changes: false,
             git_status_shown: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))

@@ -59,9 +59,9 @@ enum Halt {
 }
 
 /// Watch until stopped. Returns the status to report when the loop ends on
-/// its own, or `None` when the app stopped it.
+/// its own, or `None` when the app stopped it or the status is already set.
 fn run(root: &Path, shared: &Shared, stop: &OwnedFd) -> Option<WatchStatus> {
-    let Ok(spec) = super::resolve_spec(root, shared) else {
+    let Ok((spec, listed)) = super::resolve_spec(root, shared) else {
         return Some(WatchStatus::Failed);
     };
     let Some(mut watcher) = Inotify::new(spec) else {
@@ -74,11 +74,19 @@ fn run(root: &Path, shared: &Shared, stop: &OwnedFd) -> Option<WatchStatus> {
             Err(Halt::Stopped) => return None,
             Err(Halt::Failed) => return Some(WatchStatus::Failed),
         }
-        if let Some(wd) = watcher.wd_of(dir) {
-            watcher.root_watches.insert(wd);
-        }
+        let Some(wd) = watcher.wd_of(dir) else {
+            if dir.is_dir() {
+                // It exists but cannot be watched: timed scans take over.
+                return Some(WatchStatus::Failed);
+            }
+            // The checkout moved during setup. Whatever is at its path
+            // now needs a fresh watch.
+            shared.go_stale();
+            return None;
+        };
+        watcher.root_watches.insert(wd);
     }
-    shared.activate();
+    shared.activate(&watcher.spec.git_cwd, &listed);
     let mut buffer = EventBuffer([0; 64 * 1024]);
     loop {
         let mut polls = [
@@ -165,7 +173,7 @@ impl Inotify {
             if walked.is_multiple_of(STOP_CHECK_EVERY) && stopped(stop) {
                 return Err(Halt::Stopped);
             }
-            if classify(&self.spec, &shared.ignored(), &dir) == Relevance::Ignore {
+            if classify(&self.spec, &shared.skips(), &dir) == Relevance::Ignore {
                 continue;
             }
             self.add_watch(&dir)?;
@@ -202,6 +210,24 @@ impl Inotify {
         // The same folder seen again (after a move) keeps its watch number.
         self.folders.insert(wd, dir.to_path_buf());
         Ok(())
+    }
+
+    /// Stop watching a folder that moved away, and every folder below it.
+    /// Their watches would report later changes under the old path, even
+    /// when the folder moved into an ignored place. A move to a visible
+    /// place adds it again under its new path.
+    fn remove_tree(&mut self, dir: &Path) {
+        let gone: Vec<i32> = self
+            .folders
+            .iter()
+            .filter(|(_, path)| path.starts_with(dir))
+            .map(|(wd, _)| *wd)
+            .collect();
+        for wd in gone {
+            // SAFETY: plain syscall on this watch's own descriptor.
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+            self.folders.remove(&wd);
+        }
     }
 
     /// Read and act on every queued event, one buffer at a time, checking
@@ -288,9 +314,19 @@ impl Inotify {
             .filter(|event| event.mask & libc::IN_ISDIR != 0 && event.mask & appeared != 0)
             .filter_map(|event| event.path.clone())
             .collect();
+        let index_changed = events.iter().any(|event| {
+            event
+                .path
+                .as_ref()
+                .is_some_and(|path| self.spec.touches_index(path))
+        });
         // Ask Git about new folders first, so a first `target/` is skipped
         // before any watch is added inside it.
-        shared.note_new_folders(&self.spec, &new_folders);
+        let reopened = shared.prepare_batch(&self.spec, &new_folders, index_changed);
+        for dir in reopened {
+            // A skipped folder now holds tracked files: watch their folders.
+            self.add_tree(&dir, shared, stop)?;
+        }
         for event in events {
             if event.mask & libc::IN_Q_OVERFLOW != 0 {
                 // Events were lost, and new folders may be unwatched.
@@ -315,6 +351,9 @@ impl Inotify {
             let Some(path) = event.path else {
                 continue;
             };
+            if event.mask & libc::IN_ISDIR != 0 && event.mask & libc::IN_MOVED_FROM != 0 {
+                self.remove_tree(&path);
+            }
             if event.mask & libc::IN_ISDIR != 0 && event.mask & appeared != 0 {
                 self.add_tree(&path, shared, stop)?;
             }

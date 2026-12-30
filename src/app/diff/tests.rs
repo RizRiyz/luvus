@@ -3240,35 +3240,36 @@ fn a_good_scan_starts_a_watch_and_replaces_a_stale_one() {
 }
 
 #[test]
-fn a_watch_that_skips_a_changed_file_is_replaced_at_most_once_a_minute() {
-    use crate::diff::watch::{RepoWatch, WatchStatus};
+fn a_watch_that_skips_a_changed_file_leaves_scans_to_pane_activity() {
+    use crate::diff::watch::WatchStatus;
     let (_env, mut app) = app_with_watch("diff-watch-skipped", WatchStatus::Active, false);
     let root = app.ws().cwd.clone();
     let snapshot = app.diff.snapshot.clone().unwrap();
     let token = app.diff.status_generation;
-    // The snapshot holds `src/lib.rs`, as after `git add -f src/lib.rs` with
-    // `src/` ignored when the watch started.
-    app.repo_watch.as_ref().unwrap().skip_for_test("src");
-
     app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+    assert!(app.repo_watch_covers_active_root());
 
-    assert!(app.repo_watch_skip_restart_at.is_some());
-    assert!(
-        !app.repo_watch
-            .as_ref()
-            .is_some_and(|watch| watch.skips("src/lib.rs")),
-        "a fresh watch replaced the stale skip list"
-    );
-
-    let stuck = RepoWatch::for_test(root.clone(), WatchStatus::Active, false);
-    stuck.skip_for_test("src");
-    app.repo_watch = Some(stuck);
-    app.apply_diff_status(token, root, Ok(snapshot));
+    // The snapshot holds `src/lib.rs`, in a folder the watch skips, as just
+    // after `git add -f src/lib.rs` with `src/` ignored.
+    app.repo_watch.as_ref().unwrap().skip_for_test("src");
+    let token = app.diff.status_generation;
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
     assert!(
         app.repo_watch
             .as_ref()
-            .is_some_and(|watch| watch.skips("src/lib.rs")),
-        "within the minute the watch is kept, so it never restarts in a loop"
+            .is_some_and(|watch| watch.status() == WatchStatus::Active),
+        "the watch is kept, so it never restarts in a loop"
+    );
+    assert!(
+        !app.repo_watch_covers_active_root(),
+        "edits there would go unseen, so the watch does not cover the root"
+    );
+    let generation = app.diff.status_generation;
+    idle_for(&mut app, std::time::Duration::from_secs(60));
+    app.ensure_file_tree();
+    assert_ne!(
+        app.diff.status_generation, generation,
+        "pane activity scans again"
     );
 }
 

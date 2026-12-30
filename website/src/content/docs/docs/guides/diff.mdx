@@ -18,15 +18,18 @@ the layer shown on each row.
 While FILES or DIFF is visible, Luvus reads the Git status in the background.
 On macOS, Linux, and Windows the system tells Luvus when something in the
 repository changes, and Luvus checks only then. Changes inside folders Git
-ignores, such as build output, never start a check. The watch only learns which
-paths changed; it never reads file contents. Checks run at most every two
+ignores, such as build output, never start a check, except edits to files Git
+tracks there. The watch only learns which paths changed; it never reads file
+contents. Checks run at most every two
 seconds while you type in a pane or an agent in the workspace is working, and
 further apart, up to 16 seconds, while they keep finding nothing new.
 
 On other systems, or when a repository cannot be watched (for example past
-Linux's per-user watch limit), Luvus checks on a timer instead: every two
-seconds while you type or an agent works, slowing to every 16 seconds when
-nothing changes. A folder that is not a Git repository is not checked again
+Linux's per-user watch limit), activity in a pane starts the checks instead,
+such as typing or an agent working. They run at most every two seconds, and
+further apart, up to 16 seconds, while they keep finding nothing new. While
+every pane is quiet nothing is checked, so a change made elsewhere shows with
+the next activity. A folder that is not a Git repository is not checked again
 until a `.git` folder appears, for example after `git init`. Press `r` in the
 list to check now.
 

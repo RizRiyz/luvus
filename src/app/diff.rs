@@ -367,6 +367,7 @@ impl App {
             return false;
         };
         watch.status() == crate::diff::watch::WatchStatus::Active
+            && !self.repo_watch_skips_changes
             && !self.git_status_not_repo
             && self
                 .diff
@@ -379,8 +380,8 @@ impl App {
     }
 
     /// Keep one native watch on the repository FILES or DIFF shows. A watch
-    /// on another repository, one whose ignore rules changed, or one that
-    /// skips the folder of a changed file is replaced.
+    /// on another repository, or one whose ignore rules changed, is
+    /// replaced.
     pub(super) fn sync_repo_watch(&mut self) {
         let wanted = self
             .diff
@@ -392,44 +393,37 @@ impl App {
             (Some(watch), Some(root)) => {
                 crate::platform::same_path(watch.root(), root)
                     && watch.status() != crate::diff::watch::WatchStatus::Stale
-                    && !self.repo_watch_skips_a_changed_file(watch)
             }
             _ => false,
         };
-        if keep {
-            return;
-        }
-        if let Some(old) = self.repo_watch.take() {
-            if old.status() != crate::diff::watch::WatchStatus::Stale
-                && self.repo_watch_skips_a_changed_file(&old)
-            {
-                self.repo_watch_skip_restart_at = Some(std::time::Instant::now());
+        if !keep {
+            self.repo_watch = None;
+            if let Some(root) = wanted {
+                let tx = self.app_tx.clone();
+                self.repo_watch = crate::diff::watch::RepoWatch::start(root, move || {
+                    let _ = tx.send(AppEvent::RepoChanged);
+                });
             }
         }
-        if let Some(root) = wanted {
-            let tx = self.app_tx.clone();
-            self.repo_watch = crate::diff::watch::RepoWatch::start(root, move || {
-                let _ = tx.send(AppEvent::RepoChanged);
-            });
-        }
+        self.repo_watch_skips_changes = self.repo_watch_skips_a_changed_file();
     }
 
     /// Whether the watch skips the folder of a file the last scan reported
-    /// changed, as after `git add -f` inside an ignored folder. Later edits
-    /// there would go unseen, so the watch must start again with Git's
-    /// current list. At most once a minute, so it can never loop.
-    fn repo_watch_skips_a_changed_file(&self, watch: &crate::diff::watch::RepoWatch) -> bool {
-        let recently = self
-            .repo_watch_skip_restart_at
-            .is_some_and(|at| at.elapsed() < REPO_WATCH_SKIP_RESTART_INTERVAL);
-        !recently
-            && self.diff.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot
-                    .files
-                    .iter()
-                    .filter_map(|file| file.key.new_path.as_ref())
-                    .any(|path| watch.skips(&path.display))
-            })
+    /// changed. The watch lists tracked files inside skipped folders, so
+    /// this only covers the moment before it catches up. Checked once per
+    /// scan, not on every loop turn.
+    fn repo_watch_skips_a_changed_file(&self) -> bool {
+        let (Some(watch), Some(snapshot)) = (self.repo_watch.as_ref(), self.diff.snapshot.as_ref())
+        else {
+            return false;
+        };
+        watch.skips_any(
+            snapshot
+                .files
+                .iter()
+                .filter_map(|file| file.key.new_path.as_ref())
+                .map(|path| path.display.as_str()),
+        )
     }
 
     /// The watch saw a relevant change: refresh within the usual limits.
@@ -2577,9 +2571,6 @@ fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
 pub(super) const GIT_STATUS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Longest wait between background scans while nothing changes.
 pub(super) const GIT_STATUS_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(16);
-/// The least time between watch restarts caused by a changed file inside a
-/// folder the watch skips.
-const REPO_WATCH_SKIP_RESTART_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A changed result returns to the shortest wait. An unchanged one doubles it,
 /// up to the longest.

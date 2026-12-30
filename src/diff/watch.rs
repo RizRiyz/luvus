@@ -37,9 +37,11 @@ use linux as backend;
 use macos as backend;
 #[cfg(windows)]
 use windows as backend;
+#[cfg(windows)]
+use windows::folder_identity;
 
-/// The most output `git ls-files` may return when listing ignored folders.
-/// Past it the list is dropped, which only means fewer events are skipped.
+/// The most output one `git ls-files` listing may return. Past it the list
+/// is dropped, which only means fewer events are skipped.
 const IGNORED_LIST_CAP: usize = 4 * 1024 * 1024;
 /// The most new folders one event batch asks Git about. Past it the rest
 /// count as visible, which only costs scans.
@@ -79,18 +81,65 @@ impl WatchStatus {
     }
 }
 
+/// What a watch skips: folders Git ignores, except tracked files inside
+/// them. Paths are relative to the worktree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Skips {
+    /// Folders Git ignores, such as `target/`. Starts from Git's list and
+    /// grows as ignored folders appear.
+    folders: HashSet<PathBuf>,
+    /// Tracked files that ignore rules match, as after `git add -f`, and
+    /// every folder above them. Git still reports these, so they are never
+    /// skipped.
+    tracked: HashSet<PathBuf>,
+}
+
+impl Skips {
+    /// Whether events at this worktree-relative path are skipped.
+    fn skips(&self, relative: &Path) -> bool {
+        !self.tracked.contains(relative) && self.under_folder(relative)
+    }
+
+    /// Whether a worktree-relative path is an ignored folder or inside one.
+    fn under_folder(&self, relative: &Path) -> bool {
+        !self.folders.is_empty()
+            && relative
+                .ancestors()
+                .take_while(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| self.folders.contains(dir))
+    }
+
+    /// The outermost ignored folder that holds this path, if any.
+    fn outermost_folder(&self, relative: &Path) -> Option<PathBuf> {
+        relative
+            .ancestors()
+            .take_while(|dir| !dir.as_os_str().is_empty())
+            .filter(|dir| self.folders.contains(*dir))
+            .last()
+            .map(Path::to_path_buf)
+    }
+}
+
 /// State shared between the app and the watch thread.
 pub(crate) struct Shared {
     status: AtomicU8,
     changed: AtomicBool,
     notify: Box<dyn Fn() + Send + Sync>,
-    /// Folders Git ignores, relative to the worktree. Starts from Git's list
-    /// and grows as ignored folders such as a first `target/` appear.
-    ignored: Mutex<HashSet<PathBuf>>,
-    /// The global ignore file and its modification time when the watch
-    /// started (`None` when it did not exist). It usually lives outside the
-    /// watched folders, so the app compares this stamp instead.
-    excludes: Mutex<Option<(PathBuf, Option<SystemTime>)>>,
+    skips: Mutex<Skips>,
+    /// Files outside the watched folders that change what Git ignores, with
+    /// their modification times when the watch started (`None` when one did
+    /// not exist). The app compares these stamps.
+    outside: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
+    /// The worktree's top-level folder and what identified it when the
+    /// watch started. Watches follow a folder, not its path, so a checkout
+    /// moved away and replaced at the same path has another identity.
+    top: Mutex<Option<(PathBuf, (u64, u64))>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Shared {
@@ -99,8 +148,9 @@ impl Shared {
             status: AtomicU8::new(WatchStatus::Starting.as_u8()),
             changed: AtomicBool::new(false),
             notify,
-            ignored: Mutex::new(HashSet::new()),
-            excludes: Mutex::new(None),
+            skips: Mutex::new(Skips::default()),
+            outside: Mutex::new(Vec::new()),
+            top: Mutex::new(None),
         }
     }
 
@@ -124,15 +174,13 @@ impl Shared {
         self.changed.swap(false, Ordering::AcqRel)
     }
 
-    fn ignored(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
-        self.ignored
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn skips(&self) -> MutexGuard<'_, Skips> {
+        lock(&self.skips)
     }
 
     /// Act on one event path.
     fn handle(&self, spec: &Spec, path: &Path) {
-        let relevance = classify(spec, &self.ignored(), path);
+        let relevance = classify(spec, &self.skips(), path);
         match relevance {
             Relevance::Ignore => {}
             Relevance::Change => self.signal(),
@@ -148,51 +196,116 @@ impl Shared {
         self.signal();
     }
 
+    /// Bring the skip list up to date before a batch of events is handled.
+    /// Ask Git about the folders that appeared in it (`appeared`). When the
+    /// batch added a skipped folder or touched the index, also ask which
+    /// tracked files sit in skipped folders. Returns skipped folders that
+    /// now hold tracked files, which a backend that watches folder by
+    /// folder must add.
+    fn prepare_batch(
+        &self,
+        spec: &Spec,
+        appeared: &[PathBuf],
+        index_changed: bool,
+    ) -> Vec<PathBuf> {
+        let added = self.note_new_folders(spec, appeared);
+        let has_folders = !self.skips().folders.is_empty();
+        if has_folders && (added || index_changed) {
+            self.refresh_tracked(spec)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Ask Git which of these newly created folders it ignores, in one call,
-    /// and skip those from now on. Call it before handling the batch the
-    /// folders came in, so the files written into them are skipped too.
-    fn note_new_folders(&self, spec: &Spec, folders: &[PathBuf]) {
+    /// and skip those from now on. Returns whether any was added.
+    fn note_new_folders(&self, spec: &Spec, folders: &[PathBuf]) -> bool {
         let candidates: BTreeSet<String> = {
-            let ignored = self.ignored();
+            let skips = self.skips();
             folders
                 .iter()
                 .filter(|dir| !spec.git_dirs.iter().any(|git_dir| dir.starts_with(git_dir)))
                 .filter_map(|dir| dir.strip_prefix(&spec.top).ok())
                 .filter(|relative| !relative.as_os_str().is_empty())
-                .filter(|relative| !under_ignored(&ignored, relative))
+                .filter(|relative| !skips.under_folder(relative))
                 .filter_map(git_relative)
                 .take(NEW_FOLDER_CHECKS)
                 .collect()
         };
-        if candidates.is_empty() {
-            return;
-        }
         let found = git_check_ignore(&spec.git_cwd, &candidates);
         if found.is_empty() {
-            return;
+            return false;
         }
-        let mut ignored = self.ignored();
+        let mut skips = self.skips();
         for relative in found {
-            ignored.insert(join_git_path(Path::new(""), &relative));
+            skips
+                .folders
+                .insert(join_git_path(Path::new(""), &relative));
         }
+        true
     }
 
-    /// Whether the global ignore file changed since the watch started.
-    fn excludes_changed(&self) -> bool {
-        let excludes = self
-            .excludes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((path, stamp)) = excludes.as_ref() else {
+    /// List the tracked files that ignore rules match, so they stop being
+    /// skipped. This catches `git add -f`, and a checkout that created a
+    /// folder before its index entry. Returns skipped folders that hold a
+    /// newly listed file.
+    fn refresh_tracked(&self, spec: &Spec) -> Vec<PathBuf> {
+        let tracked = tracked_ignored(&spec.git_cwd);
+        let mut skips = self.skips();
+        let reopened: BTreeSet<PathBuf> = match tracked {
+            Some(tracked) => {
+                let reopened = tracked
+                    .iter()
+                    .filter(|path| !skips.tracked.contains(*path))
+                    .filter_map(|path| skips.outermost_folder(path))
+                    .collect();
+                skips.tracked = tracked;
+                reopened
+            }
+            // Git cannot say which tracked files sit in skipped folders, so
+            // skip nothing. That only costs scans.
+            None => std::mem::take(&mut skips.folders).into_iter().collect(),
+        };
+        drop(skips);
+        reopened
+            .into_iter()
+            .map(|relative| spec.top.join(relative))
+            .collect()
+    }
+
+    /// Whether a file outside the repository that changes what Git ignores
+    /// was created, edited or removed since the watch started.
+    fn outside_changed(&self) -> bool {
+        lock(&self.outside)
+            .iter()
+            .any(|(path, stamp)| modified(path) != *stamp)
+    }
+
+    /// Whether the worktree's folder was moved away and replaced, or is
+    /// gone. One file-status read.
+    fn top_replaced(&self) -> bool {
+        let top = lock(&self.top);
+        let Some((path, identity)) = top.as_ref() else {
             return false;
         };
-        modified(path) != *stamp
+        folder_identity(path) != Some(*identity)
     }
 
-    /// The watch is ready. Report one change so the app rescans once and
-    /// catches anything that changed while the watch was starting.
-    fn activate(&self) {
-        self.set_status(WatchStatus::Active);
+    /// The watch is armed. Ignore rules read before that may have changed
+    /// unseen in between, so list them again: if they differ, the watch
+    /// goes stale. Otherwise it becomes active, unless an event already
+    /// made it stale. Either way the app rescans once, catching anything
+    /// that changed while the watch was starting.
+    fn activate(&self, git_cwd: &Path, listed: &Skips) {
+        if list_skips(git_cwd) != *listed {
+            return self.go_stale();
+        }
+        let _ = self.status.compare_exchange(
+            WatchStatus::Starting.as_u8(),
+            WatchStatus::Active.as_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.signal();
     }
 }
@@ -210,6 +323,18 @@ pub(crate) struct Spec {
     git_dirs: Vec<PathBuf>,
 }
 
+impl Spec {
+    /// Whether this event path is the worktree's index, which `git add`,
+    /// commits and checkouts rewrite.
+    fn touches_index(&self, path: &Path) -> bool {
+        file_name(path) == Some("index")
+            && self
+                .git_dirs
+                .first()
+                .is_some_and(|git_dir| path.parent() == Some(git_dir.as_path()))
+    }
+}
+
 /// What an event at a path means for the Git status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Relevance {
@@ -217,14 +342,14 @@ pub(crate) enum Relevance {
     Ignore,
     /// Git status may have changed.
     Change,
-    /// An ignore file changed, so the ignored-folder list is out of date.
+    /// An ignore file or the repository's config changed, so the skip list
+    /// is out of date.
     IgnoreRules,
 }
 
-/// Classify one event path. `ignored` holds worktree-relative folders.
-/// Anything this cannot place counts as a change, so a doubt costs one
-/// extra scan rather than a missed update.
-pub(crate) fn classify(spec: &Spec, ignored: &HashSet<PathBuf>, path: &Path) -> Relevance {
+/// Classify one event path. Anything this cannot place counts as a change,
+/// so a doubt costs one extra scan rather than a missed update.
+pub(crate) fn classify(spec: &Spec, skips: &Skips, path: &Path) -> Relevance {
     for git_dir in &spec.git_dirs {
         let Ok(rest) = path.strip_prefix(git_dir) else {
             continue;
@@ -245,15 +370,19 @@ pub(crate) fn classify(spec: &Spec, ignored: &HashSet<PathBuf>, path: &Path) -> 
         if first == Some(Some("info")) && second == Some(Some("exclude")) && third.is_none() {
             return Relevance::IgnoreRules;
         }
+        // The repository's config can name another global ignore file.
+        if matches!(first, Some(Some("config" | "config.worktree"))) && second.is_none() {
+            return Relevance::IgnoreRules;
+        }
         if file_name(path).is_some_and(|name| name.ends_with(".lock")) {
             return Relevance::Ignore;
         }
         return Relevance::Change;
     }
-    // Inside an ignored folder nothing is visible to Git, not even an
+    // Inside an ignored folder Git sees only tracked files, not even an
     // ignore file, so check this first.
     if let Ok(relative) = path.strip_prefix(&spec.top) {
-        if under_ignored(ignored, relative) {
+        if skips.skips(relative) {
             return Relevance::Ignore;
         }
     }
@@ -261,15 +390,6 @@ pub(crate) fn classify(spec: &Spec, ignored: &HashSet<PathBuf>, path: &Path) -> 
         return Relevance::IgnoreRules;
     }
     Relevance::Change
-}
-
-/// Whether a worktree-relative path is an ignored folder or inside one.
-fn under_ignored(ignored: &HashSet<PathBuf>, relative: &Path) -> bool {
-    !ignored.is_empty()
-        && relative
-            .ancestors()
-            .take_while(|dir| !dir.as_os_str().is_empty())
-            .any(|dir| ignored.contains(dir))
 }
 
 fn file_name(path: &Path) -> Option<&str> {
@@ -289,8 +409,9 @@ fn git_relative(relative: &Path) -> Option<String> {
 }
 
 /// Ask Git what to watch for the repository whose top-level folder is
-/// `root`, and fill `shared` with what to skip.
-fn resolve_spec(root: &Path, shared: &Shared) -> Result<Spec, String> {
+/// `root`, and fill `shared` with what to skip. Also returns the skip list
+/// as listed, to compare once the watch is armed.
+fn resolve_spec(root: &Path, shared: &Shared) -> Result<(Spec, Skips), String> {
     let args: Vec<OsString> = [
         "rev-parse",
         "--show-toplevel",
@@ -321,27 +442,45 @@ fn resolve_spec(root: &Path, shared: &Shared) -> Result<Spec, String> {
             roots.push(dir.clone());
         }
     }
-    // Stamp the global ignore file before listing ignored folders, so an
-    // edit made in between is still seen as a change.
-    if let Some(path) = global_excludes_file(&git_cwd) {
-        let stamp = modified(&path);
-        *shared
-            .excludes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((path, stamp));
-    }
-    *shared.ignored() = ignored_folders(&git_cwd);
-    Ok(Spec {
+    *lock(&shared.top) = folder_identity(&top).map(|identity| (top.clone(), identity));
+    // Stamp the files outside the repository before listing, so an edit
+    // made in between still counts as a change.
+    *lock(&shared.outside) = outside_files(&git_cwd)
+        .into_iter()
+        .map(|path| {
+            let stamp = modified(&path);
+            (path, stamp)
+        })
+        .collect();
+    let listed = list_skips(&git_cwd);
+    *shared.skips() = listed.clone();
+    let spec = Spec {
         top,
         git_cwd,
         roots,
         git_dirs,
-    })
+    };
+    Ok((spec, listed))
+}
+
+/// What to skip, from Git: the folders it ignores and the tracked files
+/// inside them. Any failure skips nothing, which only costs scans.
+fn list_skips(git_cwd: &Path) -> Skips {
+    let folders = ignored_folders(git_cwd);
+    if folders.is_empty() {
+        return Skips::default();
+    }
+    let Some(tracked) = tracked_ignored(git_cwd) else {
+        return Skips::default();
+    };
+    Skips { folders, tracked }
 }
 
 /// Folders Git ignores, such as `target/` or `node_modules/`, relative to
 /// the worktree. Git stops at each ignored folder, so this lists folders,
-/// not every file inside them.
+/// not every file inside them. Git also lists a folder whose files all
+/// happen to be ignored, such as `logs/` under `*.log`, though a new file
+/// there would show. So `git check-ignore` confirms each folder.
 fn ignored_folders(git_cwd: &Path) -> HashSet<PathBuf> {
     let args: Vec<OsString> = [
         "ls-files",
@@ -358,35 +497,82 @@ fn ignored_folders(git_cwd: &Path) -> HashSet<PathBuf> {
     let Ok(out) = super::git::run_git_bytes(git_cwd, &args, IGNORED_LIST_CAP) else {
         return HashSet::new();
     };
-    out.split(|byte| *byte == 0)
+    let listed: BTreeSet<String> = out
+        .split(|byte| *byte == 0)
         .filter_map(|record| record.strip_suffix(b"/"))
         .filter_map(|record| std::str::from_utf8(record).ok())
+        .map(str::to_string)
+        .collect();
+    git_check_ignore(git_cwd, &listed)
+        .iter()
         .map(|record| join_git_path(Path::new(""), record))
         .collect()
 }
 
-/// The global ignore file Git reads: `core.excludesFile`, or its default
-/// under the XDG config folder.
-fn global_excludes_file(git_cwd: &Path) -> Option<PathBuf> {
+/// Tracked files that ignore rules match, with every folder above them,
+/// relative to the worktree. `None` when Git cannot say.
+fn tracked_ignored(git_cwd: &Path) -> Option<HashSet<PathBuf>> {
+    let args: Vec<OsString> = [
+        "ls-files",
+        "--cached",
+        "--ignored",
+        "--exclude-standard",
+        "--full-name",
+        "-z",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let out = super::git::run_git_bytes(git_cwd, &args, IGNORED_LIST_CAP).ok()?;
+    let mut tracked = HashSet::new();
+    for record in out
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let path = join_git_path(Path::new(""), std::str::from_utf8(record).ok()?);
+        for dir in path
+            .ancestors()
+            .take_while(|dir| !dir.as_os_str().is_empty())
+        {
+            if !tracked.insert(dir.to_path_buf()) {
+                // Its folders are already listed.
+                break;
+            }
+        }
+    }
+    Some(tracked)
+}
+
+/// Files outside the repository that can change what Git ignores: the
+/// global ignore file (`core.excludesFile`, or its default under the XDG
+/// config folder) and the global Git config files that may name it.
+fn outside_files(git_cwd: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    let mut files = Vec::new();
     let args: Vec<OsString> = ["config", "--path", "core.excludesFile"]
         .iter()
         .map(OsString::from)
         .collect();
-    if let Ok(out) = super::git::run_git_bytes(git_cwd, &args, 64 * 1024) {
-        let configured = String::from_utf8_lossy(&out).trim().to_string();
-        if !configured.is_empty() {
-            return Some(git_cwd.join(configured));
-        }
+    let configured = super::git::run_git_bytes(git_cwd, &args, 64 * 1024)
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|configured| !configured.is_empty());
+    match configured {
+        Some(configured) => files.push(git_cwd.join(configured)),
+        None => files.extend(config.as_ref().map(|dir| dir.join("git").join("ignore"))),
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|home| PathBuf::from(home).join(".config"))
-        })?;
-    Some(config.join("git").join("ignore"))
+    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(global) => files.push(PathBuf::from(global)),
+        None => files.extend(home.map(|home| home.join(".gitconfig"))),
+    }
+    files.extend(config.map(|dir| dir.join("git").join("config")));
+    files
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -395,10 +581,27 @@ fn modified(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// What tells one folder from another at the same path: its device and
+/// inode number.
+#[cfg(unix)]
+fn folder_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn folder_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
 /// The `/`-separated paths, relative to `git_cwd`, that Git ignores. One
 /// `git check-ignore` call answers the whole batch. Any failure answers
 /// "none", which only costs scans.
 fn git_check_ignore(git_cwd: &Path, relative: &BTreeSet<String>) -> Vec<String> {
+    if relative.is_empty() {
+        return Vec::new();
+    }
     let mut command = Command::new("git");
     command
         .args([
@@ -509,23 +712,25 @@ impl RepoWatch {
         self.shared.take_change()
     }
 
-    /// Whether events for this `/`-separated, worktree-relative path are
-    /// skipped because the watch thinks Git ignores its folder. A changed
-    /// file there, such as one force-added with `git add -f`, means the
-    /// skip list is out of date.
-    pub(crate) fn skips(&self, relative: &str) -> bool {
-        under_ignored(
-            &self.shared.ignored(),
-            &join_git_path(Path::new(""), relative),
-        )
+    /// Whether events for any of these `/`-separated, worktree-relative
+    /// paths are skipped. A changed file there means the skip list is out of
+    /// date.
+    pub(crate) fn skips_any<'a>(&self, relative: impl IntoIterator<Item = &'a str>) -> bool {
+        let skips = self.shared.skips();
+        relative
+            .into_iter()
+            .any(|path| skips.skips(&join_git_path(Path::new(""), path)))
     }
 
-    /// Check the global ignore file, which is usually outside the watched
-    /// folders: one file-time read. When it changed, the watch goes stale
-    /// and this returns `true`, so the caller scans and a fresh watch
-    /// starts with the new rules.
-    pub(crate) fn global_ignore_changed(&self) -> bool {
-        if self.shared.status() != WatchStatus::Active || !self.shared.excludes_changed() {
+    /// Check, on pane activity, what the watch cannot see: the files outside
+    /// the repository that change what Git ignores (one file-time read
+    /// each), and whether the checkout was moved away and replaced (one
+    /// file-status read). When either changed, the watch goes stale and this
+    /// returns `true`, so the caller scans and a fresh watch starts.
+    pub(crate) fn out_of_date(&self) -> bool {
+        if self.shared.status() != WatchStatus::Active
+            || !(self.shared.outside_changed() || self.shared.top_replaced())
+        {
             return false;
         }
         self.shared.set_status(WatchStatus::Stale);
@@ -550,7 +755,8 @@ impl RepoWatch {
     #[cfg(test)]
     pub(crate) fn skip_for_test(&self, relative: &str) {
         self.shared
-            .ignored()
+            .skips()
+            .folders
             .insert(join_git_path(Path::new(""), relative));
     }
 }

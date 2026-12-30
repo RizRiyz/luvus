@@ -238,13 +238,14 @@ impl App {
     /// then only real changes in the repository start a scan.
     fn refresh_git_status(&mut self) {
         if self.repo_watch_covers_active_root() {
-            // The global ignore file usually sits outside the watched
-            // folders. One file-time read here notices an edit to it.
-            let rules_changed = self
+            // A few file reads notice what the watch cannot see: an edit to
+            // the global ignore or config files, or a checkout moved away
+            // and replaced at the same path.
+            let out_of_date = self
                 .repo_watch
                 .as_ref()
-                .is_some_and(|watch| watch.global_ignore_changed());
-            if !rules_changed {
+                .is_some_and(|watch| watch.out_of_date());
+            if !out_of_date {
                 return;
             }
         }

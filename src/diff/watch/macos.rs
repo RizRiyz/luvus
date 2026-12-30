@@ -98,6 +98,9 @@ const SINCE_NOW: u64 = u64::MAX;
 /// How long macOS may group changes before reporting them.
 const LATENCY_SECONDS: f64 = 0.3;
 const CREATE_FLAG_NO_DEFER: u32 = 0x02;
+/// Report `RootChanged` when a watched folder, or a folder above it, is
+/// moved or deleted.
+const CREATE_FLAG_WATCH_ROOT: u32 = 0x04;
 const CREATE_FLAG_FILE_EVENTS: u32 = 0x10;
 /// Events were dropped or merged, or a watched folder moved: rescan.
 const EVENT_FLAGS_RESCAN: u32 = 0x01 | 0x02 | 0x04 | 0x20;
@@ -116,17 +119,18 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
     std::thread::Builder::new()
         .name("luvus-repo-watch".to_string())
         .spawn(move || {
-            let spec = match super::resolve_spec(&root, &shared) {
-                Ok(spec) => spec,
+            let (spec, listed) = match super::resolve_spec(&root, &shared) {
+                Ok(resolved) => resolved,
                 Err(_) => return shared.set_status(WatchStatus::Failed),
             };
             if matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
                 return;
             }
+            let git_cwd = spec.git_cwd.clone();
             let Some(stream) = Stream::start(spec, Arc::clone(&shared)) else {
                 return shared.set_status(WatchStatus::Failed);
             };
-            shared.activate();
+            shared.activate(&git_cwd, &listed);
             // Block until the app drops the watch.
             let _ = stopped.recv();
             drop(stream);
@@ -170,7 +174,7 @@ impl Stream {
                 paths,
                 SINCE_NOW,
                 LATENCY_SECONDS,
-                CREATE_FLAG_FILE_EVENTS | CREATE_FLAG_NO_DEFER,
+                CREATE_FLAG_FILE_EVENTS | CREATE_FLAG_NO_DEFER | CREATE_FLAG_WATCH_ROOT,
             )
         };
         // SAFETY: the stream retains the array if it needs it.
@@ -299,7 +303,8 @@ extern "C" fn on_events(
         events.push((flag, PathBuf::from(OsStr::from_bytes(bytes))));
     }
     if lost {
-        // Changes were dropped or merged, possibly to an ignore file.
+        // Changes were dropped or merged, possibly to an ignore file, or
+        // the checkout itself moved.
         context.shared.go_stale();
     }
     let new_folders: Vec<PathBuf> = events
@@ -307,7 +312,14 @@ extern "C" fn on_events(
         .filter(|(flag, _)| flag & EVENT_FLAGS_APPEARED != 0 && flag & EVENT_FLAG_IS_DIR != 0)
         .map(|(_, path)| path.clone())
         .collect();
-    context.shared.note_new_folders(&context.spec, &new_folders);
+    let index_changed = events
+        .iter()
+        .any(|(_, path)| context.spec.touches_index(path));
+    // Every folder below a root is already watched, so no folder needs
+    // adding here.
+    let _ = context
+        .shared
+        .prepare_batch(&context.spec, &new_folders, index_changed);
     for (_, path) in &events {
         context.shared.handle(&context.spec, path);
     }

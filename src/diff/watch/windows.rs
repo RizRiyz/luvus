@@ -11,10 +11,11 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, ReadDirectoryChangesW, BY_HANDLE_FILE_INFORMATION,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
@@ -88,7 +89,7 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
 /// Watch until stopped. Returns the status to report when the loop ends on
 /// its own, or `None` when the app stopped it.
 fn run(root: &Path, shared: &Shared, stop: &Handle) -> Option<WatchStatus> {
-    let Ok(spec) = super::resolve_spec(root, shared) else {
+    let Ok((spec, listed)) = super::resolve_spec(root, shared) else {
         return Some(WatchStatus::Failed);
     };
     let mut folders = Vec::with_capacity(spec.roots.len());
@@ -101,7 +102,7 @@ fn run(root: &Path, shared: &Shared, stop: &Handle) -> Option<WatchStatus> {
         }
         folders.push(folder);
     }
-    shared.activate();
+    shared.activate(&spec.git_cwd, &listed);
     let mut waits: Vec<HANDLE> = Vec::with_capacity(folders.len() + 1);
     loop {
         waits.clear();
@@ -259,11 +260,14 @@ fn handle_batch(spec: &Spec, shared: &Shared, events: &[(u32, PathBuf)]) {
     let new_folders: Vec<PathBuf> = events
         .iter()
         .filter(|(action, _)| matches!(*action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME))
-        .filter(|(_, path)| classify(spec, &shared.ignored(), path) != Relevance::Ignore)
+        .filter(|(_, path)| classify(spec, &shared.skips(), path) != Relevance::Ignore)
         .filter(|(_, path)| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
         .map(|(_, path)| path.clone())
         .collect();
-    shared.note_new_folders(spec, &new_folders);
+    let index_changed = events.iter().any(|(_, path)| spec.touches_index(path));
+    // Every folder below a root is already watched, so no folder needs
+    // adding here.
+    let _ = shared.prepare_batch(spec, &new_folders, index_changed);
     for (_, path) in events {
         shared.handle(spec, path);
     }
@@ -299,4 +303,40 @@ fn each_record(root: &Path, bytes: &[u8], mut f: impl FnMut(u32, PathBuf)) {
         }
         offset = offset.saturating_add(next);
     }
+}
+
+/// What tells one folder from another at the same path: its volume and file
+/// index. A watched checkout can be renamed while its handle stays open,
+/// and that handle then reports nothing for a new folder at the old path.
+pub(super) fn folder_identity(path: &Path) -> Option<(u64, u64)> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated; the other arguments are plain
+    // values. Backup semantics are required to open a folder.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let handle = Handle(handle);
+    // SAFETY: a plain struct of integers, filled in by the call below.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and `info` is valid for writing.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
 }

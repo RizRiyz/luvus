@@ -13,13 +13,16 @@ fn spec() -> Spec {
 }
 
 /// Worktree-relative ignored folders for `spec()`.
-fn ignored() -> HashSet<PathBuf> {
-    [
-        PathBuf::from("target"),
-        PathBuf::from("web").join("node_modules"),
-    ]
-    .into_iter()
-    .collect()
+fn ignored() -> Skips {
+    Skips {
+        folders: [
+            PathBuf::from("target"),
+            PathBuf::from("web").join("node_modules"),
+        ]
+        .into_iter()
+        .collect(),
+        tracked: HashSet::new(),
+    }
 }
 
 fn at(path: &str) -> PathBuf {
@@ -103,6 +106,9 @@ fn ignore_file_edits_ask_for_a_fresh_watch() {
         "/repo/.gitignore",
         "/repo/web/.gitignore",
         "/repo/.git/info/exclude",
+        // The repository's config can name another global ignore file.
+        "/repo/.git/config",
+        "/repo/.git/config.worktree",
     ] {
         assert_eq!(
             classify(&spec, &ignored(), &at(path)),
@@ -120,7 +126,7 @@ fn a_linked_worktree_watches_its_own_and_the_shared_git_folder() {
         roots: vec![at("/wt"), at("/main/.git")],
         git_dirs: vec![at("/main/.git/worktrees/wt"), at("/main/.git")],
     };
-    let none = HashSet::new();
+    let none = Skips::default();
     assert_eq!(
         classify(&spec, &none, &at("/main/.git/worktrees/wt/index")),
         Relevance::Change
@@ -204,8 +210,11 @@ fn folders_git_ignores_are_learned_when_they_appear() {
     let dir = temp_repo("new-folders");
     std::fs::write(dir.join(".gitignore"), "dist/\nnode_modules\n").unwrap();
     let shared = Shared::new(Box::new(|| {}));
-    let spec = resolve_spec(&dir, &shared).expect("a repository");
-    assert!(shared.ignored().is_empty(), "no ignored folder exists yet");
+    let (spec, _) = resolve_spec(&dir, &shared).expect("a repository");
+    assert!(
+        shared.skips().folders.is_empty(),
+        "no ignored folder exists yet"
+    );
 
     for folder in ["dist", "node_modules", "src"] {
         std::fs::create_dir_all(dir.join(folder)).unwrap();
@@ -214,9 +223,9 @@ fn folders_git_ignores_are_learned_when_they_appear() {
         .iter()
         .map(|folder| spec.top.join(folder))
         .collect();
-    shared.note_new_folders(&spec, &appeared);
+    assert!(shared.prepare_batch(&spec, &appeared, false).is_empty());
 
-    let relevance = |path: &Path| classify(&spec, &shared.ignored(), path);
+    let relevance = |path: &Path| classify(&spec, &shared.skips(), path);
     assert_eq!(
         relevance(&spec.top.join("dist").join("bundle.js")),
         Relevance::Ignore
@@ -236,10 +245,10 @@ fn folders_git_ignores_are_learned_when_they_appear() {
 fn a_changed_file_inside_a_skipped_folder_is_noticed() {
     let watch = RepoWatch::for_test(PathBuf::from("/repo"), WatchStatus::Active, false);
     watch.skip_for_test("web/node_modules");
-    assert!(watch.skips("web/node_modules"));
-    assert!(watch.skips("web/node_modules/pkg/index.js"));
-    assert!(!watch.skips("web/src/app.ts"));
-    assert!(!watch.skips("web"));
+    assert!(watch.skips_any(["web/node_modules"]));
+    assert!(watch.skips_any(["web/src/app.ts", "web/node_modules/pkg/index.js"]));
+    assert!(!watch.skips_any(["web/src/app.ts", "web"]));
+    assert!(!watch.skips_any([]));
 }
 
 #[test]
@@ -247,29 +256,219 @@ fn an_edit_to_the_global_ignore_file_makes_the_watch_start_again() {
     let dir = temp_repo("global-ignore");
     let file = dir.join("global-ignore");
     let stamp = |watch: &RepoWatch| {
-        *watch.shared.excludes.lock().unwrap() = Some((file.clone(), modified(&file)));
+        *watch.shared.outside.lock().unwrap() = vec![(file.clone(), modified(&file))];
     };
 
     let watch = RepoWatch::for_test(dir.clone(), WatchStatus::Active, false);
     stamp(&watch);
-    assert!(!watch.global_ignore_changed(), "no file yet, no change");
+    assert!(!watch.out_of_date(), "no file yet, no change");
     std::fs::write(&file, "*.tmp\n").unwrap();
-    assert!(watch.global_ignore_changed(), "a new global ignore file");
+    assert!(watch.out_of_date(), "a new global ignore file");
     assert_eq!(watch.status(), WatchStatus::Stale);
 
     let watch = RepoWatch::for_test(dir.clone(), WatchStatus::Active, false);
     stamp(&watch);
-    assert!(!watch.global_ignore_changed());
+    assert!(!watch.out_of_date());
     let handle = std::fs::File::options().write(true).open(&file).unwrap();
     handle
         .set_modified(SystemTime::now() + std::time::Duration::from_secs(30))
         .unwrap();
     drop(handle);
+    assert!(watch.out_of_date(), "an edited global ignore file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_global_config_files_are_stamped_too() {
+    let dir = temp_repo("outside-files");
+    let files = outside_files(&dir);
     assert!(
-        watch.global_ignore_changed(),
-        "an edited global ignore file"
+        files.len() >= 2,
+        "the global ignore file and at least one global config file: {files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|path| file_name(path) == Some(".gitconfig")
+                || file_name(path) == Some("config")
+                || std::env::var_os("GIT_CONFIG_GLOBAL").is_some()),
+        "{files:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run Git in `dir` with no global or system config, so the user's own
+/// settings never change a test.
+fn git(dir: &Path, args: &[&str]) {
+    let mut command = std::process::Command::new("git");
+    command.args(args).current_dir(dir);
+    if cfg!(unix) {
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    assert!(command.status().unwrap().success(), "git {args:?}");
+}
+
+#[test]
+fn a_folder_listed_only_for_its_ignored_files_is_not_skipped() {
+    let dir = temp_repo("collapsed");
+    std::fs::write(dir.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs").join("a.log"), "old\n").unwrap();
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build").join("out.o"), "built\n").unwrap();
+
+    let skips = list_skips(&dir);
+    assert!(skips.folders.contains(Path::new("build")), "{skips:?}");
+    // Git lists `logs/` because its only file is ignored, but a new
+    // `logs/new.txt` would show in the status.
+    assert!(!skips.folders.contains(Path::new("logs")), "{skips:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tracked_files_inside_skipped_folders_stay_visible() {
+    let dir = temp_repo("tracked");
+    std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir_all(dir.join("build").join("sub")).unwrap();
+    std::fs::create_dir_all(dir.join("build").join("obj")).unwrap();
+    std::fs::write(dir.join("build").join("sub").join("keep.txt"), "kept\n").unwrap();
+    std::fs::write(dir.join("build").join("obj").join("out.o"), "built\n").unwrap();
+    git(&dir, &["add", "-f", "build/sub/keep.txt"]);
+
+    let shared = Shared::new(Box::new(|| {}));
+    let (spec, _) = resolve_spec(&dir, &shared).expect("a repository");
+    let relevance = |path: &Path| classify(&spec, &shared.skips(), path);
+    let build = spec.top.join("build");
+    assert_eq!(
+        relevance(&build.join("sub").join("keep.txt")),
+        Relevance::Change
+    );
+    assert_eq!(relevance(&build.join("sub")), Relevance::Change);
+    assert_eq!(
+        relevance(&build.join("obj").join("out.o")),
+        Relevance::Ignore
+    );
+    // In a folder that holds tracked files Git lists only the ignored
+    // folders below it, so the rest is watched. That only costs scans.
+    assert_eq!(
+        relevance(&build.join("sub").join("new.o")),
+        Relevance::Change
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_index_change_reopens_folders_that_gain_tracked_files() {
+    let dir = temp_repo("force-added");
+    std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build").join("keep.txt"), "kept\n").unwrap();
+    let shared = Shared::new(Box::new(|| {}));
+    let (spec, _) = resolve_spec(&dir, &shared).expect("a repository");
+    let keep = spec.top.join("build").join("keep.txt");
+    assert_eq!(
+        classify(&spec, &shared.skips(), &keep),
+        Relevance::Ignore,
+        "ignored and untracked"
+    );
+
+    git(&dir, &["add", "-f", "build/keep.txt"]);
+    let index = spec.git_dirs[0].join("index");
+    assert!(spec.touches_index(&index));
+    assert!(!spec.touches_index(&spec.top.join("index")));
+    let reopened = shared.prepare_batch(&spec, &[], true);
+    assert_eq!(reopened, vec![spec.top.join("build")]);
+    assert_eq!(classify(&spec, &shared.skips(), &keep), Relevance::Change);
+
+    // Nothing new to reopen the next time.
+    assert!(shared.prepare_batch(&spec, &[], true).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_folder_that_holds_tracked_files_is_never_skipped() {
+    let dir = temp_repo("checkout");
+    std::fs::write(dir.join(".gitignore"), "dist/\n").unwrap();
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join("dist").join("keep.js"), "kept\n").unwrap();
+    git(&dir, &["add", "-f", "dist/keep.js"]);
+    std::fs::remove_dir_all(dir.join("dist")).unwrap();
+    let shared = Shared::new(Box::new(|| {}));
+    let (spec, _) = resolve_spec(&dir, &shared).expect("a repository");
+
+    // A checkout restores the folder; the index may not change at all.
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    std::fs::write(dir.join("dist").join("keep.js"), "kept\n").unwrap();
+    let _ = shared.prepare_batch(&spec, &[spec.top.join("dist")], false);
+    let dist = spec.top.join("dist");
+    // Git does not count a folder with tracked files in it as ignored.
+    assert!(shared.skips().folders.is_empty());
+    assert_eq!(
+        classify(&spec, &shared.skips(), &dist.join("keep.js")),
+        Relevance::Change
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_watch_that_went_stale_while_starting_stays_stale() {
+    let dir = temp_repo("start-stale");
+    let shared = Shared::new(Box::new(|| {}));
+    let (spec, listed) = resolve_spec(&dir, &shared).expect("a repository");
+    shared.go_stale();
+    assert!(shared.take_change());
+    shared.activate(&spec.git_cwd, &listed);
+    assert_eq!(shared.status(), WatchStatus::Stale);
+    assert!(shared.take_change(), "and the app still rescans");
+
+    let shared = Shared::new(Box::new(|| {}));
+    let (spec, listed) = resolve_spec(&dir, &shared).expect("a repository");
+    shared.activate(&spec.git_cwd, &listed);
+    assert_eq!(shared.status(), WatchStatus::Active);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ignore_rules_that_change_while_starting_make_the_watch_start_again() {
+    let dir = temp_repo("start-rules");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build").join("out.o"), "built\n").unwrap();
+    let shared = Shared::new(Box::new(|| {}));
+    let (spec, listed) = resolve_spec(&dir, &shared).expect("a repository");
+    assert!(listed.folders.is_empty());
+
+    // Edited after the rules were read but before the watch was armed, so
+    // no event reports it.
+    std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+    shared.activate(&spec.git_cwd, &listed);
+    assert_eq!(shared.status(), WatchStatus::Stale);
+    assert!(shared.take_change());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_checkout_replaced_at_the_same_path_makes_the_watch_out_of_date() {
+    let dir = temp_repo("replaced");
+    let shared = Arc::new(Shared::new(Box::new(|| {})));
+    let _ = resolve_spec(&dir, &shared).expect("a repository");
+    let watch = RepoWatch {
+        root: dir.clone(),
+        shared: Arc::clone(&shared),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        _stop: None,
+    };
+    shared.set_status(WatchStatus::Active);
+    assert!(!watch.out_of_date(), "the same folder");
+
+    let moved = dir.with_extension("moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(watch.out_of_date(), "another folder at the same path");
+    assert_eq!(watch.status(), WatchStatus::Stale);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&moved);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -335,7 +534,7 @@ fn a_real_watch_reports_new_files_and_ignore_rule_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn moving_the_checkout_away_makes_the_watch_start_again() {
     let dir = temp_repo("moved");
@@ -354,4 +553,45 @@ fn moving_the_checkout_away_makes_the_watch_start_again() {
     );
     drop(watch);
     let _ = std::fs::remove_dir_all(&moved);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn a_folder_moved_into_an_ignored_place_stops_reporting() {
+    let dir = temp_repo("moved-folder");
+    std::fs::write(dir.join(".gitignore"), "dist/\n").unwrap();
+    std::fs::create_dir_all(dir.join("staging").join("deep")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watch = RepoWatch::start(dir.clone(), move || {
+        let _ = tx.send(());
+    })
+    .expect("the watch thread starts");
+    assert!(
+        wait_for(&watch, WatchStatus::Active),
+        "status {:?}",
+        watch.status()
+    );
+    let wait = std::time::Duration::from_secs(10);
+    rx.recv_timeout(wait).expect("activation asks for one scan");
+    assert!(watch.take_change());
+
+    std::fs::rename(dir.join("staging"), dir.join("dist")).unwrap();
+    rx.recv_timeout(wait).expect("the move is reported");
+    // Let the move's events settle, then start counting.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    while rx.try_recv().is_ok() {}
+    let _ = watch.take_change();
+
+    std::fs::write(dir.join("dist").join("bundle.js"), "built\n").unwrap();
+    std::fs::write(dir.join("dist").join("deep").join("chunk.js"), "built\n").unwrap();
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(1500))
+            .is_err(),
+        "a write in the moved, now ignored folder was reported"
+    );
+    assert!(!watch.take_change());
+    assert_eq!(watch.status(), WatchStatus::Active);
+
+    drop(watch);
+    let _ = std::fs::remove_dir_all(&dir);
 }
