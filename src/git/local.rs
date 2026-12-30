@@ -27,6 +27,24 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// [`run`] in a repository folder that Git's own worktree list named. That
+/// list's main entry can be a bare repository (`git clone --bare`, or the
+/// `.git` → `.bare` layout), and background Git opens a bare repository only
+/// when it is named. So after that refusal, and only then, the folder is named
+/// with `--git-dir`. Discovery elsewhere keeps refusing bare folders.
+fn run_repo(repo: &Path, args: &[&str]) -> Result<String, String> {
+    match run(repo, args) {
+        Err(error) if error.contains("cannot use bare repository") => {
+            let git_dir = format!("--git-dir={}", repo.display());
+            let named: Vec<&str> = std::iter::once(git_dir.as_str())
+                .chain(args.iter().copied())
+                .collect();
+            run(repo, &named)
+        }
+        result => result,
+    }
+}
+
 /// Whether `cwd` is inside a git work tree.
 pub fn is_repo(cwd: &Path) -> bool {
     run(cwd, &["rev-parse", "--is-inside-work-tree"])
@@ -130,6 +148,19 @@ pub fn common_dir(cwd: &Path) -> Option<PathBuf> {
 /// the newline-delimited form — that costs one extra process only on the
 /// error path, and keeps the listing working everywhere.
 pub fn worktrees(cwd: &Path) -> Result<Vec<Worktree>, String> {
+    list_worktrees(cwd, run)
+}
+
+/// [`worktrees`] run in the main entry of a worktree list, which can be a bare
+/// repository (see [`run_repo`]).
+pub fn repo_worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
+    list_worktrees(repo, run_repo)
+}
+
+fn list_worktrees(
+    cwd: &Path,
+    run: fn(&Path, &[&str]) -> Result<String, String>,
+) -> Result<Vec<Worktree>, String> {
     match run(cwd, &["worktree", "list", "--porcelain", "-z"]) {
         Ok(raw) => Ok(parse_worktrees(raw.split('\0'))),
         Err(_) => {
@@ -192,15 +223,16 @@ pub fn worktree_add(repo: &Path, path: &Path, branch: &str) -> Result<(), String
 }
 
 /// `git worktree remove <path>` — detach a worktree (its branch is untouched).
+/// `repo` may be a bare main repository (see [`run_repo`]).
 pub fn worktree_remove(repo: &Path, path: &Path) -> Result<(), String> {
-    run(repo, &["worktree", "remove", &path.to_string_lossy()]).map(|_| ())
+    run_repo(repo, &["worktree", "remove", &path.to_string_lossy()]).map(|_| ())
 }
 
 /// `git worktree remove --force <path>` — remove the worktree **and its folder**
 /// even when it has uncommitted or untracked changes. The branch is kept. Used by
 /// the sidebar "Delete worktree" action, which gates it behind a confirm prompt.
 pub fn worktree_remove_force(repo: &Path, path: &Path) -> Result<(), String> {
-    run(
+    run_repo(
         repo,
         &["worktree", "remove", "--force", &path.to_string_lossy()],
     )
@@ -694,6 +726,74 @@ mod tests {
         assert!(matches!(repo_check(&dir), RepoCheck::NotRepo));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worktree whose main repository is bare (the `.git` → `.bare` layout)
+    /// can still be listed and removed from that main entry, even though
+    /// background Git refuses to discover a bare repository on its own.
+    #[test]
+    fn worktrees_of_a_bare_main_repository_can_be_removed() {
+        use super::{repo_worktrees, worktree_remove, worktrees};
+
+        let root = std::env::temp_dir().join(format!("luvus-wt-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&root, &["init", "-q", "--bare", ".bare"]);
+        std::fs::write(root.join(".git"), "gitdir: ./.bare\n").unwrap();
+        git(&root, &["worktree", "add", "-q", "-b", "main", "main"]);
+        let main = root.join("main");
+        git(
+            &main,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "feature", "../feature"],
+        );
+        let feature = root.join("feature");
+
+        // The removal flow finds the main entry from the linked checkout.
+        let bare = worktrees(&feature)
+            .unwrap()
+            .into_iter()
+            .find(|worktree| worktree.is_main)
+            .unwrap()
+            .path;
+        assert!(repo_worktrees(&bare)
+            .unwrap()
+            .iter()
+            .any(|worktree| worktree.branch.as_deref() == Some("feature")));
+        worktree_remove(&bare, &feature).unwrap();
+        assert!(!feature.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A `.git` with a malformed config makes `git rev-parse` exit non-zero

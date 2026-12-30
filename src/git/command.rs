@@ -175,6 +175,23 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&control.stdout).trim(), "true");
+        // Git before 2.38 ignores `safe.bareRepository`, so it has nothing to
+        // refuse there (Ubuntu 22.04 ships 2.34).
+        let supported = !plain(&bare)
+            .args([
+                "-c",
+                "safe.bareRepository=explicit",
+                "rev-parse",
+                "--git-dir",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if !supported {
+            eprintln!("skipped: this Git ignores safe.bareRepository");
+            return;
+        }
 
         let status = ours(&bare)
             .args(["status", "--porcelain=v2"])
