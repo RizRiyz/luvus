@@ -2016,26 +2016,52 @@ fn shared_git_dir(root: &Path) -> Option<PathBuf> {
         dot_git
     } else {
         // A linked worktree has a file here: `gitdir: <folder>`.
-        root.join(read_git_link(&dot_git)?.strip_prefix("gitdir:")?.trim())
+        root.join(read_git_path(&dot_git, b"gitdir: ")?)
     };
-    let shared = match read_git_link(&git_dir.join("commondir")) {
-        Some(common) => git_dir.join(common.trim()),
+    let shared = match read_git_path(&git_dir.join("commondir"), b"") {
+        Some(common) => git_dir.join(common),
         None => git_dir,
     };
     std::fs::canonicalize(shared).ok()
 }
 
-/// One of Git's one-line path files. Anything larger is not one.
-fn read_git_link(path: &Path) -> Option<String> {
+/// The path in one of Git's one-line files, after `prefix`. Anything but a
+/// small regular file is refused before it is opened: opening a named pipe
+/// would block the folder scan for good.
+fn read_git_path(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
     use std::io::Read;
     const MAX: u64 = 16 * 1024;
-    let mut text = String::new();
-    std::fs::File::open(path)
+    if !std::fs::metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let mut line = Vec::new();
+    std::fs::File::open(file)
         .ok()?
         .take(MAX + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut line)
         .ok()?;
-    (text.len() as u64 <= MAX).then_some(text)
+    if line.len() as u64 > MAX {
+        return None;
+    }
+    git_path(line.strip_prefix(prefix)?)
+}
+
+/// Git ends the line with a newline and treats every other byte as part of
+/// the path, spaces included. On Unix a path need not be UTF-8.
+fn git_path(line: &[u8]) -> Option<PathBuf> {
+    let end = line
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))?;
+    let line = &line[..=end];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(line).into())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(line).ok().map(PathBuf::from)
+    }
 }
 
 /// Raise the OS timer resolution so the event loop's timed waits (`recv_timeout`,
@@ -2848,7 +2874,33 @@ mod tests {
         );
         assert!(!same("main", "missing"));
         assert!(!same("missing", "gone"), "two unknown folders never match");
+
+        #[cfg(unix)]
+        {
+            // Opening a named pipe waits for a writer that never comes.
+            std::fs::create_dir_all(root.join("pipe")).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(root.join("pipe/.git"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            assert!(!same("main", "pipe"));
+        }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_path_keeps_every_byte_but_the_line_end() {
+        assert_eq!(super::git_path(b"../..\n"), Some("../..".into()));
+        assert_eq!(super::git_path(b"a b \r\n"), Some("a b ".into()));
+        assert_eq!(super::git_path(b"\n"), None);
+        assert_eq!(super::git_path(b""), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = super::git_path(b"/repo-\xff/.git\n").expect("not UTF-8");
+            assert_eq!(path.as_os_str().as_bytes(), b"/repo-\xff/.git");
+        }
     }
 }
 

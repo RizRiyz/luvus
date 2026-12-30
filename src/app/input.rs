@@ -692,6 +692,7 @@ impl App {
             } => {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = cwd;
+                    self.pane_own_cwds.remove(&id);
                     if used_fallback {
                         if let Some(command) = launched_command.as_ref() {
                             pane.command.clone_from(command);
