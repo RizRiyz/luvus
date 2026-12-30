@@ -68,6 +68,8 @@ impl App {
     pub fn ensure_file_tree(&mut self) {
         let dock_visible = self.files_dock_visible();
         if !dock_visible && !self.diff_view_visible() {
+            // Nothing shows the Git status, so stop watching for it.
+            self.repo_watch = None;
             return;
         }
         let cwd = self.ws().cwd.clone();
@@ -101,6 +103,20 @@ impl App {
     /// scan it schedules stay on worker threads. Returns whether it re-rooted,
     /// so the caller repaints the dock's loading state right away.
     pub(crate) fn follow_active_file_root(&mut self) -> bool {
+        let shown = self.git_status_on_screen();
+        if shown != self.git_status_shown {
+            self.git_status_shown = shown;
+            if !shown {
+                // Nothing shows the Git status, or no client is attached:
+                // stop watching for it.
+                self.repo_watch = None;
+                return false;
+            }
+            // Shown again, or a client attached, after a stretch with no
+            // checks: read now.
+            self.ensure_file_tree();
+            return true;
+        }
         if !self.files_dock_visible() || self.file_tree.root() == self.ws().cwd.as_path() {
             return false;
         }
@@ -220,8 +236,21 @@ impl App {
     }
 
     /// Refresh the shared FILES tint and DIFF index off the loop (docs/88).
-    /// One structured status scan preserves the existing two-second cadence.
+    /// Pane activity asks for this. A working native watch replaces it, so
+    /// then only real changes in the repository start a scan.
     fn refresh_git_status(&mut self) {
+        if self.repo_watch_covers_active_root() {
+            // A few file reads notice what the watch cannot see: an edit to
+            // the global ignore or config files, or a checkout moved away
+            // and replaced at the same path.
+            let out_of_date = self
+                .repo_watch
+                .as_ref()
+                .is_some_and(|watch| watch.out_of_date());
+            if !out_of_date {
+                return;
+            }
+        }
         self.refresh_diff_status(false);
     }
 
@@ -1373,9 +1402,15 @@ impl App {
         }
     }
 
-    /// Whether the FILES dock is shown by a client or a sidebar.
+    /// Whether the FILES dock is on screen: shown by a client, or mounted in
+    /// a sidebar that is shown. A dock in a hidden sidebar (`Ctrl+Space b`)
+    /// is not.
     fn files_dock_visible(&self) -> bool {
-        self.client_files_visible || self.sidebars.side_of(&DockKind::Files).is_some()
+        self.client_files_visible
+            || self
+                .sidebars
+                .side_of(&DockKind::Files)
+                .is_some_and(|side| self.sidebars.get(side).shown())
     }
 
     /// Whether a DIFF view is open in the active tab.
@@ -1391,6 +1426,13 @@ impl App {
         self.files_dock_visible() || self.diff_view_visible()
     }
 
+    /// Whether an attached client can show the Git status. A server with no
+    /// client keeps its layout, so FILES or DIFF can still count as visible
+    /// there, but nobody sees a scan's result.
+    pub(super) fn git_status_on_screen(&self) -> bool {
+        self.runtime_clients_attached && self.files_or_diff_visible()
+    }
+
     /// After a create/rename/delete: re-read the tree, reveal the path, re-tint.
     pub(super) fn after_fs_change(&mut self, path: &Path) {
         self.file_tree.invalidate();
@@ -1401,7 +1443,7 @@ impl App {
         self.last_git_status_at = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(10))
             .unwrap_or_else(std::time::Instant::now);
-        self.refresh_git_status();
+        self.refresh_diff_status(false);
     }
 
     /// Where `path` is already open in the active workspace, told apart by

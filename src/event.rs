@@ -310,6 +310,9 @@ pub enum AppEvent {
         visible_root: std::path::PathBuf,
         result: Result<crate::diff::DiffSnapshot, String>,
     },
+    /// The native watch on the active repository saw a relevant change, so
+    /// FILES and DIFF may need a fresh Git status (docs/88).
+    RepoChanged,
     /// One selected file's bounded diff finished loading off the app loop.
     DiffLoaded {
         id: PaneId,

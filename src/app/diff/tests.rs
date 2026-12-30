@@ -3031,3 +3031,328 @@ fn file_change_markers_never_run_a_repository_diff_command() {
     assert!(!marker.exists(), "diff.external ran for the change markers");
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[cfg(unix)]
+#[test]
+fn the_status_scan_never_rewrites_the_index() {
+    let dir = unique_temp_dir("diff-index-write");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qm",
+        "one",
+    ]);
+    // Same content, newer timestamp: plain `git status` would refresh the
+    // index entry and write the index, waking the repository watch.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(dir.join("a.txt"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
+        .unwrap();
+    drop(file);
+    let index = dir.join(".git").join("index");
+    let before = std::fs::read(&index).unwrap();
+
+    crate::diff::git::scan(&dir, 1).expect("the scan works");
+
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "the scan rewrote .git/index"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn app_with_watch(
+    tag: &str,
+    status: crate::diff::watch::WatchStatus,
+    changed: bool,
+) -> (crate::persist::TestEnv, App) {
+    let env = crate::persist::test_env(tag);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.client_files_visible = true;
+    app.runtime_clients_attached = true;
+    install_snapshot(&mut app);
+    let root = app.ws().cwd.clone();
+    app.diff.status_root = Some(root.clone());
+    app.repo_watch = Some(crate::diff::watch::RepoWatch::for_test(
+        root, status, changed,
+    ));
+    idle_for(&mut app, std::time::Duration::from_secs(60));
+    (env, app)
+}
+
+#[test]
+fn a_working_watch_replaces_scans_started_by_pane_activity() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-active",
+        crate::diff::watch::WatchStatus::Active,
+        false,
+    );
+    let generation = app.diff.status_generation;
+
+    app.ensure_file_tree();
+    assert_eq!(
+        app.diff.status_generation, generation,
+        "no scan without a change"
+    );
+
+    app.handle_event(AppEvent::RepoChanged);
+    assert_eq!(
+        app.diff.status_generation, generation,
+        "a stale wake-up is ignored"
+    );
+
+    let root = app.ws().cwd.clone();
+    app.repo_watch = Some(crate::diff::watch::RepoWatch::for_test(
+        root,
+        crate::diff::watch::WatchStatus::Active,
+        true,
+    ));
+    app.handle_event(AppEvent::RepoChanged);
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "a reported change scans"
+    );
+}
+
+#[test]
+fn a_failed_or_starting_watch_keeps_scans_from_pane_activity() {
+    for status in [
+        crate::diff::watch::WatchStatus::Failed,
+        crate::diff::watch::WatchStatus::Starting,
+    ] {
+        let (_env, mut app) = app_with_watch("diff-watch-fallback", status, false);
+        let generation = app.diff.status_generation;
+        app.ensure_file_tree();
+        assert_eq!(app.diff.status_generation, generation + 1, "{status:?}");
+    }
+}
+
+#[test]
+fn hiding_files_and_diff_stops_the_watch() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-hidden",
+        crate::diff::watch::WatchStatus::Active,
+        false,
+    );
+    app.client_files_visible = false;
+    assert!(!app.files_or_diff_visible());
+
+    app.ensure_file_tree();
+
+    assert!(app.repo_watch.is_none());
+}
+
+#[test]
+fn a_change_reported_after_hiding_files_and_diff_stops_the_watch_without_a_scan() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-late",
+        crate::diff::watch::WatchStatus::Active,
+        true,
+    );
+    app.client_files_visible = false;
+    let generation = app.diff.status_generation;
+
+    app.handle_event(AppEvent::RepoChanged);
+
+    assert!(app.repo_watch.is_none());
+    assert_eq!(app.diff.status_generation, generation);
+}
+
+#[test]
+fn switching_workspace_drops_the_old_repository_watch() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-switch",
+        crate::diff::watch::WatchStatus::Active,
+        false,
+    );
+    let other = add_test_workspace(&mut app, std::env::temp_dir());
+    app.active_ws = other;
+
+    app.ensure_file_tree();
+
+    assert!(app.repo_watch.is_none());
+    assert_eq!(
+        app.diff.status_root.as_deref(),
+        Some(std::env::temp_dir().as_path()),
+        "the new workspace is scanned right away"
+    );
+}
+
+#[test]
+fn a_failed_scan_drops_the_watch() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-error",
+        crate::diff::watch::WatchStatus::Active,
+        false,
+    );
+    let root = app.ws().cwd.clone();
+    let token = app.diff.status_generation;
+
+    app.apply_diff_status(token, root, Err("fatal: bad object HEAD".into()));
+
+    assert!(app.repo_watch.is_none());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn a_good_scan_starts_a_watch_and_replaces_a_stale_one() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-start",
+        crate::diff::watch::WatchStatus::Stale,
+        false,
+    );
+    let root = app.ws().cwd.clone();
+    let snapshot = app.diff.snapshot.clone().unwrap();
+    let token = app.diff.status_generation;
+
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+
+    let watch = app.repo_watch.as_ref().expect("a watch for the repository");
+    assert!(crate::platform::same_path(
+        watch.root(),
+        &snapshot.repo_root
+    ));
+    assert_ne!(watch.status(), crate::diff::watch::WatchStatus::Stale);
+
+    app.client_files_visible = false;
+    app.apply_diff_status(token, root, Ok(snapshot));
+    assert!(app.repo_watch.is_none(), "nothing shows the status");
+}
+
+#[test]
+fn a_watch_that_skips_a_changed_file_leaves_scans_to_pane_activity() {
+    use crate::diff::watch::WatchStatus;
+    let (_env, mut app) = app_with_watch("diff-watch-skipped", WatchStatus::Active, false);
+    let root = app.ws().cwd.clone();
+    let snapshot = app.diff.snapshot.clone().unwrap();
+    let token = app.diff.status_generation;
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+    assert!(app.repo_watch_covers_active_root());
+
+    // The snapshot holds `src/lib.rs`, in a folder the watch skips, as just
+    // after `git add -f src/lib.rs` with `src/` ignored.
+    app.repo_watch.as_ref().unwrap().skip_for_test("src");
+    let token = app.diff.status_generation;
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+    assert!(
+        app.repo_watch
+            .as_ref()
+            .is_some_and(|watch| watch.status() == WatchStatus::Active),
+        "the watch is kept, so it never restarts in a loop"
+    );
+    assert!(
+        !app.repo_watch_covers_active_root(),
+        "edits there would go unseen, so the watch does not cover the root"
+    );
+    let generation = app.diff.status_generation;
+    idle_for(&mut app, std::time::Duration::from_secs(60));
+    app.ensure_file_tree();
+    assert_ne!(
+        app.diff.status_generation, generation,
+        "pane activity scans again"
+    );
+}
+
+#[test]
+fn a_files_dock_in_a_hidden_sidebar_counts_as_hidden() {
+    use crate::app::sidebar::{DockKind, Side};
+    let _env = crate::persist::test_env("diff-watch-sidebar");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let side = app.sidebars.side_of(&DockKind::Files).unwrap_or_else(|| {
+        app.sidebars.get_mut(Side::Left).docks.push(DockKind::Files);
+        Side::Left
+    });
+
+    app.sidebars.get_mut(side).visible = true;
+    assert!(app.files_or_diff_visible());
+
+    app.sidebars.get_mut(side).visible = false;
+    assert!(
+        !app.files_or_diff_visible(),
+        "mounted in a hidden sidebar is not on screen"
+    );
+}
+
+#[test]
+fn a_detached_server_stops_the_watch_and_attaching_reads_the_status() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-detached",
+        crate::diff::watch::WatchStatus::Active,
+        true,
+    );
+    app.git_status_shown = true;
+    // DIFF stays in the layout, but no client can show it.
+    app.runtime_clients_attached = false;
+    assert!(app.files_or_diff_visible());
+    let generation = app.diff.status_generation;
+    app.follow_active_file_root();
+    assert!(app.repo_watch.is_none(), "no client shows the status");
+    assert_eq!(app.diff.status_generation, generation, "and nothing scans");
+
+    app.runtime_clients_attached = true;
+    assert!(app.follow_active_file_root(), "the dock repaints");
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "the status is read as soon as a client attaches"
+    );
+}
+
+#[test]
+fn a_change_reported_after_the_last_client_detached_stops_the_watch() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-detached-change",
+        crate::diff::watch::WatchStatus::Active,
+        true,
+    );
+    app.runtime_clients_attached = false;
+    let generation = app.diff.status_generation;
+    app.on_repo_changed();
+    assert!(app.repo_watch.is_none());
+    assert_eq!(app.diff.status_generation, generation, "no scan for nobody");
+}
+
+#[test]
+fn hiding_files_and_diff_stops_the_watch_and_showing_them_reads_the_status() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-shown",
+        crate::diff::watch::WatchStatus::Active,
+        false,
+    );
+    app.git_status_shown = true;
+
+    app.client_files_visible = false;
+    app.follow_active_file_root();
+    assert!(app.repo_watch.is_none(), "nothing shows the status");
+
+    let generation = app.diff.status_generation;
+    app.client_files_visible = true;
+    assert!(app.follow_active_file_root(), "the dock repaints");
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "the status is read as soon as FILES is back"
+    );
+}

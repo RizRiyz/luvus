@@ -14,7 +14,9 @@ use super::model::{
 /// repository's own config, which `status` and `diff` would otherwise run.
 fn git() -> Command {
     let mut command = Command::new("git");
-    command.args(["-c", "core.fsmonitor=false"]);
+    // No optional index refresh from `status` (see `diff::git`), and never a
+    // repository-configured file-monitor command.
+    command.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
     command
 }
 

@@ -178,6 +178,8 @@ fn files_root_change_drops_the_previous_stable_path() {
     let root = seed_keyboard_tree(&mut app);
     app.file_located = Some(root.join("src"));
     app.move_dock(&DockKind::Files, Side::Right);
+    // The right sidebar starts hidden; FILES follows the root while shown.
+    app.sidebars.get_mut(Side::Right).visible = true;
     app.workspaces[0].cwd = PathBuf::from("/other-workspace");
     app.follow_active_file_root();
     assert!(app.file_located.is_none());

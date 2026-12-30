@@ -244,6 +244,8 @@ jobs:
           cargo test --locked altgr
           cargo test --locked prefix_digits_jump_to_tabs_and_shifted_digits_jump_to_workspaces
           cargo test --locked diff::git::tests::tree_tint_uses_nested_visible_spelling_and_new_rename_path
+          cargo test --locked diff::watch::
+          if ($LASTEXITCODE -ne 0) { throw "Windows repository watch tests failed" }
           cargo test --locked agent::tests::claude_project_dir_encodes_every_non_alphanumeric
       - name: Validate published protocol fixtures
         shell: pwsh

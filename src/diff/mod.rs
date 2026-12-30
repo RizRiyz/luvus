@@ -10,6 +10,7 @@ pub mod model;
 pub mod notes;
 pub mod provider;
 pub mod rows;
+pub(crate) mod watch;
 
 pub use model::{
     DiffAgentChoice, DiffAgentPicker, DiffColorMode, DiffFile, DiffFileStatus, DiffKey, DiffLayer,

@@ -236,6 +236,7 @@ impl App {
         if root_changed {
             self.git_status_interval = GIT_STATUS_MIN_INTERVAL;
             self.git_status_not_repo = false;
+            self.repo_watch = None;
             // The list, its row hit targets, review state, and FILES tint all
             // belong to the previous workspace. Drop them before the new scan
             // finishes so a fast click cannot open workspace A's change in B.
@@ -359,6 +360,91 @@ impl App {
         }
     }
 
+    /// Whether a working native watch covers the active workspace's
+    /// repository. Then only reported changes start background scans.
+    pub(super) fn repo_watch_covers_active_root(&self) -> bool {
+        let Some(watch) = self.repo_watch.as_ref() else {
+            return false;
+        };
+        watch.status() == crate::diff::watch::WatchStatus::Active
+            && !self.repo_watch_skips_changes
+            && !self.git_status_not_repo
+            && self
+                .diff
+                .status_root
+                .as_deref()
+                .is_some_and(|root| crate::platform::same_path(root, &self.ws().cwd))
+            && self.diff.snapshot.as_ref().is_some_and(|snapshot| {
+                crate::platform::same_path(&snapshot.repo_root, watch.root())
+            })
+    }
+
+    /// Keep one native watch on the repository FILES or DIFF shows. A watch
+    /// on another repository, or one whose ignore rules changed, is
+    /// replaced.
+    pub(super) fn sync_repo_watch(&mut self) {
+        let wanted = self
+            .diff
+            .snapshot
+            .as_ref()
+            .filter(|_| self.git_status_on_screen())
+            .map(|snapshot| snapshot.repo_root.clone());
+        let keep = match (self.repo_watch.as_ref(), wanted.as_ref()) {
+            (Some(watch), Some(root)) => {
+                crate::platform::same_path(watch.root(), root)
+                    && watch.status() != crate::diff::watch::WatchStatus::Stale
+            }
+            _ => false,
+        };
+        if !keep {
+            self.repo_watch = None;
+            if let Some(root) = wanted {
+                let tx = self.app_tx.clone();
+                self.repo_watch = crate::diff::watch::RepoWatch::start(root, move || {
+                    let _ = tx.send(AppEvent::RepoChanged);
+                });
+            }
+        }
+        self.repo_watch_skips_changes = self.repo_watch_skips_a_changed_file();
+    }
+
+    /// Whether the watch skips the folder of a file the last scan reported
+    /// changed. The watch lists tracked files inside skipped folders, so
+    /// this only covers the moment before it catches up. Checked once per
+    /// scan, not on every loop turn.
+    fn repo_watch_skips_a_changed_file(&self) -> bool {
+        let (Some(watch), Some(snapshot)) = (self.repo_watch.as_ref(), self.diff.snapshot.as_ref())
+        else {
+            return false;
+        };
+        watch.skips_any(
+            snapshot
+                .files
+                .iter()
+                .filter_map(|file| file.key.new_path.as_ref())
+                .map(|path| path.display.as_str()),
+        )
+    }
+
+    /// The watch saw a relevant change: refresh within the usual limits.
+    pub(crate) fn on_repo_changed(&mut self) -> bool {
+        if !self
+            .repo_watch
+            .as_ref()
+            .is_some_and(|watch| watch.take_change())
+        {
+            return false;
+        }
+        if !self.git_status_on_screen() {
+            // Nothing shows the Git status any more, so stop watching. A
+            // client that attaches later reads the status at once.
+            self.repo_watch = None;
+            return false;
+        }
+        self.refresh_diff_status(false);
+        false
+    }
+
     pub fn apply_diff_status(
         &mut self,
         token: u64,
@@ -467,6 +553,7 @@ impl App {
                 for id in reload {
                     self.schedule_diff_read(id);
                 }
+                self.sync_repo_watch();
                 changed
             }
             Err(error) => {
@@ -490,6 +577,7 @@ impl App {
                 self.diff.snapshot = None;
                 self.diff.rows.clear();
                 self.file_git_status.clear();
+                self.repo_watch = None;
                 changed
             }
         }
