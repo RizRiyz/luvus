@@ -1374,8 +1374,14 @@ fn kitty_missing_geometry_fails_closed_even_after_host_agrees() {
     assert!(!app.host_draw.load(Ordering::Acquire));
     let query = b"\x1b_Ga=q,i=9;AAAA\x1b\\";
     let (reply_tx, replies) = mpsc::channel();
-    let mut engine =
-        crate::terminal::vt::alacritty::AlacrittyEngine::new(20, 5, reply_tx, 64 * 1024);
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        20,
+        5,
+        reply_tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        app.graphics.clone(),
+    );
     use crate::terminal::vt::VtEngine;
     engine.advance(query);
     let crate::terminal::pty::InputAction::Bytes(bytes) = replies.try_recv().unwrap() else {

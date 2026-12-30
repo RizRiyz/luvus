@@ -23,7 +23,8 @@ use crate::ids::PaneId;
 use crate::terminal::appearance::PaneAppearance;
 use crate::terminal::backend::TerminalRuntime;
 use crate::terminal::keyboard::KeyboardProtocol;
-use crate::terminal::vt::{create_engine, VtEngine, VtEngineKind};
+use crate::terminal::kitty_graphics::GraphicsRuntime;
+use crate::terminal::vt::{create_engine_with_graphics, VtEngine, VtEngineKind};
 
 pub(crate) mod input;
 mod io;
@@ -235,6 +236,7 @@ impl Pane {
         shell: &str,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Result<Pane> {
         let cmd = CommandBuilder::new(shell);
         Self::build(
@@ -249,6 +251,7 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            graphics,
         )
     }
 
@@ -268,6 +271,7 @@ impl Pane {
         argv: &[String],
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Result<Pane> {
         let Some((program, args)) = argv.split_first() else {
             return Err(anyhow::anyhow!("empty shell command"));
@@ -288,6 +292,7 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            graphics,
         )
     }
 
@@ -304,6 +309,7 @@ impl Pane {
         env: &[(String, String)],
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Result<Pane> {
         let Some((program, args)) = argv.split_first() else {
             return Err(anyhow::anyhow!("empty module command"));
@@ -324,6 +330,7 @@ impl Pane {
             env,
             history_budget_bytes,
             appearance,
+            graphics,
         )
     }
 
@@ -343,6 +350,7 @@ impl Pane {
         shell: &str,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Pane {
         let cmd = CommandBuilder::new(shell);
         Self::build_deferred(
@@ -358,6 +366,7 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            graphics,
             None,
             None,
             &[],
@@ -381,6 +390,7 @@ impl Pane {
         shell: &str,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Pane {
         let cmd = CommandBuilder::new(shell);
         Self::build_deferred(
@@ -396,6 +406,7 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            graphics,
             None,
             None,
             &[],
@@ -419,6 +430,7 @@ impl Pane {
         fallback_argv: Option<&[String]>,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Result<Pane> {
         let Some((program, args)) = argv.split_first() else {
             return Err(anyhow::anyhow!("empty resume command"));
@@ -464,6 +476,7 @@ impl Pane {
             &[],
             history_budget_bytes,
             appearance,
+            graphics,
             fallback,
             fallback_label,
             fallback_cwds,
@@ -491,6 +504,7 @@ impl Pane {
         fallback_argv: Option<&[String]>,
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Result<Pane> {
         let Some((program, args)) = argv.split_first() else {
             crate::terminal::program_resume::remove_resume_paths(&cleanup);
@@ -527,6 +541,7 @@ impl Pane {
             extra_env,
             history_budget_bytes,
             appearance,
+            graphics,
             fallback,
             fallback_label,
             fallback_shell_cwds,
@@ -547,6 +562,7 @@ impl Pane {
         extra_env: &[(String, String)],
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
     ) -> Result<Pane> {
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -564,7 +580,7 @@ impl Pane {
             .unwrap_or_else(|error| error.into_inner())
             .token()
             .to_string();
-        let images = crate::terminal::kitty_graphics::current_kitty_pipeline().enabled();
+        let images = graphics.kitty_pipeline.enabled();
         apply_pane_env(&mut cmd, id, &cwd, extra_env, Some(&resume_token), images);
         let mut child = pair.slave.spawn_command(cmd)?;
         let child_pid = child
@@ -583,13 +599,14 @@ impl Pane {
         // Unix wakes one poll-driven actor; Windows retains the split backend.
         let (input_tx, input_rx) = io::input_channel();
         input_tx.set_notice(id, app_tx.clone());
-        let engine = create_engine(
+        let engine = create_engine_with_graphics(
             VtEngineKind::default(),
             cols,
             rows,
             input_tx.clone(),
             history_budget_bytes,
             appearance,
+            graphics.clone(),
         );
         // Replay the saved screen so a restored pane shows its prior content.
         if let Some(screen) = initial {
@@ -666,6 +683,7 @@ impl Pane {
         extra_env: &[(String, String)],
         history_budget_bytes: usize,
         appearance: PaneAppearance,
+        graphics: &GraphicsRuntime,
         fallback: Option<CommandBuilder>,
         fallback_label: Option<String>,
         fallback_shell_cwds: &[PathBuf],
@@ -675,13 +693,14 @@ impl Pane {
         // (pane.read, detection, rendering) and the input queue.
         let (input_tx, input_rx) = io::input_channel();
         input_tx.set_notice(id, app_tx.clone());
-        let engine = create_engine(
+        let engine = create_engine_with_graphics(
             VtEngineKind::default(),
             cols,
             rows,
             input_tx.clone(),
             history_budget_bytes,
             appearance,
+            graphics.clone(),
         );
         if let Some(screen) = initial {
             if let Ok(mut engine) = engine.lock() {
@@ -744,8 +763,7 @@ impl Pane {
             let worker_fallback_cwds = fallback_cwds.to_vec();
             let worker_fallback_shell_cwds = fallback_shell_cwds.to_vec();
             let worker_env = extra_env.to_vec();
-            // The setting belongs to this thread, not to the worker.
-            let images = crate::terminal::kitty_graphics::current_kitty_pipeline().enabled();
+            let images = graphics.kitty_pipeline.enabled();
             let cleanup_on_failure = cleanup_on_failure.clone();
             let launched_label = command.clone();
             thread::spawn(move || {
@@ -1004,11 +1022,13 @@ impl Pane {
         if !observe_title && !self.input_tx.program_status_pending() {
             return HiddenTitleSnapshot::default();
         }
-        let Ok(mut engine) = self.engine.lock() else {
+        let Ok(engine) = self.engine.lock() else {
             return HiddenTitleSnapshot::default();
         };
         let pending_status = if self.input_tx.program_status_pending() {
-            engine.take_pending_program_status()
+            engine
+                .program_status()
+                .and_then(|status| status.take_pending())
         } else {
             None
         };
@@ -1056,13 +1076,15 @@ impl Pane {
         if !self.input_tx.program_status_pending() {
             return None;
         }
-        self.engine.lock().ok()?.take_pending_program_status()
+        self.engine.lock().ok()?.program_status()?.take_pending()
     }
 
     pub(crate) fn program_status_revision(&self) -> u64 {
         self.engine
             .lock()
-            .map(|engine| engine.program_status_revision())
+            .ok()
+            .and_then(|engine| engine.program_status())
+            .map(|status| status.revision())
             .unwrap_or(0)
     }
 
@@ -1070,18 +1092,29 @@ impl Pane {
         self.engine
             .lock()
             .ok()?
-            .program_status_revision_before(clock)
+            .program_status()?
+            .revision_before(clock)
     }
 
     pub(crate) fn program_status_process_exited_through(&self, boundary: u64) {
-        if let Ok(mut engine) = self.engine.lock() {
-            engine.program_status_process_exited_through(boundary);
+        if let Some(status) = self
+            .engine
+            .lock()
+            .ok()
+            .and_then(|engine| engine.program_status())
+        {
+            status.process_exited_through(boundary);
         }
     }
 
     pub(crate) fn program_status_process_exited(&self) {
-        if let Ok(mut engine) = self.engine.lock() {
-            engine.program_status_process_exited();
+        if let Some(status) = self
+            .engine
+            .lock()
+            .ok()
+            .and_then(|engine| engine.program_status())
+        {
+            status.process_exited();
         }
     }
 
@@ -1802,6 +1835,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("spawn")
     }
@@ -1859,6 +1893,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("spawn shell with inherited blocked SIGCHLD");
         let pid = pane.child_pid.load(Ordering::SeqCst);
@@ -1919,6 +1954,7 @@ mod reap_tests {
             &[],
             64 * 1024,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1955,7 +1991,7 @@ mod reap_tests {
         let mut pane = Pane::spawn_command(
             PaneId::alloc(), 80, 24, std::env::current_dir().unwrap(), tx,
             &["/bin/sh".into(), "-c".into(), "i=0; while [ $i -lt 2024 ]; do printf 'row %s cafe\n' \"$i\"; i=$((i + 1)); done; sleep 10".into()],
-            &[], 16 * 1024 * 1024, PaneAppearance::default(),
+            &[], 16 * 1024 * 1024, PaneAppearance::default(), &GraphicsRuntime::for_tests(),
         ).unwrap();
         for resize in [false, true] {
             if resize {
@@ -2000,6 +2036,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         );
         assert_eq!(
             pane.child_pid.load(Ordering::SeqCst),
@@ -2046,6 +2083,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         );
         assert!(
             pane.engine
@@ -2074,6 +2112,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2116,6 +2155,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2152,6 +2192,7 @@ mod reap_tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         );
         // The spawn has not forked yet: this is the racing resize.
         assert!(pane.resize(132, 40));
@@ -2230,6 +2271,7 @@ mod reap_tests {
             Some(&["/bin/sh".into(), "-c".into(), "echo x > started".into()]),
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("argv is non-empty");
         let started = pane_dir.join("started");
@@ -2259,6 +2301,7 @@ mod reap_tests {
             None,
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("argv is non-empty");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -2303,6 +2346,7 @@ mod reap_tests {
             None,
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("argv is non-empty");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -2365,6 +2409,7 @@ mod reap_tests {
             None,
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("direct spawn");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -2414,6 +2459,7 @@ mod reap_tests {
             None,
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("foreground spawn");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -2464,6 +2510,7 @@ mod reap_tests {
             None,
             500,
             PaneAppearance::default(),
+            &GraphicsRuntime::for_tests(),
         )
         .expect("pane with staging");
         drop(pane);
@@ -2536,6 +2583,7 @@ mod tests {
                     None,
                     0,
                     super::PaneAppearance::default(),
+                    &super::GraphicsRuntime::for_tests(),
                 )
                 .is_err());
             }

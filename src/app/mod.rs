@@ -1728,6 +1728,8 @@ pub struct App {
     pub(crate) host_draw: Arc<std::sync::atomic::AtomicBool>,
     /// `config.kitty_graphics`. Off skips the graphics parser entirely.
     kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
+    /// Explicit shared Kitty graphics runtime passed to spawned panes.
+    pub(crate) graphics: crate::terminal::kitty_graphics::GraphicsRuntime,
     /// The foreground display can draw, independent of `config.kitty_graphics`.
     host_graphics_ready: bool,
     /// The client whose frame is being drawn. Passive clients do not replace
@@ -1931,14 +1933,10 @@ impl App {
         let name = ws_name(&cwd);
 
         let config = crate::config::load();
-        let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
-        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
-            config.kitty_graphics,
-        ));
-        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
-        let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
-        crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        let graphics = crate::terminal::kitty_graphics::GraphicsRuntime::new(config.kitty_graphics);
+        let host_draw = graphics.host_draw.clone();
+        let kitty_pipeline = graphics.kitty_pipeline.clone();
+        let runtime_cells = graphics.runtime_cells.clone();
         crate::terminal::program_resume::set_enabled(config.session.program_resume);
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
@@ -1949,7 +1947,7 @@ impl App {
         let theme = theme_registry.theme_or_default(&config.theme);
         let pane_appearance = child_appearance(&theme_registry, &config.theme, &theme, None);
         let catalog = crate::i18n::by_code(&config.language);
-        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
+        graphics.set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let shell = crate::platform::resolve_shell(&config.shell);
         let keymap = keys::build_keymap(&config.keybindings);
@@ -1971,6 +1969,7 @@ impl App {
             &shell,
             config.scrollback_bytes(),
             pane_appearance,
+            &graphics,
         )?;
         let command = pane.command.clone();
         let mut panes = HashMap::new();
@@ -2294,6 +2293,7 @@ impl App {
             diff_menu: None,
             pending_diff_api: Vec::new(),
             runtime_cells,
+            graphics,
             views: HashMap::new(),
             editor_files: HashMap::new(),
             recent_files: VecDeque::new(),
@@ -2418,14 +2418,10 @@ impl App {
 
     fn from_snapshot(mut snap: SessionSnapshot, app_tx: Sender<AppEvent>) -> Option<App> {
         let config = crate::config::load();
-        let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
-        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
-            config.kitty_graphics,
-        ));
-        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
-        let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
-        crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        let graphics = crate::terminal::kitty_graphics::GraphicsRuntime::new(config.kitty_graphics);
+        let host_draw = graphics.host_draw.clone();
+        let kitty_pipeline = graphics.kitty_pipeline.clone();
+        let runtime_cells = graphics.runtime_cells.clone();
         crate::terminal::program_resume::set_enabled(config.session.program_resume);
         // Opting out must also reject content written by an older run. Mark the
         // restored app for an immediate save so the on-disk snapshot is scrubbed
@@ -2658,6 +2654,7 @@ impl App {
                             &app_tx,
                             history_budget_bytes,
                             pane_appearance,
+                            &graphics,
                         )
                     });
                     let (pane, module_rec) = match restored {
@@ -2696,6 +2693,7 @@ impl App {
                                     None,
                                     history_budget_bytes,
                                     pane_appearance,
+                                    &graphics,
                                 )
                                 .ok(),
                                 None => Some(Pane::spawn_restored(
@@ -2709,6 +2707,7 @@ impl App {
                                     &shell,
                                     history_budget_bytes,
                                     pane_appearance,
+                                    &graphics,
                                 )),
                             };
                             let program = program_launch.as_ref().and_then(|launch| {
@@ -2729,6 +2728,7 @@ impl App {
                                         resume_argv.as_deref(),
                                         history_budget_bytes,
                                         pane_appearance,
+                                        &graphics,
                                     )
                                     .ok()?,
                                     ResumeLaunchMode::Shell(argv) => {
@@ -2754,6 +2754,7 @@ impl App {
                                             resume_argv.as_deref(),
                                             history_budget_bytes,
                                             pane_appearance,
+                                            &graphics,
                                         )
                                         .ok()?;
                                         pane.resume()
@@ -2881,7 +2882,7 @@ impl App {
 
         crate::layout::set_gaps(config.layout.col_gap, config.layout.row_gap);
         let catalog = crate::i18n::by_code(&config.language);
-        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
+        graphics.set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let mut bar = crate::bar::BarState::default();
         bar.sync_modules(&modules);
@@ -3192,6 +3193,7 @@ impl App {
             diff_menu: None,
             pending_diff_api: Vec::new(),
             runtime_cells,
+            graphics,
             views,
             editor_files: HashMap::new(),
             recent_files: VecDeque::new(),
@@ -3365,6 +3367,7 @@ fn ws_name(cwd: &std::path::Path) -> String {
 
 /// Re-spawn a saved module pane if its module is still installed + runnable;
 /// returns the pane + its tracking record, or `None` to fall back to a shell.
+#[allow(clippy::too_many_arguments)]
 fn restore_module_pane(
     module_runtime: (&crate::module::ModuleRegistry, &HashMap<String, String>),
     mid: &str,
@@ -3373,6 +3376,7 @@ fn restore_module_pane(
     app_tx: &Sender<AppEvent>,
     history_budget_bytes: usize,
     appearance: crate::terminal::appearance::PaneAppearance,
+    graphics: &crate::terminal::kitty_graphics::GraphicsRuntime,
 ) -> Option<(Pane, crate::module::ModulePaneRecord)> {
     let (modules, module_tokens) = module_runtime;
     let m = modules.find(mid).filter(|m| m.is_runnable())?;
@@ -3401,6 +3405,7 @@ fn restore_module_pane(
         &env,
         history_budget_bytes,
         appearance,
+        graphics,
     )
     .ok()?;
     Some((

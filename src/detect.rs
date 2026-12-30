@@ -29,7 +29,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::terminal::vt::VtEngine;
+use crate::terminal::vt::{CodexComposerRegion, LiveGrid, VtEngine};
 use crate::ui::theme::State;
 
 /// The runtime identity form is owned so `~/.luvus/manifests/*.toml` can refine
@@ -1427,25 +1427,201 @@ pub(crate) fn prompt_requires_positive_evidence(agent: &str) -> bool {
         || agent.eq_ignore_ascii_case("opencode")
 }
 
+/// Terminal-only evidence for Claude's live composer.
+///
+/// A full-width divider typed inside a multiline prompt has the same terminal
+/// geometry as a stale compact composer. Keep that case explicit so callers
+/// can require a trusted Claude lifecycle signal instead of guessing from
+/// visible text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClaudeComposerEvidence {
+    Absent,
+    Ready,
+    Ambiguous,
+}
+
+/// A solid full-width `─` line, as agents draw above and below their input.
+fn row_is_rail(grid: &dyn LiveGrid, row: usize) -> bool {
+    let cols = grid.cols();
+    if cols < 2 {
+        return false;
+    }
+    let mut rails = 0;
+    for col in 0..cols {
+        match grid.cell_char(row, col) {
+            '─' => rails += 1,
+            ' ' | '\0' => {}
+            _ => return false,
+        }
+    }
+    rails >= cols - 2
+}
+
+/// Detect Codex's live composer around the cursor. Returns `None` for
+/// scrollback, unrelated terminal content, or an incomplete layout.
+pub(crate) fn codex_composer_region(grid: &dyn LiveGrid) -> Option<CodexComposerRegion> {
+    if grid.display_offset() != 0 {
+        return None;
+    }
+
+    let rows = grid.rows();
+    let cols = grid.cols();
+    if rows < 3 || cols < 4 {
+        return None;
+    }
+
+    let cursor = grid.cursor_row();
+    if cursor >= rows {
+        return None;
+    }
+    let row_is_blank =
+        |row: usize| (0..cols).all(|col| matches!(grid.cell_char(row, col), '\0' | ' '));
+    let row_has_prompt = |row: usize| (0..cols.min(3)).any(|col| grid.cell_char(row, col) == '›');
+
+    let prompt = (cursor.saturating_sub(8)..=cursor)
+        .rev()
+        .find(|&row| row_has_prompt(row))?;
+    let top = prompt.checked_sub(1)?;
+    // Codex draws rails instead of blank padding rows when it cannot read
+    // the terminal's background colour. Both edges must be the same kind.
+    let ruled = row_is_rail(grid, top);
+    let row_is_edge = |row: usize| {
+        if ruled {
+            row_is_rail(grid, row)
+        } else {
+            row_is_blank(row)
+        }
+    };
+    if !row_is_edge(top) || (prompt..=cursor).any(|row| row_is_blank(row) || row_is_edge(row)) {
+        return None;
+    }
+
+    let bottom_limit = (cursor + 8).min(rows - 1);
+    let bottom = ((cursor + 1)..=bottom_limit).find(|&row| row_is_edge(row))?;
+    Some(CodexComposerRegion {
+        top: top as u16,
+        bottom: bottom as u16,
+    })
+}
+
+/// Inspect Claude's live input bounded by composer rails, not a menu choice.
+pub(crate) fn claude_composer_evidence(grid: &dyn LiveGrid) -> ClaudeComposerEvidence {
+    if grid.display_offset() != 0 {
+        return ClaudeComposerEvidence::Absent;
+    }
+    let rows = grid.rows();
+    let cols = grid.cols();
+    if rows < 3 || cols < 8 {
+        return ClaudeComposerEvidence::Absent;
+    }
+    let cursor = grid.cursor_row();
+    if cursor >= rows {
+        return ClaudeComposerEvidence::Absent;
+    }
+
+    // Claude's input is between two solid full-width rails. Its theme
+    // picker also has a selected `❯` item, but not this live geometry.
+    let row_has_prompt =
+        |row: usize| (0..cols.min(3)).any(|col| matches!(grid.cell_char(row, col), '❯' | '>'));
+    // Bound the search by the visible grid, not an arbitrary input height.
+    // A typed divider is not an upper rail: the rail must be immediately
+    // followed by Claude's prompt marker. Continue past divider text.
+    let Some(top) = (0..cursor)
+        .rev()
+        .find(|&top| row_has_prompt(top + 1) && row_is_rail(grid, top))
+    else {
+        return ClaudeComposerEvidence::Absent;
+    };
+    let prompt = top + 1;
+
+    if !((cursor + 1)..rows).any(|row| row_is_rail(grid, row)) {
+        return ClaudeComposerEvidence::Absent;
+    }
+
+    // A rail between the prompt and cursor can be either the closing rail
+    // of a stale compact composer or literal divider text inside a current
+    // multiline input. Their VT cells are identical, so preserve the
+    // ambiguity for a trusted Claude lifecycle event to resolve.
+    if ((prompt + 1)..=cursor).any(|row| row_is_rail(grid, row)) {
+        ClaudeComposerEvidence::Ambiguous
+    } else {
+        ClaudeComposerEvidence::Ready
+    }
+}
+
+/// Inspect OpenCode's live input box around the cursor.
+pub(crate) fn opencode_composer_ready(grid: &dyn LiveGrid) -> bool {
+    if grid.display_offset() != 0 || !grid.cursor_shown() {
+        return false;
+    }
+    let rows = grid.rows();
+    let cols = grid.cols();
+    if rows < 5 || cols < 16 {
+        return false;
+    }
+    let row = grid.cursor_row();
+    let col = grid.cursor_col();
+    if row >= rows || col < 3 || col >= cols - 1 {
+        return false;
+    }
+
+    // OpenCode draws a left rail beside the editable area and a wide
+    // lower edge. The cursor must be *inside* that live box: a welcome
+    // screen, old transcript, or partially painted frame is not enough.
+    for rail in (0..col).rev() {
+        if grid.cell_char(row, rail) != '┃' || col < rail + 2 {
+            continue;
+        }
+        let mut top = row;
+        while top > 0 && grid.cell_char(top - 1, rail) == '┃' {
+            top -= 1;
+        }
+        let mut bottom = row;
+        while bottom + 1 < rows && grid.cell_char(bottom + 1, rail) == '┃' {
+            bottom += 1;
+        }
+        if bottom - top < 2 || bottom + 1 >= rows {
+            continue;
+        }
+        let edge = bottom + 1;
+        let underline = (rail + 1..cols)
+            .take_while(|&col| grid.cell_char(edge, col) == '▀')
+            .count();
+        // A blank row can be an unfinished redraw, even when a transparent
+        // theme would also render a blank edge. Fail closed without a
+        // measured lower border, and keep the cursor inside that border.
+        if grid.cell_char(edge, rail) == '╹' && underline >= 16 && col <= rail + underline {
+            return true;
+        }
+    }
+    false
+}
+
 /// Probe composer geometry only for agents requiring positive evidence.
 pub(crate) fn live_composer_ready(
     agent: &str,
     engine: &dyn VtEngine,
     claude_semantic_ready: bool,
 ) -> Option<bool> {
+    let mut ready = None;
     if agent.eq_ignore_ascii_case("codex") {
-        Some(engine.codex_composer_region().is_some())
+        engine.inspect_live_grid(&mut |grid| {
+            ready = Some(codex_composer_region(grid).is_some());
+        });
     } else if agent.eq_ignore_ascii_case("claude") {
-        Some(match engine.claude_composer_evidence() {
-            crate::terminal::vt::ClaudeComposerEvidence::Absent => false,
-            crate::terminal::vt::ClaudeComposerEvidence::Ready => true,
-            crate::terminal::vt::ClaudeComposerEvidence::Ambiguous => claude_semantic_ready,
-        })
+        engine.inspect_live_grid(&mut |grid| {
+            ready = Some(match claude_composer_evidence(grid) {
+                ClaudeComposerEvidence::Absent => false,
+                ClaudeComposerEvidence::Ready => true,
+                ClaudeComposerEvidence::Ambiguous => claude_semantic_ready,
+            });
+        });
     } else if agent.eq_ignore_ascii_case("opencode") {
-        Some(engine.opencode_composer_ready())
-    } else {
-        None
+        engine.inspect_live_grid(&mut |grid| {
+            ready = Some(opencode_composer_ready(grid));
+        });
     }
+    ready
 }
 
 /// Re-evaluate raw prompt readiness from the current bounded screen. This

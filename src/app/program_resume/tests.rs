@@ -252,6 +252,7 @@ fn unresolved_resume_observation_fails_closed_for_that_pane_only() {
         &crate::platform::resolve_shell(&app.config.shell),
         500,
         crate::terminal::appearance::PaneAppearance::default(),
+        &app.graphics,
     );
     let record = |owner| crate::terminal::program_resume::PrivateResume {
         argv: vec!["nvim".into(), "secret".into()],

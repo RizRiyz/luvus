@@ -1568,6 +1568,7 @@ fn windows_resume_snapshot_relaunches_private_argv_and_rejects_inherited_acl() {
         &argv,
         1024 * 1024,
         crate::terminal::appearance::PaneAppearance::default(),
+        &crate::terminal::kitty_graphics::GraphicsRuntime::for_tests(),
     )
     .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);

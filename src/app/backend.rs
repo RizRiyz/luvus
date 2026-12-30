@@ -808,9 +808,7 @@ impl App {
         let shell = crate::platform::resolve_shell(&self.config.shell);
         let history_budget = self.config.scrollback_bytes();
         let appearance = self.pane_appearance;
-        let host_draw = self.host_draw.clone();
-        let kitty_pipeline = self.kitty_pipeline.clone();
-        let runtime_cells = self.runtime_cells.clone();
+        let graphics = self.graphics.clone();
         let app_tx = self.app_tx.clone();
         let event_tx = self.app_tx.clone();
         let pending_deletes = self
@@ -819,9 +817,6 @@ impl App {
             .cloned()
             .collect::<Vec<_>>();
         std::thread::spawn(move || {
-            crate::terminal::kitty_graphics::install_host_draw(host_draw);
-            crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline);
-            crate::terminal::kitty_graphics::install_runtime_source(runtime_cells);
             let canonical = std::fs::canonicalize(&cwd)
                 .map_err(|_| "cwd does not exist or cannot be resolved".to_string())
                 .and_then(|resolved| {
@@ -866,6 +861,7 @@ impl App {
                                 &[],
                                 history_budget,
                                 appearance,
+                                &graphics,
                             ),
                             None => crate::terminal::pty::Pane::spawn(
                                 pane_id,
@@ -877,6 +873,7 @@ impl App {
                                 &shell,
                                 history_budget,
                                 appearance,
+                                &graphics,
                             ),
                         }
                         .map_err(|_| "PTY or root process failed to start".to_string())
@@ -2778,6 +2775,7 @@ mod tests {
             &valid_shell,
             app.config.scrollback_bytes(),
             app.pane_appearance,
+            &app.graphics,
         )
         .unwrap();
         app.panes.insert(deferred, ready);

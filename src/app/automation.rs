@@ -2451,6 +2451,7 @@ mod tests {
                 &crate::platform::resolve_shell(&app.config.shell),
                 app.config.scrollback_bytes(),
                 app.pane_appearance,
+                &app.graphics,
             );
             app.panes.insert(pane, restored);
 

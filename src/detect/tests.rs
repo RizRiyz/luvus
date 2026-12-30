@@ -1437,25 +1437,375 @@ fn only_claude_skips_transcript_menu_words() {
     assert_eq!(detection.state, State::Blocked);
 }
 
+/// Pure synthetic implementation of [`LiveGrid`] for composer-probe tests.
+struct SyntheticGrid {
+    rows: Vec<Vec<char>>,
+    cols: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+    cursor_shown: bool,
+    display_offset: usize,
+}
+
+impl SyntheticGrid {
+    fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            rows: vec![vec!['\0'; cols]; rows],
+            cols,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_shown: true,
+            display_offset: 0,
+        }
+    }
+
+    fn set_row(&mut self, row: usize, text: &str) {
+        let target = &mut self.rows[row];
+        target.fill('\0');
+        for (col, ch) in text.chars().take(self.cols).enumerate() {
+            target[col] = ch;
+        }
+    }
+
+    fn set_char(&mut self, row: usize, col: usize, ch: char) {
+        if row < self.rows.len() && col < self.cols {
+            self.rows[row][col] = ch;
+        }
+    }
+
+    fn set_cursor(&mut self, row: usize, col: usize) {
+        self.cursor_row = row;
+        self.cursor_col = col;
+    }
+
+    fn from_screen(cols: usize, rows: usize, screen: &str, cursor: (usize, usize)) -> Self {
+        let mut grid = Self::new(cols, rows);
+        for (row, line) in screen.split('\n').take(rows).enumerate() {
+            grid.set_row(row, line);
+        }
+        grid.set_cursor(cursor.0, cursor.1);
+        grid
+    }
+}
+
+impl LiveGrid for SyntheticGrid {
+    fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn cols(&self) -> usize {
+        self.cols
+    }
+
+    fn display_offset(&self) -> usize {
+        self.display_offset
+    }
+
+    fn cursor_row(&self) -> usize {
+        self.cursor_row
+    }
+
+    fn cursor_col(&self) -> usize {
+        self.cursor_col
+    }
+
+    fn cursor_shown(&self) -> bool {
+        self.cursor_shown
+    }
+
+    fn cell_char(&self, row: usize, col: usize) -> char {
+        self.rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .copied()
+            .unwrap_or('\0')
+    }
+}
+
+#[test]
+fn codex_composer_region_finds_the_real_default_background_layout() {
+    // Codex leaves one blank padding row above and below its `›` prompt.
+    let mut grid = SyntheticGrid::new(40, 8);
+    grid.set_row(1, "› Write tests");
+    grid.set_cursor(1, 13);
+
+    assert_eq!(
+        codex_composer_region(&grid),
+        Some(CodexComposerRegion { top: 0, bottom: 2 })
+    );
+
+    // A prompt-looking transcript line without the padding geometry must
+    // not be restyled as the active composer.
+    grid.set_row(0, "transcript");
+    assert_eq!(codex_composer_region(&grid), None);
+}
+
+/// Rows 17 to 23 of an 80x24 Codex 0.174.0 screen on Windows, where
+/// ConPTY keeps the background-colour query from reaching Luvus.
+fn codex_region_for_rows(top: &str, bottom: &str) -> Option<CodexComposerRegion> {
+    let mut grid = SyntheticGrid::new(80, 24);
+    grid.set_row(17, "• Oriented.");
+    grid.set_row(19, top);
+    grid.set_row(20, "› Ask Codex to do anything");
+    grid.set_row(21, bottom);
+    grid.set_row(22, "  mock-model low · D:\\work · Mock session");
+    grid.set_row(23, "  ← for agents · ? for shortcuts");
+    grid.set_cursor(20, 2);
+    codex_composer_region(&grid)
+}
+
+#[test]
+fn codex_composer_region_accepts_a_box_drawn_with_rails_or_blank_rows() {
+    let rail = "─".repeat(80);
+    let region = Some(CodexComposerRegion {
+        top: 19,
+        bottom: 21,
+    });
+
+    assert_eq!(codex_region_for_rows(&rail, &rail), region);
+    assert_eq!(codex_region_for_rows("", ""), region);
+}
+
+#[test]
+fn codex_composer_region_rejects_an_unproven_rail() {
+    let rail = "─".repeat(80);
+    let short = "─".repeat(77);
+    let titled = format!("─ Worked for 1m {}", "─".repeat(64));
+
+    for (top, bottom) in [
+        (rail.as_str(), ""),
+        ("", rail.as_str()),
+        (short.as_str(), rail.as_str()),
+        (rail.as_str(), short.as_str()),
+        (titled.as_str(), rail.as_str()),
+        (rail.as_str(), titled.as_str()),
+    ] {
+        assert_eq!(
+            codex_region_for_rows(top, bottom),
+            None,
+            "{top:?} {bottom:?}"
+        );
+    }
+}
+
+#[test]
+fn codex_composer_region_rejects_a_cursor_below_its_ruled_box() {
+    let rail = "─".repeat(40);
+    let mut grid = SyntheticGrid::new(40, 10);
+    grid.set_row(0, &rail);
+    grid.set_row(1, "› old prompt");
+    grid.set_row(2, &rail);
+    grid.set_row(3, "Allow this command?");
+    grid.set_row(4, &rail);
+    grid.set_cursor(3, 2);
+
+    assert_eq!(codex_composer_region(&grid), None);
+}
+
+#[test]
+fn claude_composer_requires_live_input_between_solid_rails() {
+    let rail = "─".repeat(40);
+    // Claude Code 2.1.283 hides the terminal cursor while drawing its own.
+    let mut grid = SyntheticGrid::new(40, 10);
+    grid.cursor_shown = false;
+    grid.set_row(5, &rail);
+    grid.set_row(6, "❯\u{a0} ");
+    grid.set_row(7, &rail);
+    grid.set_cursor(6, 2);
+    assert_eq!(
+        claude_composer_evidence(&grid),
+        ClaudeComposerEvidence::Ready
+    );
+
+    let mut theme = SyntheticGrid::new(40, 10);
+    theme.set_row(0, "Choose the text style that looks best");
+    theme.set_row(6, "❯ 2. Dark mode");
+    theme.set_row(7, "╌╌╌╌╌╌╌╌╌╌");
+    theme.set_cursor(6, 3);
+    assert_eq!(
+        claude_composer_evidence(&theme),
+        ClaudeComposerEvidence::Absent,
+        "theme selection is not input"
+    );
+
+    let mut stale = SyntheticGrid::new(40, 10);
+    stale.set_row(0, &rail);
+    stale.set_row(1, "❯ old prompt");
+    stale.set_row(2, &rail);
+    stale.set_row(6, "Trust this folder?");
+    stale.set_cursor(6, 1);
+    assert_eq!(
+        claude_composer_evidence(&stale),
+        ClaudeComposerEvidence::Absent,
+        "old transcript is not input"
+    );
+}
+
+#[test]
+fn claude_composer_marks_a_typed_divider_as_ambiguous() {
+    let rail = "─".repeat(40);
+    let mut grid = SyntheticGrid::new(40, 10);
+    grid.set_row(0, &rail);
+    grid.set_row(1, "❯ input");
+    grid.set_row(3, &rail);
+    grid.set_row(4, "  more input");
+    grid.set_row(7, &rail);
+    grid.set_cursor(4, 12);
+    assert_eq!(
+        claude_composer_evidence(&grid),
+        ClaudeComposerEvidence::Ambiguous
+    );
+
+    // The divider may begin immediately after the prompt and still belong
+    // to a valid multiline input. VT geometry cannot distinguish it from
+    // the stale compact-composer case below.
+    let mut adjacent = SyntheticGrid::new(40, 10);
+    adjacent.set_row(0, &rail);
+    adjacent.set_row(1, "❯ input");
+    adjacent.set_row(2, &rail);
+    adjacent.set_row(4, "  more input");
+    adjacent.set_row(7, &rail);
+    adjacent.set_cursor(4, 12);
+    assert_eq!(
+        claude_composer_evidence(&adjacent),
+        ClaudeComposerEvidence::Ambiguous
+    );
+
+    // Divider text alone must not establish a composer.
+    adjacent.set_row(1, "  input");
+    assert_eq!(
+        claude_composer_evidence(&adjacent),
+        ClaudeComposerEvidence::Absent
+    );
+}
+
+#[test]
+fn claude_composer_accepts_tall_multiline_input() {
+    let rail = "─".repeat(40);
+    let mut grid = SyntheticGrid::new(40, 40);
+    grid.set_row(0, &rail);
+    grid.set_row(1, "❯ input");
+    grid.set_row(37, &rail);
+    for cursor_row in [1, 17, 18, 34] {
+        grid.set_cursor(cursor_row, 2);
+        assert_eq!(
+            claude_composer_evidence(&grid),
+            ClaudeComposerEvidence::Ready,
+            "cursor row {cursor_row}"
+        );
+    }
+    grid.set_row(38, "other screen");
+    grid.set_cursor(38, 12);
+    assert_eq!(
+        claude_composer_evidence(&grid),
+        ClaudeComposerEvidence::Absent,
+        "cursor below composer"
+    );
+}
+
+#[test]
+fn claude_composer_rejects_disconnected_stale_prompt_and_rail() {
+    let rail = "─".repeat(40);
+    let mut grid = SyntheticGrid::new(40, 40);
+    // Rows 0-2 are a completed old composer. The cursor and later rail
+    // belong to another interaction and must not revive that stale prompt.
+    grid.set_row(0, &rail);
+    grid.set_row(1, "❯ old prompt");
+    grid.set_row(2, &rail);
+    grid.set_row(31, "Unrelated interaction");
+    grid.set_row(33, &rail);
+    grid.set_cursor(31, 7);
+
+    assert_eq!(
+        claude_composer_evidence(&grid),
+        ClaudeComposerEvidence::Ambiguous
+    );
+}
+
+#[test]
+fn opencode_composer_requires_live_cursor_and_complete_box() {
+    let mut grid = SyntheticGrid::new(40, 20);
+    grid.set_cursor(10, 7);
+    assert!(!opencode_composer_ready(&grid), "startup is blank");
+
+    for row in 9..=12 {
+        grid.set_char(row, 4, '┃');
+    }
+    assert!(!opencode_composer_ready(&grid), "box is incomplete");
+
+    grid.set_row(13, &format!("    ╹{}", "▀".repeat(35)));
+    assert!(opencode_composer_ready(&grid), "empty live composer");
+
+    grid.set_row(10, "    ┃  prefilled prompt");
+    grid.set_cursor(10, 22);
+    assert!(opencode_composer_ready(&grid), "prefilled live composer");
+
+    grid.cursor_shown = false;
+    assert!(
+        !opencode_composer_ready(&grid),
+        "hidden cursor during redraw"
+    );
+    grid.cursor_shown = true;
+
+    grid.set_cursor(1, 1);
+    assert!(!opencode_composer_ready(&grid), "old box is not live");
+}
+
+#[test]
+fn opencode_composer_rejects_a_short_border() {
+    let mut grid = SyntheticGrid::new(40, 20);
+    for row in 9..=12 {
+        grid.set_char(row, 4, '┃');
+    }
+    grid.set_row(13, "    ╹▀▀");
+    grid.set_cursor(10, 7);
+    assert!(!opencode_composer_ready(&grid));
+}
+
+#[test]
+fn opencode_composer_accepts_a_centered_box_in_a_wide_pty() {
+    let mut grid = SyntheticGrid::new(120, 32);
+    // Captured from OpenCode 2.0.3 at 120 columns. The prompt is centered,
+    // not anchored to the first few columns of the terminal.
+    for row in 17..=20 {
+        grid.set_char(row, 22, '┃');
+    }
+    grid.set_row(21, &format!("{}╹{}", " ".repeat(22), "▀".repeat(80)));
+    grid.set_cursor(18, 25);
+    assert!(opencode_composer_ready(&grid));
+
+    grid.set_cursor(18, 110);
+    assert!(
+        !opencode_composer_ready(&grid),
+        "cursor beyond the lower edge"
+    );
+}
+
+#[test]
+fn opencode_composer_rejects_an_unproven_blank_edge() {
+    let mut grid = SyntheticGrid::new(80, 24);
+    for row in 11..=14 {
+        grid.set_char(row, 11, '┃');
+    }
+    grid.set_cursor(12, 14);
+    assert!(!opencode_composer_ready(&grid), "undrawn edge is not proof");
+
+    grid.set_row(15, "            partial edge");
+    assert!(!opencode_composer_ready(&grid));
+}
+
 /// The probe that vouches for the prompt: Claude's idle screen with its
 /// cursor in the input box is a live composer, while its real menus, which
 /// replace the input box, are not.
 #[test]
 fn claude_menus_are_never_a_live_composer() {
     let probe = |screen: &str, cursor: Option<(usize, usize)>| {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut engine = AlacrittyEngine::new(80, 30, tx, 1024 * 1024);
-        let screen = screen.replace('\n', "\r\n");
-        engine.advance(format!("\x1b[2J\x1b[H{screen}").as_bytes());
-        if let Some((row, col)) = cursor {
-            engine.advance(format!("\x1b[{row};{col}H").as_bytes());
-        }
-        engine.claude_composer_evidence()
+        let grid = SyntheticGrid::from_screen(80, 30, screen, cursor.unwrap_or((0, 0)));
+        claude_composer_evidence(&grid)
     };
-    use crate::terminal::vt::ClaudeComposerEvidence;
-    // Row 6 (1-based) is the `❯` prompt line of the idle screen.
+    // Row 5 (0-based) is the `❯` prompt line of the idle screen.
     assert_eq!(
-        probe(CLAUDE_IDLE_BELOW_MENU_WORDS, Some((6, 3))),
+        probe(CLAUDE_IDLE_BELOW_MENU_WORDS, Some((5, 2))),
         ClaudeComposerEvidence::Ready
     );
     for menu in [CLAUDE_COMMAND_APPROVAL_SCREEN, CLAUDE_PLAN_APPROVAL_SCREEN] {

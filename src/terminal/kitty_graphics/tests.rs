@@ -345,7 +345,8 @@ fn placement_scrolls_with_its_row_and_leaves_width_one_cells() {
 fn hidden_image_leaves_a_marker_on_the_primary_screen_only_while_off() {
     use crate::terminal::vt::VtEngine;
 
-    let marker = hidden_image_marker();
+    let graphics = GraphicsRuntime::new(false);
+    let marker = graphics.hidden_image_marker();
     let marked = |engine: &crate::terminal::vt::alacritty::AlacrittyEngine| {
         engine
             .screen_rows()
@@ -353,9 +354,15 @@ fn hidden_image_leaves_a_marker_on_the_primary_screen_only_while_off() {
             .filter(|row| row.contains(marker))
             .count()
     };
-    install_kitty_pipeline(Arc::new(KittyPipeline::new(false)));
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(80, 6, tx, 64 * 1024);
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        80,
+        6,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        graphics,
+    );
     // A chunked image is one marker. Transmit-only, queries, and Unicode
     // placeholder placements write nothing.
     engine.advance(b"\x1b_Ga=T,f=100,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\\r\n");
@@ -376,9 +383,15 @@ fn hidden_image_leaves_a_marker_on_the_primary_screen_only_while_off() {
     assert_eq!(marked(&engine), 2);
 
     // While graphics are on, the image never reaches the text grid.
-    install_kitty_pipeline(Arc::new(KittyPipeline::new(true)));
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(80, 6, tx, 64 * 1024);
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        80,
+        6,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        GraphicsRuntime::new(true),
+    );
     engine.advance(b"\x1b_Ga=T,f=100;AAAA\x1b\\\r\n");
     engine.finish_output_batch();
     assert_eq!(marked(&engine), 0);
@@ -529,12 +542,20 @@ fn child_query_is_refused_until_the_host_agrees() {
 #[test]
 fn host_query_follows_the_display_flag() {
     use crate::terminal::vt::VtEngine;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    let flag = Arc::new(AtomicBool::new(false));
-    install_host_draw(flag.clone());
+    let graphics = GraphicsRuntime::for_tests();
+    let flag = graphics.host_draw.clone();
+    flag.store(false, Ordering::Release);
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(20, 5, tx, 64 * 1024);
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        20,
+        5,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        graphics,
+    );
     let query = b"\x1b_Ga=q,i=31\x1b\\";
     engine.advance(query);
     engine.finish_output_batch();
@@ -872,10 +893,18 @@ fn host_placement_ids_are_retired_and_exhaustion_is_bounded() {
 #[test]
 fn passive_projection_does_not_change_runtime_cell_size() {
     use crate::terminal::vt::VtEngine;
-    let (tx, _rx) = std::sync::mpsc::channel();
-    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(20, 6, tx, 64 * 1024);
+    let graphics = GraphicsRuntime::for_tests();
     // Foreground has 10px cells, passive display has 1px cells.
-    engine.set_runtime_cell_pixels(10, 10);
+    graphics.runtime_cells.set(10, 10);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        20,
+        6,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        graphics,
+    );
     engine.kitty_visible_placements(10, 10);
     engine.kitty_visible_placements(1, 1);
     let pixels = rgba(20, 10, 3);
@@ -990,9 +1019,17 @@ fn reflow_keeps_the_image_with_the_wrapped_text() {
 #[test]
 fn cursor_delete_resolves_omitted_columns_from_runtime_pixels() {
     use crate::terminal::vt::VtEngine;
+    let graphics = GraphicsRuntime::for_tests();
+    graphics.runtime_cells.set(10, 10);
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut e = crate::terminal::vt::alacritty::AlacrittyEngine::new(20, 6, tx, 64 * 1024);
-    e.set_runtime_cell_pixels(10, 10);
+    let mut e = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        20,
+        6,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        graphics,
+    );
     let mut payload = Vec::new();
     base64_encode(&rgba(30, 10, 3), &mut payload);
     let mut command = b"\x1b_Ga=T,f=32,s=30,v=10,i=4,C=1,q=2;".to_vec();
@@ -1005,9 +1042,17 @@ fn cursor_delete_resolves_omitted_columns_from_runtime_pixels() {
 #[test]
 fn omitted_cell_size_moves_the_cursor_from_image_pixels() {
     use crate::terminal::vt::VtEngine;
+    let graphics = GraphicsRuntime::for_tests();
+    graphics.runtime_cells.set(10, 10);
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::new(20, 6, tx, 64 * 1024);
-    engine.set_runtime_cell_pixels(10, 10);
+    let mut engine = crate::terminal::vt::alacritty::AlacrittyEngine::with_graphics(
+        20,
+        6,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        graphics,
+    );
     let pixels = rgba(20, 10, 3);
     let mut payload = Vec::new();
     base64_encode(&pixels, &mut payload);

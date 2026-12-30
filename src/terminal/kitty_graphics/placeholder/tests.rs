@@ -8,10 +8,28 @@ use std::collections::{HashMap, HashSet};
 const PLACEHOLDER: char = '\u{10EEEE}';
 
 fn engine(cols: u16, rows: u16) -> AlacrittyEngine {
+    engine_with_graphics(
+        cols,
+        rows,
+        crate::terminal::kitty_graphics::GraphicsRuntime::for_tests(),
+    )
+}
+
+fn engine_with_graphics(
+    cols: u16,
+    rows: u16,
+    graphics: crate::terminal::kitty_graphics::GraphicsRuntime,
+) -> AlacrittyEngine {
+    graphics.runtime_cells.set(10, 20);
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut engine = AlacrittyEngine::new(cols, rows, tx, 64 * 1024);
-    engine.set_runtime_cell_pixels(10, 20);
-    engine
+    AlacrittyEngine::with_graphics(
+        cols,
+        rows,
+        tx,
+        64 * 1024,
+        crate::terminal::appearance::PaneAppearance::default(),
+        graphics,
+    )
 }
 
 /// `a=T,U=1`, the way Claude Code stores an image and its virtual placement.
@@ -366,9 +384,14 @@ fn an_image_survives_every_split_and_synchronized_output() {
 
 #[test]
 fn cells_stay_blank_while_graphics_are_off() {
-    crate::terminal::kitty_graphics::set_kitty_pipeline(false);
-    let engine = claude_image();
-    crate::terminal::kitty_graphics::set_kitty_pipeline(true);
+    let mut engine = engine_with_graphics(
+        10,
+        4,
+        crate::terminal::kitty_graphics::GraphicsRuntime::new(false),
+    );
+    engine.advance(&store(1, (100, 100), "c=2,r=2"));
+    engine.advance(b"\r\n");
+    engine.advance(print(1, (2, 2), (2, 2)).as_bytes());
     assert_eq!(engine.screen_rows()[1].trim(), "");
     assert!(!engine.has_kitty_graphics());
 }

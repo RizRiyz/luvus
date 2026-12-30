@@ -725,6 +725,7 @@ mod tests {
             "/bin/sh",
             500,
             PaneAppearance::default(),
+            &crate::terminal::kitty_graphics::GraphicsRuntime::for_tests(),
         )
         .unwrap();
         let (child_gate, mut release) = UnixStream::pair().unwrap();

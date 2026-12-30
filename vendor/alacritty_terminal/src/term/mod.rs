@@ -341,7 +341,7 @@ pub struct Term<T> {
 
     /// Text written where a Kitty image would be displayed on the primary
     /// screen. `None` keeps image commands silent.
-    hidden_image_marker: Option<fn() -> &'static str>,
+    hidden_image_marker: Option<Arc<dyn Fn() -> &'static str + Send + Sync>>,
 
     /// Config directly for the terminal.
     config: Config,
@@ -548,7 +548,10 @@ impl<T> Term<T> {
     /// Write `marker()` at the cursor when a program displays a Kitty image
     /// that this terminal does not draw. The alternate screen stays untouched
     /// so full-screen layouts never shift.
-    pub fn set_hidden_image_marker(&mut self, marker: Option<fn() -> &'static str>) {
+    pub fn set_hidden_image_marker(
+        &mut self,
+        marker: Option<Arc<dyn Fn() -> &'static str + Send + Sync>>,
+    ) {
         self.hidden_image_marker = marker;
     }
 
@@ -558,7 +561,7 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
-        let Some(marker) = self.hidden_image_marker else {
+        let Some(marker) = self.hidden_image_marker.clone() else {
             return;
         };
         if self.mode.contains(TermMode::ALT_SCREEN) {
