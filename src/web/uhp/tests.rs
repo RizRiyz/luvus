@@ -259,3 +259,44 @@ async fn a_program_that_took_over_the_port_learns_nothing() {
         }
     }
 }
+
+/// A helper refuses more connections than it can hold before it reads anything
+/// from them. It still serves the others, so it must stay.
+#[tokio::test]
+async fn a_helper_with_no_free_connection_is_kept() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let refusal = json!({"id": null, "error": {"code": "unavailable"}});
+            let _ = stream.write_all(format!("{refusal}\n").as_bytes()).await;
+        }
+    });
+    let access = UhpAccess::connected_to(port, &[]);
+
+    let refused = access.request("session.snapshot", json!({}), "a").await;
+    assert_eq!(refused.unwrap_err().code, "unavailable");
+    let reported = timeout(Duration::from_millis(50), access.lost.notified()).await;
+    assert!(
+        reported.is_err(),
+        "a running helper is not reported as gone"
+    );
+
+    let replace = |_: String, _: bool, _: &AtomicBool| Ok(Inner::stand_in(1, "new", &[]));
+    access.recover(replace).await.unwrap();
+    assert_eq!(access.helper().token, "old");
+
+    // Once it has exited, the first failed request reports it.
+    drop(access.inner.lock().unwrap().child.stdin.take());
+    while access.helper_running() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let refused = access.request("session.snapshot", json!({}), "a").await;
+    assert_eq!(refused.unwrap_err().code, "unavailable");
+    access.lost.notified().await;
+    access.recover(replace).await.unwrap();
+    assert_eq!(access.helper().token, "new");
+}

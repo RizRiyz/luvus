@@ -192,8 +192,11 @@ impl UhpAccess {
         matches!(inner.child.try_wait(), Ok(None))
     }
 
-    /// Replace the helper unless it still works, as it does when the report
-    /// came from a request that used a helper already replaced.
+    /// Replace the helper if it has exited or the server no longer knows its
+    /// token. Any other failure passes on its own, such as a helper with all
+    /// its connections in use: replacing that one would close every open tab's
+    /// streams. A report can also come from a request that used a helper
+    /// already replaced.
     async fn recover(
         &self,
         start: impl FnOnce(String, bool, &AtomicBool) -> Result<Inner, UhpError> + Send + 'static,
@@ -212,16 +215,16 @@ impl UhpAccess {
         let stop = StopOnDrop::default();
         let stopped = Arc::clone(&stop.0);
         let next = tokio::task::spawn_blocking(move || {
-            let healthy = running
-                && sync_request(
+            let usable = running
+                && !sync_request(
                     &helper,
                     "native-web-health",
                     "uhp.capabilities",
                     json!({}),
                     &stopped,
                 )
-                .is_ok();
-            if healthy || stopped.load(Ordering::Relaxed) {
+                .is_err_and(|error| is_token_lost(&error.code, &error.message));
+            if usable || stopped.load(Ordering::Relaxed) {
                 return Ok(None);
             }
             start(session, control, &stopped).map(Some)
@@ -313,7 +316,11 @@ impl UhpAccess {
         let mut stream = timeout(CONNECT_TIMEOUT, connect(&helper))
             .await
             .map_err(|_| UhpError::unavailable("upstream connection timed out"))?
-            .inspect_err(|_| self.lost.notify_one())?;
+            .inspect_err(|_| {
+                if !self.helper_running() {
+                    self.lost.notify_one();
+                }
+            })?;
         let frame = json!({"id": id, "method": method, "params": params, "auth": helper.token});
         stream
             .write_all(format!("{frame}\n").as_bytes())
@@ -600,7 +607,7 @@ fn check_identity(helper: &Helper, nonce: &str, line: &str) -> Result<(), UhpErr
     if serde_json::from_str::<Value>(line).is_ok_and(|answer| answer == expected) {
         return Ok(());
     }
-    Err(UhpError::unavailable("UHP access helper is gone"))
+    Err(UhpError::unavailable("UHP access helper did not answer"))
 }
 
 /// Connect to the helper, and to nobody else that listens on its port.
