@@ -9,25 +9,8 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-pub const METHODS: &[&str] = &[
-    "host.capabilities",
-    "host.info",
-    "host.doctor",
-    "host.update.check",
-    "host.update.install",
-    "session.list",
-    "session.status",
-    "session.start",
-    "session.stop",
-    "session.restart",
-    "session.delete",
-    "skill.status",
-    "skill.enable",
-    "skill.disable",
-    "integration.status",
-    "integration.install",
-    "integration.uninstall",
-];
+use crate::api::capabilities::{host_methods, host_spec, MethodSpec, HOST_SPECS};
+use crate::api::protocol::RequestId;
 
 #[derive(Debug)]
 struct HostError {
@@ -45,7 +28,7 @@ impl HostError {
 }
 
 pub fn handles(method: &str) -> bool {
-    METHODS.contains(&method)
+    host_spec(method).is_some()
 }
 
 /// Handle one host-profile request frame. `None` means the request belongs to
@@ -70,10 +53,10 @@ pub fn handle_frame(frame: &str) -> anyhow::Result<Option<String>> {
     let id = request
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| valid_request_id(id))
+        .and_then(RequestId::parse)
         .ok_or_else(|| anyhow::anyhow!("host request has an invalid id"))?;
     if request.get("auth").is_some() {
-        let response = json!({"id":id,"error":{
+        let response = json!({"id":id.as_str(),"error":{
             "code":"authorization_denied",
             "message":"session auth tokens cannot authorize host-profile methods"
         }});
@@ -84,8 +67,8 @@ pub fn handle_frame(frame: &str) -> anyhow::Result<Option<String>> {
         .filter(|value| value.is_object())
         .ok_or_else(|| anyhow::anyhow!("host request params must be an object"))?;
     let response = match dispatch(method, params) {
-        Ok(result) => json!({"id":id,"result":result}),
-        Err(error) => json!({"id":id,"error":{"code":error.code,"message":error.message}}),
+        Ok(result) => json!({"id":id.as_str(),"result":result}),
+        Err(error) => json!({"id":id.as_str(),"error":{"code":error.code,"message":error.message}}),
     };
     Ok(Some(response.to_string()))
 }
@@ -94,24 +77,15 @@ fn dispatch(method: &str, params: &Value) -> Result<Value, HostError> {
     match method {
         "host.capabilities" => {
             reject_fields(params, &[])?;
-            let contracts = METHODS
-                .iter()
-                .map(|method| {
-                    json!({
-                        "method":method,
-                        "access":if crate::api::capabilities::is_read_only(method) { "read" } else { "write" },
-                        "scope":crate::api::capabilities::required_scope(method),
-                        "idempotent":crate::api::capabilities::is_read_only(method),
-                    })
-                })
-                .collect::<Vec<_>>();
+            let methods: Vec<&'static str> = host_methods().collect();
+            let contracts: Vec<Value> = HOST_SPECS.iter().map(MethodSpec::contract_json).collect();
             Ok(json!({
                 "type":"uhp_host_capabilities",
                 "protocol":{"name":crate::api::PROTOCOL_NAME,"major":crate::api::PROTOCOL_MAJOR,"minor":crate::api::PROTOCOL_MINOR},
                 "profile":"host",
                 "transport":"stdio_proxy",
                 "authority":"local_owner",
-                "methods":METHODS,
+                "methods":methods,
                 "method_contracts":contracts,
             }))
         }
@@ -360,14 +334,6 @@ fn reject_fields(params: &Value, allowed: &[&str]) -> Result<(), HostError> {
         ));
     }
     Ok(())
-}
-
-fn valid_request_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
 #[cfg(test)]

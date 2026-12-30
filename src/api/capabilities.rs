@@ -1,292 +1,437 @@
 use serde_json::{json, Value};
 
-/// Canonical methods and compatibility aliases accepted by the live server.
-/// Keep this registry in lockstep with dispatch and the installed schema.
-pub const METHODS: &[&str] = &[
-    "uhp.capabilities",
-    "uhp.stats",
-    "uhp.token.create",
-    "uhp.token.list",
-    "uhp.token.revoke",
-    "ping",
-    "server.stop",
-    "server.reload_config",
-    "server.agent_manifests",
-    "server.reload_agent_manifests",
-    "config.get",
-    "config.patch",
-    "session.snapshot",
-    "events.subscribe",
-    "events.wait",
-    "wait.output",
-    "workspace.list",
-    "workspace.get",
-    "workspace.new",
-    "workspace.open",
-    "workspace.focus",
-    "workspace.rename",
-    "workspace.pin",
-    "workspace.move",
-    "workspace.move_block",
-    "workspace.report_metadata",
-    "workspace.close",
-    "node.list",
-    "node.new",
-    "node.open",
-    "node.focus",
-    "node.rename",
-    "node.pin",
-    "node.close",
-    "tab.list",
-    "tab.get",
-    "tab.new",
-    "tab.focus",
-    "tab.move",
-    "tab.swap",
-    "tab.rename",
-    "tab.close",
-    "pane.list",
-    "pane.get",
-    "pane.current",
-    "pane.layout",
-    "pane.neighbor",
-    "pane.edges",
-    "pane.split",
-    "pane.move",
-    "pane.swap",
-    "pane.transpose",
-    "pane.focus",
-    "pane.focus_direction",
-    "pane.resize",
-    "pane.zoom",
-    "pane.rename",
-    "pane.run",
-    "pane.send_input",
-    "pane.read",
-    "pane.status",
-    "pane.processes",
-    "pane.report_session",
-    "pane.release_session",
-    "pane.report_event",
-    "pane.close",
-    "attach.pane",
-    "layout.export",
-    "layout.apply",
-    "layout.set_split_ratio",
-    "agent.list",
-    "agent.get",
-    "agent.explain",
-    "agent.report",
-    "agent.release",
-    "agent.start",
-    "agent.prompt",
-    "agent.wait",
-    "agent.name",
-    "agent.fork",
-    "agent.send",
-    "agent.keys",
-    "agent.read",
-    "agent.sessions",
-    "agent.resume",
-    "search",
-    "search.capabilities",
-    "search.query",
-    "search.activate",
-    "files.tree",
-    "files.open",
-    "files.reveal",
-    "files.refresh",
-    "git.status",
-    "git.branches",
-    "git.log",
-    "git.open",
-    "mission.snapshot",
-    "mission.refresh",
-    "mission.open",
-    "diff.refresh",
-    "diff.list",
-    "diff.open",
-    "diff.get",
-    "diff.navigate",
-    "diff.note.add",
-    "diff.note.apply",
-    "diff.note.list",
-    "diff.note.edit",
-    "diff.note.resolve",
-    "diff.note.reopen",
-    "diff.note.remove",
-    "diff.note.send",
-    "worktree.list",
-    "worktree.create",
-    "worktree.open",
-    "worktree.remove",
-    "task.add",
-    "task.list",
-    "task.get",
-    "task.claim",
-    "task.next",
-    "task.start",
-    "task.heartbeat",
-    "task.update",
-    "task.done",
-    "task.retry",
-    "task.merge",
-    "task.release",
-    "task.delete",
-    "automation.create",
-    "automation.list",
-    "automation.get",
-    "automation.update",
-    "automation.enable",
-    "automation.disable",
-    "automation.rebind",
-    "automation.delete",
-    "automation.run",
-    "automation.history",
-    "automation.preview",
-    "automation.health",
-    "lease.acquire",
-    "lease.list",
-    "lease.release",
-    "module.list",
-    "module.info",
-    "module.link",
-    "module.update",
-    "module.unlink",
-    "module.uninstall",
-    "module.enable",
-    "module.disable",
-    "module.action.list",
-    "module.action.invoke",
-    "module.pane.open",
-    "module.pane.focus",
-    "module.pane.close",
-    "module.config_dir",
-    "module.settings.list",
-    "module.settings.get",
-    "module.settings.set",
-    "module.log.list",
-    "theme.list",
-    "theme.path",
-    "theme.use",
-    "theme.reload",
-    "manifest.reload",
-    "ui.sidebar",
-    "ui.agent_title.push",
-    "ui.agent_title.clear",
-    "ui.dock.push",
-    "ui.dock.list",
-    "ui.dock.move",
-    "ui.bar.push",
-    "ui.bar.list",
-    "ui.bar.move",
-    "ui.bar.remove",
-    "ui.notification.push",
-    "ui.notification.clear",
-    "ui.toast",
-    "terminal.backend.inventory",
-    "terminal.backend.snapshot",
-    "terminal.backend.validate",
-    "terminal.backend.processes",
-    "terminal.backend.capture",
-    "terminal.backend.observe",
-    "terminal.backend.control",
-    "terminal.backend.type_literal",
-    "terminal.backend.paste_text",
-    "terminal.backend.submit_text",
-    "terminal.backend.send_key",
-    "terminal.backend.set_title",
-    "terminal.backend.notify",
-    "terminal.backend.create",
-    "terminal.backend.close",
-    "terminal.backend.wait_change",
-    "terminal.backend.wait_output",
-    "terminal.backend.events.subscribe",
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    Read,
+    Workspace,
+    Agent,
+    Terminal,
+    Orchestration,
+    Extensions,
+    Admin,
+}
+
+impl Scope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Workspace => "workspace",
+            Self::Agent => "agent",
+            Self::Terminal => "terminal",
+            Self::Orchestration => "orchestration",
+            Self::Extensions => "extensions",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessPolicy {
+    /// Only the owner-local IPC / stdio proxy may invoke this method.
+    OwnerOnly,
+    /// Permitted by read-only and control UHP access gateways.
+    ReadOnly,
+    /// Permitted only by control UHP access gateways.
+    Control,
+}
+
+impl AccessPolicy {
+    pub const fn allows(self, control: bool) -> bool {
+        match self {
+            Self::OwnerOnly => false,
+            Self::ReadOnly => true,
+            Self::Control => control,
+        }
+    }
+}
+
+/// Declarative contract for one canonical UHP method across discovery,
+/// authorization, envelope validation, gateway access, and dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MethodSpec {
+    pub name: &'static str,
+    pub read_only: bool,
+    pub scope: Scope,
+    pub idempotent: bool,
+    pub versioned_envelope: bool,
+    pub gateway_access: AccessPolicy,
+    pub allows_without_workspace: bool,
+    pub reveals_secrets: bool,
+}
+
+impl MethodSpec {
+    const fn read(name: &'static str, scope: Scope) -> Self {
+        Self {
+            name,
+            read_only: true,
+            scope,
+            idempotent: true,
+            versioned_envelope: false,
+            gateway_access: AccessPolicy::ReadOnly,
+            allows_without_workspace: false,
+            reveals_secrets: false,
+        }
+    }
+
+    const fn write(name: &'static str, scope: Scope) -> Self {
+        Self {
+            name,
+            read_only: false,
+            scope,
+            idempotent: false,
+            versioned_envelope: false,
+            gateway_access: AccessPolicy::OwnerOnly,
+            allows_without_workspace: false,
+            reveals_secrets: false,
+        }
+    }
+
+    const fn versioned(mut self) -> Self {
+        self.versioned_envelope = true;
+        self
+    }
+
+    const fn without_workspace(mut self) -> Self {
+        self.allows_without_workspace = true;
+        self
+    }
+
+    const fn gateway_control(mut self) -> Self {
+        self.gateway_access = AccessPolicy::Control;
+        self
+    }
+
+    const fn gateway_owner_only(mut self) -> Self {
+        self.gateway_access = AccessPolicy::OwnerOnly;
+        self
+    }
+
+    /// Marks a read-only method whose answer can include a secret. A token's
+    /// `read` scope does not cover it, and UHP access gateways never expose it.
+    const fn reveals_secrets(mut self) -> Self {
+        self.reveals_secrets = true;
+        self.gateway_access = AccessPolicy::OwnerOnly;
+        self
+    }
+
+    const fn idempotent(mut self) -> Self {
+        self.idempotent = true;
+        self
+    }
+
+    const fn stream(mut self) -> Self {
+        self.idempotent = false;
+        self
+    }
+
+    pub fn contract_json(&self) -> Value {
+        contract_json(
+            self.name,
+            self.read_only,
+            self.scope.as_str(),
+            self.idempotent,
+        )
+    }
+}
+
+/// Shared JSON shape for `method_contracts` entries across session, host, and
+/// machine capability projections.
+pub fn contract_json(method: &str, read_only: bool, scope: &str, idempotent: bool) -> Value {
+    json!({
+        "method": method,
+        "access": if read_only { "read" } else { "write" },
+        "scope": scope,
+        "idempotent": idempotent,
+    })
+}
+
+/// Canonical session methods and compatibility aliases accepted by the live server.
+/// Single source of truth for capabilities, authorization, envelope framing,
+/// gateway access policy, and workspace-less dispatch.
+pub const SESSION_SPECS: &[MethodSpec] = &[
+    MethodSpec::read("uhp.capabilities", Scope::Read)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::read("uhp.stats", Scope::Read).versioned(),
+    MethodSpec::write("uhp.token.create", Scope::Admin).versioned(),
+    MethodSpec::read("uhp.token.list", Scope::Admin)
+        .versioned()
+        .gateway_owner_only(),
+    MethodSpec::write("uhp.token.revoke", Scope::Admin).versioned(),
+    MethodSpec::read("ping", Scope::Read).without_workspace(),
+    MethodSpec::write("server.stop", Scope::Admin).without_workspace(),
+    MethodSpec::write("server.reload_config", Scope::Admin)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::read("server.agent_manifests", Scope::Admin)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::write("server.reload_agent_manifests", Scope::Admin)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::read("config.get", Scope::Admin)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::write("config.patch", Scope::Admin)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::read("session.snapshot", Scope::Read)
+        .versioned()
+        .without_workspace(),
+    MethodSpec::read("events.subscribe", Scope::Read)
+        .versioned()
+        .stream(),
+    MethodSpec::read("events.wait", Scope::Read).versioned(),
+    MethodSpec::read("wait.output", Scope::Read),
+    MethodSpec::read("workspace.list", Scope::Workspace).without_workspace(),
+    MethodSpec::read("workspace.get", Scope::Workspace).versioned(),
+    MethodSpec::write("workspace.new", Scope::Workspace),
+    MethodSpec::write("workspace.open", Scope::Workspace).without_workspace(),
+    MethodSpec::write("workspace.focus", Scope::Workspace).gateway_control(),
+    MethodSpec::write("workspace.rename", Scope::Workspace),
+    MethodSpec::write("workspace.pin", Scope::Workspace),
+    MethodSpec::write("workspace.move", Scope::Workspace).versioned(),
+    MethodSpec::write("workspace.move_block", Scope::Workspace).versioned(),
+    MethodSpec::write("workspace.report_metadata", Scope::Workspace).versioned(),
+    MethodSpec::write("workspace.close", Scope::Workspace),
+    MethodSpec::read("node.list", Scope::Workspace).without_workspace(),
+    MethodSpec::write("node.new", Scope::Workspace),
+    MethodSpec::write("node.open", Scope::Workspace).without_workspace(),
+    MethodSpec::write("node.focus", Scope::Workspace),
+    MethodSpec::write("node.rename", Scope::Workspace),
+    MethodSpec::write("node.pin", Scope::Workspace),
+    MethodSpec::write("node.close", Scope::Workspace),
+    MethodSpec::read("tab.list", Scope::Workspace),
+    MethodSpec::read("tab.get", Scope::Workspace).versioned(),
+    MethodSpec::write("tab.new", Scope::Workspace).without_workspace(),
+    MethodSpec::write("tab.focus", Scope::Workspace).gateway_control(),
+    MethodSpec::write("tab.move", Scope::Workspace),
+    MethodSpec::write("tab.swap", Scope::Workspace),
+    MethodSpec::write("tab.rename", Scope::Workspace),
+    MethodSpec::write("tab.close", Scope::Workspace),
+    MethodSpec::read("pane.list", Scope::Workspace),
+    MethodSpec::read("pane.get", Scope::Workspace).versioned(),
+    MethodSpec::read("pane.current", Scope::Workspace).versioned(),
+    MethodSpec::read("pane.layout", Scope::Workspace).versioned(),
+    MethodSpec::read("pane.neighbor", Scope::Workspace).versioned(),
+    MethodSpec::read("pane.edges", Scope::Workspace).versioned(),
+    MethodSpec::write("pane.split", Scope::Workspace).without_workspace(),
+    MethodSpec::write("pane.move", Scope::Workspace),
+    MethodSpec::write("pane.swap", Scope::Workspace).versioned(),
+    MethodSpec::write("pane.transpose", Scope::Workspace),
+    MethodSpec::write("pane.focus", Scope::Workspace).gateway_control(),
+    MethodSpec::write("pane.focus_direction", Scope::Workspace).versioned(),
+    MethodSpec::write("pane.resize", Scope::Workspace).versioned(),
+    MethodSpec::write("pane.zoom", Scope::Workspace).versioned(),
+    MethodSpec::write("pane.rename", Scope::Workspace)
+        .versioned()
+        .gateway_control(),
+    MethodSpec::write("pane.run", Scope::Workspace),
+    MethodSpec::write("pane.send_input", Scope::Workspace),
+    MethodSpec::read("pane.read", Scope::Workspace),
+    MethodSpec::read("pane.status", Scope::Workspace),
+    MethodSpec::read("pane.processes", Scope::Workspace).versioned(),
+    MethodSpec::write("pane.report_session", Scope::Agent),
+    MethodSpec::write("pane.release_session", Scope::Workspace),
+    MethodSpec::write("pane.report_event", Scope::Agent),
+    MethodSpec::write("pane.close", Scope::Workspace),
+    MethodSpec::write("attach.pane", Scope::Admin),
+    MethodSpec::read("layout.export", Scope::Workspace).versioned(),
+    MethodSpec::write("layout.apply", Scope::Workspace).versioned(),
+    MethodSpec::write("layout.set_split_ratio", Scope::Workspace).versioned(),
+    MethodSpec::read("agent.list", Scope::Agent),
+    MethodSpec::read("agent.get", Scope::Agent),
+    MethodSpec::read("agent.explain", Scope::Agent).versioned(),
+    MethodSpec::write("agent.report", Scope::Agent).versioned(),
+    MethodSpec::write("agent.release", Scope::Agent).versioned(),
+    MethodSpec::write("agent.start", Scope::Agent).versioned(),
+    MethodSpec::write("agent.prompt", Scope::Agent)
+        .versioned()
+        .gateway_control(),
+    MethodSpec::read("agent.wait", Scope::Agent).versioned(),
+    MethodSpec::write("agent.name", Scope::Agent),
+    MethodSpec::write("agent.fork", Scope::Agent),
+    MethodSpec::write("agent.send", Scope::Agent),
+    MethodSpec::write("agent.keys", Scope::Agent).gateway_control(),
+    MethodSpec::read("agent.read", Scope::Agent),
+    MethodSpec::read("agent.sessions", Scope::Agent),
+    MethodSpec::write("agent.resume", Scope::Agent),
+    MethodSpec::read("search", Scope::Workspace),
+    MethodSpec::read("search.capabilities", Scope::Workspace).without_workspace(),
+    MethodSpec::read("search.query", Scope::Workspace),
+    MethodSpec::write("search.activate", Scope::Workspace),
+    MethodSpec::read("files.tree", Scope::Workspace),
+    MethodSpec::write("files.open", Scope::Workspace),
+    MethodSpec::write("files.reveal", Scope::Workspace),
+    MethodSpec::write("files.refresh", Scope::Workspace),
+    MethodSpec::read("git.status", Scope::Workspace),
+    MethodSpec::read("git.branches", Scope::Workspace),
+    MethodSpec::read("git.log", Scope::Workspace),
+    MethodSpec::write("git.open", Scope::Workspace),
+    MethodSpec::read("mission.snapshot", Scope::Workspace),
+    MethodSpec::read("mission.refresh", Scope::Workspace),
+    MethodSpec::write("mission.open", Scope::Workspace),
+    MethodSpec::write("diff.refresh", Scope::Workspace),
+    MethodSpec::read("diff.list", Scope::Workspace),
+    MethodSpec::write("diff.open", Scope::Workspace),
+    MethodSpec::read("diff.get", Scope::Workspace),
+    MethodSpec::write("diff.navigate", Scope::Workspace),
+    MethodSpec::write("diff.note.add", Scope::Workspace),
+    MethodSpec::write("diff.note.apply", Scope::Workspace),
+    MethodSpec::read("diff.note.list", Scope::Workspace),
+    MethodSpec::write("diff.note.edit", Scope::Workspace),
+    MethodSpec::write("diff.note.resolve", Scope::Workspace),
+    MethodSpec::write("diff.note.reopen", Scope::Workspace),
+    MethodSpec::write("diff.note.remove", Scope::Workspace),
+    MethodSpec::write("diff.note.send", Scope::Workspace),
+    MethodSpec::read("worktree.list", Scope::Workspace),
+    MethodSpec::write("worktree.create", Scope::Workspace),
+    MethodSpec::write("worktree.open", Scope::Workspace).without_workspace(),
+    MethodSpec::write("worktree.remove", Scope::Workspace),
+    MethodSpec::write("task.add", Scope::Orchestration),
+    MethodSpec::read("task.list", Scope::Orchestration),
+    MethodSpec::read("task.get", Scope::Orchestration),
+    MethodSpec::write("task.claim", Scope::Orchestration),
+    MethodSpec::read("task.next", Scope::Orchestration),
+    MethodSpec::write("task.start", Scope::Orchestration),
+    MethodSpec::write("task.heartbeat", Scope::Orchestration),
+    MethodSpec::write("task.update", Scope::Orchestration),
+    MethodSpec::write("task.done", Scope::Orchestration),
+    MethodSpec::write("task.retry", Scope::Orchestration).gateway_control(),
+    MethodSpec::write("task.merge", Scope::Orchestration),
+    MethodSpec::write("task.release", Scope::Orchestration),
+    MethodSpec::write("task.delete", Scope::Orchestration),
+    MethodSpec::write("automation.create", Scope::Orchestration)
+        .without_workspace()
+        .gateway_control(),
+    MethodSpec::read("automation.list", Scope::Orchestration).without_workspace(),
+    MethodSpec::read("automation.get", Scope::Orchestration).without_workspace(),
+    MethodSpec::write("automation.update", Scope::Orchestration)
+        .without_workspace()
+        .gateway_control(),
+    MethodSpec::write("automation.enable", Scope::Orchestration)
+        .without_workspace()
+        .gateway_control(),
+    MethodSpec::write("automation.disable", Scope::Orchestration)
+        .without_workspace()
+        .gateway_control(),
+    MethodSpec::write("automation.rebind", Scope::Orchestration)
+        .gateway_control()
+        .idempotent(),
+    MethodSpec::write("automation.delete", Scope::Orchestration)
+        .without_workspace()
+        .gateway_control(),
+    MethodSpec::write("automation.run", Scope::Orchestration)
+        .without_workspace()
+        .gateway_control(),
+    MethodSpec::read("automation.history", Scope::Orchestration).without_workspace(),
+    MethodSpec::read("automation.preview", Scope::Orchestration).without_workspace(),
+    MethodSpec::read("automation.health", Scope::Orchestration).without_workspace(),
+    MethodSpec::write("lease.acquire", Scope::Orchestration),
+    MethodSpec::read("lease.list", Scope::Orchestration),
+    MethodSpec::write("lease.release", Scope::Orchestration),
+    MethodSpec::read("module.list", Scope::Extensions),
+    MethodSpec::read("module.info", Scope::Extensions),
+    MethodSpec::write("module.link", Scope::Extensions),
+    MethodSpec::write("module.update", Scope::Extensions),
+    MethodSpec::write("module.unlink", Scope::Extensions),
+    MethodSpec::write("module.uninstall", Scope::Extensions),
+    MethodSpec::write("module.enable", Scope::Extensions),
+    MethodSpec::write("module.disable", Scope::Extensions),
+    MethodSpec::read("module.action.list", Scope::Extensions),
+    MethodSpec::write("module.action.invoke", Scope::Extensions),
+    MethodSpec::write("module.pane.open", Scope::Extensions),
+    MethodSpec::write("module.pane.focus", Scope::Extensions),
+    MethodSpec::write("module.pane.close", Scope::Extensions),
+    MethodSpec::read("module.config_dir", Scope::Extensions),
+    MethodSpec::read("module.settings.list", Scope::Extensions),
+    MethodSpec::read("module.settings.get", Scope::Extensions).reveals_secrets(),
+    MethodSpec::write("module.settings.set", Scope::Extensions),
+    MethodSpec::read("module.log.list", Scope::Extensions),
+    MethodSpec::read("theme.list", Scope::Admin).without_workspace(),
+    MethodSpec::read("theme.path", Scope::Admin).without_workspace(),
+    MethodSpec::write("theme.use", Scope::Admin).without_workspace(),
+    MethodSpec::write("theme.reload", Scope::Admin),
+    MethodSpec::write("manifest.reload", Scope::Admin),
+    MethodSpec::write("ui.sidebar", Scope::Admin),
+    MethodSpec::write("ui.agent_title.push", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.agent_title.clear", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.dock.push", Scope::Admin),
+    MethodSpec::read("ui.dock.list", Scope::Admin),
+    MethodSpec::write("ui.dock.move", Scope::Admin),
+    MethodSpec::write("ui.bar.push", Scope::Admin).without_workspace(),
+    MethodSpec::read("ui.bar.list", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.bar.move", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.bar.remove", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.notification.push", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.notification.clear", Scope::Admin).without_workspace(),
+    MethodSpec::write("ui.toast", Scope::Admin),
+    MethodSpec::read("terminal.backend.inventory", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.snapshot", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.validate", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.processes", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.capture", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.observe", Scope::Terminal)
+        .versioned()
+        .stream(),
+    MethodSpec::write("terminal.backend.control", Scope::Terminal)
+        .versioned()
+        .gateway_control(),
+    MethodSpec::write("terminal.backend.type_literal", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.paste_text", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.submit_text", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.send_key", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.set_title", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.notify", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.create", Scope::Terminal).versioned(),
+    MethodSpec::write("terminal.backend.close", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.wait_change", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.wait_output", Scope::Terminal).versioned(),
+    MethodSpec::read("terminal.backend.events.subscribe", Scope::Terminal)
+        .versioned()
+        .stream(),
 ];
 
-const READ_ONLY_METHODS: &[&str] = &[
-    "host.capabilities",
-    "host.info",
-    "host.doctor",
-    "host.update.check",
-    "uhp.capabilities",
-    "uhp.stats",
-    "uhp.token.list",
-    "ping",
-    "server.agent_manifests",
-    "config.get",
-    "session.snapshot",
-    "session.list",
-    "session.status",
-    "skill.status",
-    "integration.status",
-    "events.subscribe",
-    "events.wait",
-    "wait.output",
-    "workspace.list",
-    "workspace.get",
-    "node.list",
-    "tab.list",
-    "tab.get",
-    "pane.list",
-    "pane.get",
-    "pane.current",
-    "pane.layout",
-    "pane.neighbor",
-    "pane.edges",
-    "pane.read",
-    "pane.status",
-    "pane.processes",
-    "layout.export",
-    "agent.list",
-    "agent.get",
-    "agent.explain",
-    "agent.wait",
-    "agent.read",
-    "agent.sessions",
-    "search",
-    "search.capabilities",
-    "search.query",
-    "files.tree",
-    "git.status",
-    "git.branches",
-    "git.log",
-    "mission.snapshot",
-    "mission.refresh",
-    "diff.list",
-    "diff.get",
-    "diff.note.list",
-    "worktree.list",
-    "task.list",
-    "task.get",
-    "task.next",
-    "automation.list",
-    "automation.get",
-    "automation.history",
-    "automation.preview",
-    "automation.health",
-    "lease.list",
-    "module.list",
-    "module.info",
-    "module.action.list",
-    "module.config_dir",
-    "module.settings.list",
-    "module.settings.get",
-    "module.log.list",
-    "theme.list",
-    "theme.path",
-    "ui.dock.list",
-    "ui.bar.list",
-    "terminal.backend.inventory",
-    "terminal.backend.snapshot",
-    "terminal.backend.validate",
-    "terminal.backend.processes",
-    "terminal.backend.capture",
-    "terminal.backend.observe",
-    "terminal.backend.wait_change",
-    "terminal.backend.wait_output",
-    "terminal.backend.events.subscribe",
+/// Host-profile methods handled in-process by `luvus uhp proxy`.
+pub const HOST_SPECS: &[MethodSpec] = &[
+    MethodSpec::read("host.capabilities", Scope::Read).gateway_owner_only(),
+    MethodSpec::read("host.info", Scope::Read).gateway_owner_only(),
+    MethodSpec::read("host.doctor", Scope::Read).gateway_owner_only(),
+    MethodSpec::read("host.update.check", Scope::Read).gateway_owner_only(),
+    MethodSpec::write("host.update.install", Scope::Admin).gateway_owner_only(),
+    MethodSpec::read("session.list", Scope::Read).gateway_owner_only(),
+    MethodSpec::read("session.status", Scope::Read).gateway_owner_only(),
+    MethodSpec::write("session.start", Scope::Admin).gateway_owner_only(),
+    MethodSpec::write("session.stop", Scope::Admin).gateway_owner_only(),
+    MethodSpec::write("session.restart", Scope::Admin).gateway_owner_only(),
+    MethodSpec::write("session.delete", Scope::Admin).gateway_owner_only(),
+    MethodSpec::read("skill.status", Scope::Read).gateway_owner_only(),
+    MethodSpec::write("skill.enable", Scope::Admin).gateway_owner_only(),
+    MethodSpec::write("skill.disable", Scope::Admin).gateway_owner_only(),
+    MethodSpec::read("integration.status", Scope::Read).gateway_owner_only(),
+    MethodSpec::write("integration.install", Scope::Admin).gateway_owner_only(),
+    MethodSpec::write("integration.uninstall", Scope::Admin).gateway_owner_only(),
 ];
+
+pub fn session_spec(method: &str) -> Option<&'static MethodSpec> {
+    SESSION_SPECS.iter().find(|spec| spec.name == method)
+}
+
+pub fn host_spec(method: &str) -> Option<&'static MethodSpec> {
+    HOST_SPECS.iter().find(|spec| spec.name == method)
+}
+
+pub fn spec(method: &str) -> Option<&'static MethodSpec> {
+    session_spec(method).or_else(|| host_spec(method))
+}
+
+pub fn session_methods() -> impl ExactSizeIterator<Item = &'static str> {
+    SESSION_SPECS.iter().map(|spec| spec.name)
+}
+
+pub fn host_methods() -> impl ExactSizeIterator<Item = &'static str> {
+    HOST_SPECS.iter().map(|spec| spec.name)
+}
 
 /// Read-only methods whose answer can include a secret. A token's `read` scope
 /// does not cover them, so a read-only bridge or delegated harness cannot use
@@ -294,103 +439,52 @@ const READ_ONLY_METHODS: &[&str] = &[
 /// value of a setting its module marks secret, while `module.settings.list`
 /// reports only whether such a setting is set.
 pub fn reveals_secrets(method: &str) -> bool {
-    method == "module.settings.get"
+    spec(method).is_some_and(|spec| spec.reveals_secrets)
 }
 
 pub fn is_read_only(method: &str) -> bool {
-    READ_ONLY_METHODS.contains(&method)
+    spec(method).is_some_and(|spec| spec.read_only)
 }
 
 pub fn required_scope(method: &str) -> &'static str {
-    if matches!(
-        method,
-        "host.capabilities"
-            | "host.info"
-            | "host.doctor"
-            | "host.update.check"
-            | "uhp.capabilities"
-            | "uhp.stats"
-            | "ping"
-            | "session.snapshot"
-            | "session.list"
-            | "session.status"
-            | "skill.status"
-            | "integration.status"
-            | "events.subscribe"
-            | "events.wait"
-            | "wait.output"
-    ) {
-        "read"
-    } else if method.starts_with("terminal.backend.") {
-        "terminal"
-    } else if method.starts_with("agent.") || method.starts_with("pane.report_") {
-        "agent"
-    } else if method.starts_with("task.")
-        || method.starts_with("lease.")
-        || method.starts_with("automation.")
-    {
-        "orchestration"
-    } else if method.starts_with("module.") {
-        "extensions"
-    } else if method.starts_with("workspace.")
-        || method.starts_with("node.")
-        || method.starts_with("tab.")
-        || method.starts_with("pane.")
-        || method.starts_with("layout.")
-        || method.starts_with("search")
-        || method.starts_with("files.")
-        || method.starts_with("git.")
-        || method.starts_with("mission.")
-        || method.starts_with("diff.")
-        || method.starts_with("worktree.")
-    {
-        "workspace"
-    } else {
-        "admin"
-    }
+    spec(method).map_or("admin", |spec| spec.scope.as_str())
+}
+
+pub fn is_versioned_envelope(method: &str) -> bool {
+    spec(method).map_or_else(
+        || method.starts_with("terminal.backend."),
+        |spec| spec.versioned_envelope,
+    )
+}
+
+pub fn allows_without_workspace(method: &str) -> bool {
+    session_spec(method).is_some_and(|spec| spec.allows_without_workspace)
+}
+
+pub fn gateway_allows(method: &str, control: bool) -> bool {
+    session_spec(method)
+        .is_some_and(|spec| !spec.reveals_secrets && spec.gateway_access.allows(control))
+}
+
+#[cfg(test)]
+pub fn is_idempotent(method: &str) -> bool {
+    spec(method).is_some_and(|spec| spec.idempotent)
 }
 
 #[cfg(test)]
 pub fn all_methods() -> impl Iterator<Item = &'static str> {
-    METHODS
-        .iter()
-        .copied()
-        .chain(crate::api::host::METHODS.iter().copied())
+    session_methods()
+        .chain(host_methods())
         .chain(crate::machine::api::READ_METHODS.iter().copied())
         .chain(crate::machine::api::CONTROL_METHODS.iter().copied())
 }
 
-fn is_idempotent(method: &str) -> bool {
-    method == "automation.rebind"
-        || (is_read_only(method)
-            && !matches!(
-                method,
-                "events.subscribe"
-                    | "terminal.backend.events.subscribe"
-                    | "terminal.backend.observe"
-            ))
-}
-
-#[cfg(test)]
-fn method_contracts() -> Vec<Value> {
-    method_contracts_for(METHODS.iter().copied())
-}
-
-fn method_contracts_for<'a>(methods: impl Iterator<Item = &'a str>) -> Vec<Value> {
-    methods
-        .map(|method| {
-            let read_only = is_read_only(method);
-            json!({
-                "method":method,
-                "access":if read_only { "read" } else { "write" },
-                "scope":required_scope(method),
-                "idempotent":is_idempotent(method),
-            })
-        })
-        .collect()
-}
-
 pub fn capabilities(event_sequence: u64) -> Value {
+    let methods: Vec<&'static str> = session_methods().collect();
+    let method_contracts: Vec<Value> = SESSION_SPECS
+        .iter()
+        .map(MethodSpec::contract_json)
+        .collect();
     json!({
         "type":"uhp_capabilities",
         "protocol":{
@@ -399,8 +493,8 @@ pub fn capabilities(event_sequence: u64) -> Value {
             "minor":super::PROTOCOL_MINOR,
         },
         "event_sequence":event_sequence,
-        "methods":METHODS,
-        "method_contracts":method_contracts_for(METHODS.iter().copied()),
+        "methods":methods,
+        "method_contracts":method_contracts,
         "limits":{
             "frame_bytes":crate::terminal::backend::MAX_FRAME_BYTES,
             "event_queue":crate::ipc::api::event_queue_capacity(),
@@ -471,17 +565,14 @@ mod tests {
         ] {
             assert!(unique.contains(required), "missing {required}");
         }
-        assert!(READ_ONLY_METHODS
-            .iter()
-            .all(|method| unique.contains(method)));
-        let contracts = method_contracts();
-        assert_eq!(contracts.len(), METHODS.len());
+        let capabilities = capabilities(0);
+        let contracts = capabilities["method_contracts"].as_array().unwrap();
+        assert_eq!(contracts.len(), SESSION_SPECS.len());
         assert!(contracts.iter().all(|contract| {
             contract["access"].is_string()
                 && contract["scope"].is_string()
                 && contract["idempotent"].is_boolean()
         }));
-        let capabilities = capabilities(0);
         assert_eq!(
             capabilities["concurrency"]["agent_prompt_terminal_id"],
             true
@@ -524,8 +615,12 @@ mod tests {
         assert_eq!(required_scope("mission.open"), "workspace");
         assert_eq!(required_scope("session.snapshot"), "read");
         assert_eq!(required_scope("events.subscribe"), "read");
+        assert_eq!(required_scope("pane.report_session"), "agent");
+        assert_eq!(required_scope("pane.report_event"), "agent");
+        assert_eq!(required_scope("pane.release_session"), "workspace");
         assert_eq!(required_scope("automation.create"), "orchestration");
         assert_eq!(required_scope("automation.rebind"), "orchestration");
+        assert_eq!(required_scope("unknown.method"), "admin");
         assert!(!is_read_only("automation.create"));
         assert!(!is_read_only("automation.rebind"));
         assert!(is_idempotent("automation.rebind"));
@@ -537,8 +632,65 @@ mod tests {
         ] {
             assert!(is_read_only(stream));
             assert!(!is_idempotent(stream));
+            assert!(is_versioned_envelope(stream));
         }
         assert_eq!(capabilities["protocol"]["name"], "luvus-uhp");
         assert!(capabilities.get("profiles").is_none());
+    }
+
+    #[test]
+    fn registry_policy_invariants_hold_for_every_spec() {
+        for spec in SESSION_SPECS {
+            if spec.name.starts_with("terminal.backend.") {
+                assert!(spec.versioned_envelope, "{} must be versioned", spec.name);
+            }
+            if spec.name.starts_with("uhp.token.") {
+                assert_eq!(
+                    spec.gateway_access,
+                    AccessPolicy::OwnerOnly,
+                    "{} must never be exposed by the gateway",
+                    spec.name
+                );
+            }
+            if spec.reveals_secrets {
+                assert_eq!(
+                    spec.gateway_access,
+                    AccessPolicy::OwnerOnly,
+                    "{} reveals secrets and must never be exposed by the gateway",
+                    spec.name
+                );
+            }
+            if spec.read_only && !spec.name.starts_with("uhp.token.") && !spec.reveals_secrets {
+                assert_eq!(
+                    spec.gateway_access,
+                    AccessPolicy::ReadOnly,
+                    "read-only session method {} should remain read-only accessible",
+                    spec.name
+                );
+            }
+        }
+        for spec in HOST_SPECS {
+            assert_eq!(spec.gateway_access, AccessPolicy::OwnerOnly);
+            assert!(!gateway_allows(spec.name, true));
+            assert!(!allows_without_workspace(spec.name));
+        }
+        assert!(is_versioned_envelope("terminal.backend.future"));
+        assert!(!is_versioned_envelope("future.method"));
+        assert!(!allows_without_workspace("workspace.new"));
+        assert!(!allows_without_workspace("manifest.reload"));
+        assert!(!allows_without_workspace("automation.rebind"));
+        assert!(allows_without_workspace("automation.create"));
+        assert!(allows_without_workspace("workspace.open"));
+        assert!(gateway_allows("agent.keys", true));
+        assert!(!gateway_allows("agent.keys", false));
+        assert!(!gateway_allows("pane.send_input", true));
+        assert!(!gateway_allows("uhp.token.list", true));
+        assert!(!gateway_allows("uhp.token.list", false));
+        assert!(reveals_secrets("module.settings.get"));
+        assert!(!reveals_secrets("module.settings.list"));
+        assert!(!gateway_allows("module.settings.get", false));
+        assert!(!gateway_allows("module.settings.get", true));
+        assert!(gateway_allows("module.settings.list", false));
+        assert!(gateway_allows("module.settings.list", true));
     }
 }

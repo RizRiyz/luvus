@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use super::assets;
 use super::auth::{BrowserAuthority, BrowserDeviceStatus, LimitError};
 use super::uhp::{is_streaming, read_line, UhpAccess, UhpError};
+use crate::api::protocol::{RequestId, TerminalControlAction, TerminalControlActionKind};
 
 const MAX_CLIENTS: usize = 8;
 /// WebSockets opening, before their credentials are checked. They hold no
@@ -39,7 +40,6 @@ const OUTBOUND_FRAMES: usize = 128;
 const REQUESTS_PER_MINUTE: u32 = 90;
 const UPLOAD_CHUNKS_PER_MINUTE: u32 = 256;
 const UPLOAD_ENCODED_BYTES_PER_MINUTE: usize = 48 * 1024 * 1024;
-const MAX_UPLOAD_CHUNK: usize = 218_456;
 const MAX_UPSTREAM_LINE: usize = 2 * 1024 * 1024;
 const TERMINAL_ACTIONS_PER_MINUTE: u32 = 3_600;
 
@@ -620,7 +620,7 @@ async fn handle_frame(
         Some("stream.open") => open_stream(state, outgoing, streams, frame).await,
         Some("stream.action") => stream_action(outgoing, streams, frame).await,
         Some("stream.close") => {
-            let id = required_string(&frame, "stream_id", valid_id)?;
+            let id = required_string(&frame, "stream_id", RequestId::is_valid)?;
             outgoing.close_stream(id);
             if let Some(stream) = streams.remove(id) {
                 stream.task.abort();
@@ -644,7 +644,7 @@ async fn request(
     ticket_digest: &[u8; 32],
     frame: Map<String, Value>,
 ) -> Result<(), ()> {
-    let id = required_string(&frame, "id", valid_id)?.to_string();
+    let id = required_string(&frame, "id", RequestId::is_valid)?.to_string();
     let method = required_string(&frame, "method", valid_method)?.to_string();
     let params = object_field(&frame, "params")?;
     if method.starts_with("web.devices.") {
@@ -889,7 +889,7 @@ async fn open_stream(
     streams: &mut HashMap<String, BrowserStream>,
     frame: Map<String, Value>,
 ) -> Result<(), ()> {
-    let id = required_string(&frame, "id", valid_id)?.to_string();
+    let id = required_string(&frame, "id", RequestId::is_valid)?.to_string();
     let method = required_string(&frame, "method", valid_method)?.to_string();
     let params = object_field(&frame, "params")?;
     if !state.uhp.method_allowed(&method) || !is_streaming(&method) {
@@ -987,25 +987,39 @@ async fn stream_action(
     streams: &mut HashMap<String, BrowserStream>,
     frame: Map<String, Value>,
 ) -> Result<(), ()> {
-    let stream_id = required_string(&frame, "stream_id", valid_id)?.to_string();
-    let id = required_string(&frame, "id", valid_id)?.to_string();
+    let stream_id = required_string(&frame, "stream_id", RequestId::is_valid)?.to_string();
+    let id = required_string(&frame, "id", RequestId::is_valid)
+        .and_then(|raw| RequestId::parse(raw).ok_or(()))?;
     let action = required_string(&frame, "action", valid_method)?.to_string();
     let params = object_field(&frame, "params")?;
-    if !terminal_action(&action) {
-        return response_error(outgoing, &id, "invalid_params", "Unknown terminal action");
-    }
+    let parsed = match TerminalControlAction::parse(&action, &params) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return response_error(outgoing, id.as_str(), error.code, error.message);
+        }
+    };
     let Some(stream) = streams.get(&stream_id) else {
-        return response_error(outgoing, &id, "stale_stream", "Terminal stream is closed");
+        return response_error(
+            outgoing,
+            id.as_str(),
+            "stale_stream",
+            "Terminal stream is closed",
+        );
     };
     if stream.closed.load(Ordering::Acquire) {
         if let Some(stream) = streams.remove(&stream_id) {
             stream.task.abort();
         }
-        return response_error(outgoing, &id, "stale_stream", "Terminal stream is closed");
+        return response_error(
+            outgoing,
+            id.as_str(),
+            "stale_stream",
+            "Terminal stream is closed",
+        );
     }
     let writer = Arc::clone(&stream.writer);
     let closed = Arc::clone(&stream.closed);
-    let frame = json!({"id": id, "action": action, "params": params});
+    let frame = parsed.to_frame_json(&id);
     if writer
         .lock()
         .await
@@ -1019,7 +1033,7 @@ async fn stream_action(
         }
         return response_error(
             outgoing,
-            &id,
+            id.as_str(),
             "send_failed",
             "Terminal stream could not accept input",
         );
@@ -1057,7 +1071,7 @@ fn rate_limited(outgoing: &Outbound, frame: &Map<String, Value>) -> Result<(), (
     if let Some(id) = frame
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| valid_id(id))
+        .filter(|id| RequestId::is_valid(id))
     {
         response_error(
             outgoing,
@@ -1104,14 +1118,6 @@ fn object_field(frame: &Map<String, Value>, key: &str) -> Result<Map<String, Val
     frame.get(key).and_then(Value::as_object).cloned().ok_or(())
 }
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
 fn valid_method(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1144,9 +1150,15 @@ impl RateState {
         if self.window_started.elapsed() >= Duration::from_secs(60) {
             *self = Self::new();
         }
-        let upload = frame.get("type").and_then(Value::as_str) == Some("stream.action")
-            && frame.get("action").and_then(Value::as_str) == Some("upload_chunk");
-        if upload {
+        let action = (frame.get("type").and_then(Value::as_str) == Some("stream.action"))
+            .then(|| {
+                frame
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .and_then(TerminalControlActionKind::parse)
+            })
+            .flatten();
+        if action == Some(TerminalControlActionKind::UploadChunk) {
             let Some(encoded) = frame
                 .get("params")
                 .and_then(Value::as_object)
@@ -1155,7 +1167,7 @@ impl RateState {
             else {
                 return false;
             };
-            if encoded.len() > MAX_UPLOAD_CHUNK {
+            if encoded.len() > crate::terminal::upload::MAX_CHUNK_BASE64_BYTES {
                 return false;
             }
             self.upload_chunks = self.upload_chunks.saturating_add(1);
@@ -1163,34 +1175,13 @@ impl RateState {
             return self.upload_chunks <= UPLOAD_CHUNKS_PER_MINUTE
                 && self.upload_encoded_bytes <= UPLOAD_ENCODED_BYTES_PER_MINUTE;
         }
-        let terminal = frame.get("type").and_then(Value::as_str) == Some("stream.action")
-            && frame
-                .get("action")
-                .and_then(Value::as_str)
-                .is_some_and(terminal_action);
-        if terminal {
+        if action.is_some() {
             self.terminal_actions = self.terminal_actions.saturating_add(1);
             return self.terminal_actions <= TERMINAL_ACTIONS_PER_MINUTE;
         }
         self.requests = self.requests.saturating_add(1);
         self.requests <= REQUESTS_PER_MINUTE
     }
-}
-
-fn terminal_action(action: &str) -> bool {
-    matches!(
-        action,
-        "type_literal"
-            | "paste_text"
-            | "paste_image"
-            | "submit_text"
-            | "send_key"
-            | "upload_start"
-            | "upload_chunk"
-            | "upload_finish"
-            | "upload_cancel"
-            | "set_viewport"
-    )
 }
 
 fn device_status(status: BrowserDeviceStatus, public_url: Option<&str>) -> Value {
@@ -1478,8 +1469,8 @@ mod tests {
 
     #[test]
     fn identifiers_and_methods_keep_the_bridge_alphabet() {
-        assert!(valid_id("stream-a:1"));
-        assert!(!valid_id("stream/a"));
+        assert!(RequestId::is_valid("stream-a:1"));
+        assert!(!RequestId::is_valid("stream/a"));
         assert!(valid_method("terminal.backend.control"));
         assert!(!valid_method("Terminal.backend.control"));
     }
