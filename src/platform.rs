@@ -2000,13 +2000,12 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
 /// the same checkout, or worktrees that share a Git folder. Reads at most two
 /// small files per root and never starts Git.
 pub fn same_repository(a: &Path, b: &Path) -> bool {
-    if same_path(a, b) {
-        return true;
-    }
-    match (shared_git_dir(a), shared_git_dir(b)) {
-        (Some(a), Some(b)) => same_path(&a, &b),
-        _ => false,
-    }
+    // Both Git folders are canonical, so they compare exactly. `same_path`
+    // would treat two names that are not UTF-8 as one.
+    a == b
+        || shared_git_dir(a)
+            .zip(shared_git_dir(b))
+            .is_some_and(|(a, b)| a == b)
 }
 
 /// The Git folder that every worktree of the checkout at `root` shares.
@@ -2025,21 +2024,25 @@ fn shared_git_dir(root: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(shared).ok()
 }
 
-/// The path in one of Git's one-line files, after `prefix`. Anything but a
-/// small regular file is refused before it is opened: opening a named pipe
-/// would block the folder scan for good.
+/// The path in one of Git's one-line files, after `prefix`. Only a small
+/// regular file is read. The check is on the opened file, and the open never
+/// waits: a named pipe there would otherwise block the folder scan for good.
 fn read_git_path(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
     use std::io::Read;
     const MAX: u64 = 16 * 1024;
-    if !std::fs::metadata(file).ok()?.is_file() {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut line = Vec::new();
-    std::fs::File::open(file)
-        .ok()?
-        .take(MAX + 1)
-        .read_to_end(&mut line)
-        .ok()?;
+    file.take(MAX + 1).read_to_end(&mut line).ok()?;
     if line.len() as u64 > MAX {
         return None;
     }
@@ -2885,6 +2888,27 @@ mod tests {
                 .unwrap();
             assert!(made.success());
             assert!(!same("main", "pipe"));
+        }
+        // Only Linux file systems accept names that are not UTF-8.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for (checkout, name) in [("one", b"repo-\xfe"), ("two", b"repo-\xff")] {
+                let git_dir = root.join(std::ffi::OsStr::from_bytes(name));
+                std::fs::create_dir_all(git_dir.join("worktrees/wt")).unwrap();
+                std::fs::write(git_dir.join("worktrees/wt/commondir"), "../..\n").unwrap();
+                for (folder, target) in [
+                    (checkout.to_string(), git_dir.clone()),
+                    (format!("{checkout}-linked"), git_dir.join("worktrees/wt")),
+                ] {
+                    std::fs::create_dir_all(root.join(&folder)).unwrap();
+                    let line = [b"gitdir: ", target.as_os_str().as_bytes(), b"\n"].concat();
+                    std::fs::write(root.join(&folder).join(".git"), line).unwrap();
+                }
+            }
+            assert!(same("one", "one-linked"));
+            assert!(same("two", "two-linked"));
+            assert!(!same("one", "two"), "names that differ in one raw byte");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
