@@ -2613,3 +2613,172 @@ fn clicking_saved_note_card_opens_that_note_in_the_inline_editor() {
                 && view.range_anchor == Some((crate::diff::DiffSide::New, 8))
     ));
 }
+
+fn idle_for(app: &mut App, idle: std::time::Duration) {
+    app.last_git_status_at = std::time::Instant::now()
+        .checked_sub(idle)
+        .unwrap_or_else(std::time::Instant::now);
+}
+
+#[test]
+fn status_scan_interval_doubles_while_unchanged_and_resets_on_change() {
+    let min = GIT_STATUS_MIN_INTERVAL;
+    let max = GIT_STATUS_MAX_INTERVAL;
+    assert_eq!(next_git_status_interval(min, false), min * 2);
+    assert_eq!(next_git_status_interval(min * 4, false), min * 8);
+    assert_eq!(next_git_status_interval(max, false), max);
+    assert_eq!(next_git_status_interval(max, true), min);
+}
+
+#[test]
+fn unchanged_status_results_slow_background_scans_until_something_changes() {
+    let _env = crate::persist::test_env("diff-status-backoff");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    install_snapshot(&mut app);
+    let root = app.ws().cwd.clone();
+    let snapshot = app.diff.snapshot.clone().unwrap();
+    let token = app.diff.status_generation;
+
+    // The first result also fills the FILES tint, so it counts as a change.
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+    for expected in [4, 8, 16, 16] {
+        app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+        assert_eq!(app.git_status_interval.as_secs(), expected);
+    }
+
+    let mut edited = snapshot;
+    edited.fingerprint = "edited".into();
+    app.apply_diff_status(token, root, Ok(edited));
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+}
+
+#[test]
+fn a_repeated_status_error_slows_scans_and_is_not_a_change() {
+    let _env = crate::persist::test_env("diff-status-error-backoff");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let root = app.ws().cwd.clone();
+    let token = app.diff.status_generation;
+
+    // Git can fail without printing anything. The stored text replaces the
+    // empty message, so the next empty message must still compare equal.
+    assert!(app.apply_diff_status(token, root.clone(), Err(String::new())));
+    assert!(!app.apply_diff_status(token, root.clone(), Err(String::new())));
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL * 2);
+    assert!(!app.git_status_not_repo, "an empty error proves nothing");
+
+    assert!(app.apply_diff_status(token, root, Err("fatal: bad object HEAD".into())));
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+    assert!(!app.git_status_not_repo);
+}
+
+#[test]
+fn background_status_refresh_waits_its_interval_unless_the_workspace_is_busy() {
+    let _env = crate::persist::test_env("diff-status-busy");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.diff.status_root = Some(app.ws().cwd.clone());
+    app.git_status_interval = GIT_STATUS_MAX_INTERVAL;
+    let generation = app.diff.status_generation;
+
+    idle_for(&mut app, std::time::Duration::from_secs(3));
+    app.refresh_diff_status(false);
+    assert_eq!(app.diff.status_generation, generation, "still backing off");
+    assert!(!app.diff.status_inflight);
+
+    let pane = app.layout().focus;
+    app.status.get_mut(&pane).unwrap().state = crate::ui::theme::State::Working;
+    app.refresh_diff_status(false);
+    assert_eq!(app.diff.status_generation, generation + 1);
+    assert!(
+        app.diff.status_inflight,
+        "a working agent keeps the short interval"
+    );
+
+    app.note_git_status_activity();
+    assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
+}
+
+#[test]
+fn a_folder_outside_git_is_not_rescanned_until_a_repository_appears() {
+    let _env = crate::persist::test_env("diff-status-not-repo");
+    let dir = std::env::temp_dir().join(format!(
+        "luvus-diff-not-repo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    if git_marker_exists(&dir) {
+        // The test needs a folder with no repository above it.
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.workspaces[0].cwd = dir.clone();
+    app.diff.status_root = Some(dir.clone());
+    let token = app.diff.status_generation;
+    app.apply_diff_status(
+        token,
+        dir.clone(),
+        Err("fatal: not a git repository (or any of the parent directories): .git".into()),
+    );
+    assert!(app.git_status_not_repo);
+    assert_eq!(
+        app.diff.error.as_deref().map(|e| e.contains("not a git")),
+        Some(true)
+    );
+
+    idle_for(&mut app, std::time::Duration::from_secs(60));
+    app.refresh_diff_status(false);
+    assert_eq!(
+        app.diff.status_generation, token,
+        "no Git process for a plain folder"
+    );
+    assert!(!app.diff.status_inflight);
+    assert!(
+        app.last_git_status_at.elapsed() < std::time::Duration::from_secs(1),
+        "the cheap check also waits for the next interval"
+    );
+
+    app.refresh_diff_status(true);
+    assert_eq!(
+        app.diff.status_generation,
+        token + 1,
+        "an explicit refresh still scans"
+    );
+    app.git_status_inflight = false;
+    app.diff.status_inflight = false;
+
+    std::fs::create_dir(dir.join(".git")).unwrap();
+    idle_for(&mut app, std::time::Duration::from_secs(60));
+    app.refresh_diff_status(false);
+    assert_eq!(
+        app.diff.status_generation,
+        token + 2,
+        "a new repository is scanned"
+    );
+    assert!(app.diff.status_inflight);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn not_a_repository_errors_are_recognized_in_old_and_new_git_wording() {
+    use crate::diff::git::is_not_a_repository;
+    assert!(is_not_a_repository(
+        "fatal: not a git repository (or any of the parent directories): .git"
+    ));
+    assert!(is_not_a_repository(
+        "fatal: Not a git repository (or any parent up to mount point /Volumes)"
+    ));
+    assert!(!is_not_a_repository(
+        "fatal: detected dubious ownership in repository"
+    ));
+    assert!(!is_not_a_repository(""));
+}

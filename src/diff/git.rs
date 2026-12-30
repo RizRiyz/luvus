@@ -14,6 +14,13 @@ use super::{DIFF_FILE_CAP, PATCH_BYTE_CAP, PATCH_LINE_BYTE_CAP, PATCH_LINE_CAP};
 
 const STATUS_BYTE_CAP: usize = 16 * 1024 * 1024;
 
+/// Whether a `scan` error means the folder is not inside a Git repository.
+/// Git runs with `LC_ALL=C`, so its message is fixed English text. Older Git
+/// versions capitalize it.
+pub fn is_not_a_repository(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("not a git repository")
+}
+
 pub fn scan(root: &Path, generation: u64) -> Result<DiffSnapshot, String> {
     scan_with_untracked_cap(root, generation, STATUS_BYTE_CAP)
 }

@@ -15,6 +15,13 @@ workspace and keeps staged, worktree, untracked, and conflicted versions
 separate. A file changed in both the index and working tree appears twice, with
 the layer shown on each row.
 
+While FILES or DIFF is visible, Luvus reads the Git status in the background.
+It checks every two seconds while you type in a pane or an agent in the
+workspace is working. When nothing changes, it waits longer between checks, up
+to 16 seconds. A folder that is not a Git repository is not checked again until
+a `.git` folder appears, for example after `git init`. Press `r` in the list to
+check now.
+
 Click a row to reuse the native preview. **Shift+click** opens it in a permanent
 pane. Right-click for explicit Preview, Pane, Tab, and Copy Path actions. The
 list begins immediately below the FILES/DIFF selector without repeating the

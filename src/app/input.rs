@@ -1402,9 +1402,6 @@ impl App {
                 visible_root,
                 result,
             } => {
-                if result.is_err() {
-                    log_worker_failed(crate::logging::Worker::Diff, "scan");
-                }
                 let changed = self.apply_diff_status(token, visible_root, result);
                 self.finish_pending_diff_api();
                 changed
@@ -4833,6 +4830,7 @@ impl App {
         // Typing into the pane dismisses the search-jump marker (docs/63): you
         // have moved on, so the highlight should not linger.
         self.search_flash = None;
+        self.note_git_status_activity();
         let id = self.layout().focus;
         self.mark_input_for(id);
     }
@@ -5837,7 +5835,7 @@ impl App {
     }
 }
 
-fn log_worker_failed(worker: crate::logging::Worker, error_code: &'static str) {
+pub(super) fn log_worker_failed(worker: crate::logging::Worker, error_code: &'static str) {
     let Some(error_code) = crate::logging::SafeId::new(error_code) else {
         return;
     };

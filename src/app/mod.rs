@@ -1620,6 +1620,11 @@ pub struct App {
     pub file_git_status: HashMap<PathBuf, crate::git::local::FileStatus>,
     git_status_inflight: bool,
     last_git_status_at: Instant,
+    /// How long background FILES/DIFF status refreshes wait between scans. It
+    /// grows while nothing changes and drops back on activity (docs/88).
+    git_status_interval: Duration,
+    /// The last background scan found no Git repository at the active root.
+    git_status_not_repo: bool,
     /// When the FILES tree last re-read its on-screen directories, to catch files
     /// created or deleted outside luvus (docs/38). Gated so a huge repo isn't
     /// re-scanned every tick.
@@ -2282,6 +2287,8 @@ impl App {
             last_git_status_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
+            git_status_interval: diff::GIT_STATUS_MIN_INTERVAL,
+            git_status_not_repo: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -3173,6 +3180,8 @@ impl App {
             last_git_status_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
+            git_status_interval: diff::GIT_STATUS_MIN_INTERVAL,
+            git_status_not_repo: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
