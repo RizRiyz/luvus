@@ -3,23 +3,33 @@ use super::*;
 const STAND_IN: &str = "LUVUS_TEST_UHP_HELPER";
 
 /// Not a check: the process that stands in for a running `uhp access` helper.
+/// It exits with 7 once its stdin closes, or ignores that for a minute.
 #[test]
 fn stand_in_helper() {
-    if std::env::var_os(STAND_IN).is_some() {
-        std::thread::sleep(Duration::from_secs(60));
+    match std::env::var(STAND_IN).as_deref() {
+        Ok("obedient") => {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::process::exit(7);
+        }
+        Ok(_) => std::thread::sleep(Duration::from_secs(60)),
+        Err(_) => {}
     }
+}
+
+fn spawn_stand_in(behavior: &str) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "web::uhp::tests::stand_in_helper"])
+        .env(STAND_IN, behavior)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 impl Inner {
     fn stand_in(port: u16, token: &str, allowed: &[&str]) -> Self {
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "web::uhp::tests::stand_in_helper"])
-            .env(STAND_IN, "1")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
         Self {
-            child,
+            child: spawn_stand_in("obedient"),
             port,
             token: token.to_string(),
             authority: Authority {
@@ -90,7 +100,7 @@ async fn a_rejected_token_brings_a_new_helper() {
     let supervised = Arc::clone(&access);
     tokio::spawn(async move {
         supervised
-            .supervise_with(move |_, _| Ok(Inner::stand_in(port, "new", &[METHOD])))
+            .supervise_with(move |_, _, _| Ok(Inner::stand_in(port, "new", &[METHOD])))
             .await;
     });
 
@@ -111,27 +121,56 @@ async fn a_rejected_token_brings_a_new_helper() {
 }
 
 /// A helper revokes its token when asked to stop, so it gets the time to.
-#[cfg(unix)]
 #[test]
 fn a_helper_is_asked_to_stop_before_it_is_killed() {
-    use std::os::unix::process::ExitStatusExt;
+    let mut obedient = spawn_stand_in("obedient");
+    terminate(&mut obedient);
+    assert_eq!(obedient.wait().unwrap().code(), Some(7));
 
-    let stop = |on_term: &str| {
-        let mut child = Command::new("sh")
-            .args([
-                "-c",
-                &format!("trap '{on_term}' TERM; echo; while :; do sleep 0.05; done"),
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
+    let mut deaf = spawn_stand_in("deaf");
+    let asked = Instant::now();
+    terminate(&mut deaf);
+    assert!(asked.elapsed() >= HELPER_STOP_GRACE);
+    assert!(!deaf.wait().unwrap().success());
+}
+
+/// The bridge's runtime waits for blocking work when it stops, and the health
+/// check would otherwise wait for an answer that never comes.
+#[test]
+fn stopping_the_bridge_does_not_wait_for_a_stalled_server() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _stalled = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
             .unwrap();
-        // The trap is set once the shell has printed its line.
-        BufReader::new(child.stdout.as_mut().unwrap())
-            .read_line(&mut String::new())
-            .unwrap();
-        terminate(&mut child);
-        child.wait().unwrap()
-    };
-    assert_eq!(stop("exit 7").code(), Some(7));
-    assert_eq!(stop("").signal(), Some(libc::SIGKILL));
+        let port = listener.local_addr().unwrap().port();
+        let access = Arc::new(UhpAccess::connected_to(port, &[]));
+        access.lost.notify_one();
+        tokio::spawn(access.supervise());
+        listener.accept().await.unwrap().0.into_std().unwrap()
+    });
+    let stopped = Instant::now();
+    drop(runtime);
+    assert!(stopped.elapsed() < RESPONSE_TIMEOUT / 2);
+}
+
+/// Waiting in short steps must not lose the part of an answer that arrived.
+#[test]
+fn an_answer_that_arrives_in_pieces_is_read_whole() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut stream = listener.accept().unwrap().0;
+        for piece in ["{\"id\":\"a\",", "\"result\":\"wh", "ole\"}\n"] {
+            stream.write_all(piece.as_bytes()).unwrap();
+            std::thread::sleep(STOP_POLL * 2);
+        }
+    });
+    let wanted = AtomicBool::new(false);
+    let answer = sync_request(port, "token", "a", "ping", json!({}), &wanted);
+    assert_eq!(answer.unwrap(), "whole");
+    server.join().unwrap();
 }

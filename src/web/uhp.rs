@@ -3,10 +3,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,8 +20,9 @@ const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 /// How often the supervisor checks that the `uhp access` helper is running.
 const HELPER_POLL: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(30);
+/// How often blocking work checks whether it is still wanted.
+const STOP_POLL: Duration = Duration::from_millis(100);
 /// How long a helper may take to revoke its token before it is killed.
-#[cfg(unix)]
 const HELPER_STOP_GRACE: Duration = Duration::from_secs(2);
 /// What the Luvus server answers to a token it does not know, as it does to
 /// this bridge's delegated token once the server has restarted.
@@ -83,6 +83,17 @@ pub(super) struct UhpAccess {
     lost: tokio::sync::Notify,
 }
 
+/// Ends blocking work once the future waiting for it is dropped. Without it,
+/// stopping the bridge would wait until a stalled server times out.
+#[derive(Default)]
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 struct Inner {
     child: Child,
     port: u16,
@@ -127,7 +138,7 @@ struct Pairing {
 impl UhpAccess {
     pub fn start(session: String, control: bool) -> Result<Self, UhpError> {
         Ok(Self {
-            inner: Mutex::new(start_child(session, control)?),
+            inner: Mutex::new(start_child(session, control, &AtomicBool::new(false))?),
             switching: tokio::sync::Mutex::new(()),
             lost: tokio::sync::Notify::new(),
         })
@@ -145,7 +156,7 @@ impl UhpAccess {
 
     async fn supervise_with(
         &self,
-        start: impl Fn(String, bool) -> Result<Inner, UhpError> + Copy + Send + 'static,
+        start: impl Fn(String, bool, &AtomicBool) -> Result<Inner, UhpError> + Copy + Send + 'static,
     ) {
         loop {
             tokio::select! {
@@ -177,7 +188,7 @@ impl UhpAccess {
     /// came from a request that used a helper already replaced.
     async fn recover(
         &self,
-        start: impl FnOnce(String, bool) -> Result<Inner, UhpError> + Send + 'static,
+        start: impl FnOnce(String, bool, &AtomicBool) -> Result<Inner, UhpError> + Send + 'static,
     ) -> Result<(), UhpError> {
         let _switch = self.switching.lock().await;
         let (session, control, port, token, running) = {
@@ -192,6 +203,8 @@ impl UhpAccess {
                 running,
             )
         };
+        let stop = StopOnDrop::default();
+        let stopped = Arc::clone(&stop.0);
         let next = tokio::task::spawn_blocking(move || {
             let healthy = running
                 && sync_request(
@@ -200,12 +213,13 @@ impl UhpAccess {
                     "native-web-health",
                     "uhp.capabilities",
                     json!({}),
+                    &stopped,
                 )
                 .is_ok();
-            if healthy {
+            if healthy || stopped.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            start(session, control).map(Some)
+            start(session, control, &stopped).map(Some)
         })
         .await
         .map_err(|error| UhpError::unavailable(error.to_string()))??;
@@ -372,7 +386,9 @@ impl UhpAccess {
             return Ok(target);
         }
         let next_name = name.clone();
-        let next = tokio::task::spawn_blocking(move || start_child(next_name, control))
+        let stop = StopOnDrop::default();
+        let stopped = Arc::clone(&stop.0);
+        let next = tokio::task::spawn_blocking(move || start_child(next_name, control, &stopped))
             .await
             .map_err(|error| UhpError::unavailable(error.to_string()))??;
         self.replace_helper(next);
@@ -403,7 +419,7 @@ impl Drop for Inner {
     }
 }
 
-fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
+fn start_child(session: String, control: bool, stop: &AtomicBool) -> Result<Inner, UhpError> {
     // Resolved once: after an update replaces the binary, Linux reports the
     // running one as `<path> (deleted)`, which cannot be started again.
     static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
@@ -422,7 +438,8 @@ fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
         .arg("--no-expiry")
         .env_remove("LUVUS_SOCKET_PATH")
         .env_remove("LUVUS_SESSION")
-        .stdin(Stdio::null())
+        .env(crate::uhp::STOP_WITH_STDIN_ENV, "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     crate::platform::no_window(&mut command);
@@ -443,7 +460,14 @@ fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
             .map_err(|error| error.to_string());
         let _ = sender.send(result);
     });
-    let line = match receiver.recv_timeout(DESCRIPTOR_TIMEOUT) {
+    let deadline = Instant::now() + DESCRIPTOR_TIMEOUT;
+    let answer = loop {
+        match receiver.recv_timeout(STOP_POLL) {
+            Err(mpsc::RecvTimeoutError::Timeout) if keep_waiting(deadline, stop) => {}
+            answer => break answer,
+        }
+    };
+    let line = match answer {
         Ok(Ok(line)) if line.len() <= 64 * 1024 => line,
         Ok(Ok(_)) => {
             terminate(&mut child);
@@ -462,13 +486,14 @@ fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
         let descriptor: Descriptor = serde_json::from_str(line.trim_end())
             .map_err(|_| UhpError::unavailable("invalid UHP access descriptor"))?;
         validate_descriptor(&descriptor)?;
-        let token = pair(&descriptor)?;
+        let token = pair(&descriptor, stop)?;
         let capabilities = sync_request(
             descriptor.endpoint.port,
             &token,
             "native-web-capabilities",
             "uhp.capabilities",
             json!({}),
+            stop,
         )?;
         let allowed = capabilities
             .pointer("/access/allowed_methods")
@@ -516,7 +541,7 @@ fn validate_descriptor(descriptor: &Descriptor) -> Result<(), UhpError> {
     Ok(())
 }
 
-fn pair(descriptor: &Descriptor) -> Result<String, UhpError> {
+fn pair(descriptor: &Descriptor, stop: &AtomicBool) -> Result<String, UhpError> {
     let mut stream = connect_sync(descriptor.endpoint.port)?;
     writeln!(
         stream,
@@ -525,7 +550,7 @@ fn pair(descriptor: &Descriptor) -> Result<String, UhpError> {
     )
     .map_err(|error| UhpError::unavailable(error.to_string()))?;
     let _ = stream.shutdown(Shutdown::Write);
-    let line = read_sync_line(&mut stream)?;
+    let line = read_sync_line(&mut stream, stop)?;
     let frame: Value = serde_json::from_str(&line)
         .map_err(|_| UhpError::unavailable("invalid UHP pairing response"))?;
     frame
@@ -544,6 +569,7 @@ fn sync_request(
     id: &str,
     method: &str,
     params: Value,
+    stop: &AtomicBool,
 ) -> Result<Value, UhpError> {
     let mut stream = connect_sync(port)?;
     writeln!(
@@ -553,7 +579,7 @@ fn sync_request(
     )
     .map_err(|error| UhpError::unavailable(error.to_string()))?;
     let _ = stream.shutdown(Shutdown::Write);
-    response_result(&read_sync_line(&mut stream)?, id)
+    response_result(&read_sync_line(&mut stream, stop)?, id)
 }
 
 fn connect_sync(port: u16) -> Result<TcpStream, UhpError> {
@@ -561,7 +587,7 @@ fn connect_sync(port: u16) -> Result<TcpStream, UhpError> {
     let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|error| UhpError::unavailable(error.to_string()))?;
     stream
-        .set_read_timeout(Some(RESPONSE_TIMEOUT))
+        .set_read_timeout(Some(STOP_POLL))
         .map_err(|error| UhpError::unavailable(error.to_string()))?;
     stream
         .set_write_timeout(Some(CONNECT_TIMEOUT))
@@ -569,16 +595,27 @@ fn connect_sync(port: u16) -> Result<TcpStream, UhpError> {
     Ok(stream)
 }
 
-fn read_sync_line(stream: &mut TcpStream) -> Result<String, UhpError> {
-    let mut line = String::new();
+fn read_sync_line(stream: &mut TcpStream, stop: &AtomicBool) -> Result<String, UhpError> {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    let mut line = Vec::new();
     let mut reader = BufReader::new(stream).take(MAX_LINE_BYTES as u64 + 1);
-    reader
-        .read_line(&mut line)
-        .map_err(|error| UhpError::unavailable(error.to_string()))?;
-    if line.is_empty() || line.len() > MAX_LINE_BYTES || !line.ends_with('\n') {
+    // Each read gives up after `STOP_POLL` and keeps what already arrived.
+    while let Err(error) = reader.read_until(b'\n', &mut line) {
+        let waiting = matches!(error.kind(), TimedOut | WouldBlock);
+        if !waiting || !keep_waiting(deadline, stop) {
+            return Err(UhpError::unavailable(error.to_string()));
+        }
+    }
+    if line.len() > MAX_LINE_BYTES || !line.ends_with(b"\n") {
         return Err(UhpError::unavailable("invalid bounded UHP response"));
     }
-    Ok(line)
+    String::from_utf8(line).map_err(|_| UhpError::unavailable("invalid UHP response"))
+}
+
+fn keep_waiting(deadline: Instant, stop: &AtomicBool) -> bool {
+    Instant::now() < deadline && !stop.load(Ordering::Relaxed)
 }
 
 fn response_result(line: &str, id: &str) -> Result<Value, UhpError> {
@@ -650,17 +687,13 @@ fn is_token_lost(code: &str, message: &str) -> bool {
 }
 
 /// Stop a helper, letting it revoke its delegated token first: the server
-/// keeps a limited number of them, each for up to 24 hours. Windows has no
-/// signal to ask with, so there the token stays until it expires.
+/// keeps a limited number of them, each for up to 24 hours. Closing its stdin
+/// asks it to stop, on every platform and also when this bridge crashes.
 fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    if matches!(child.try_wait(), Ok(None)) {
-        // SAFETY: the child has not been reaped, so the pid is still its own.
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + HELPER_STOP_GRACE;
-        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    drop(child.stdin.take());
+    let deadline = Instant::now() + HELPER_STOP_GRACE;
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
     let _ = child.wait();
