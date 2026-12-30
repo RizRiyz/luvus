@@ -17,7 +17,7 @@ use crate::event::{Event, EventListener};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
 use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
 use crate::selection::{Selection, SelectionRange, SelectionType};
-use crate::term::cell::{Cell, Flags, LineLength};
+use crate::term::cell::{Cell, Flags, LineLength, IMAGE_PLACEHOLDER};
 use crate::term::color::Colors;
 use crate::vi_mode::{ViModeCursor, ViMotion};
 use crate::vte::ansi::{
@@ -1384,7 +1384,10 @@ impl<T: EventListener> Handler for Term<T> {
             }
         }
 
-        if width == 1 {
+        if c == IMAGE_PLACEHOLDER {
+            self.write_at_cursor(' ');
+            self.grid.cursor_cell().set_image_placeholder();
+        } else if width == 1 {
             self.write_at_cursor(c);
         } else {
             if self.grid.cursor.point.column + 1 >= columns {

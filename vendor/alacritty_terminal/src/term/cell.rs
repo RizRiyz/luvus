@@ -17,6 +17,10 @@ use crate::vte::ansi::{Color, Hyperlink as VteHyperlink, NamedColor};
 /// applications cannot use this as a denial-of-service vector.
 const MAX_ZEROWIDTH_CHARS: usize = 9;
 
+/// Character a program prints where the terminal should draw part of a Kitty
+/// image.
+pub const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -134,6 +138,10 @@ pub struct CellExtra {
     zerowidth: ArrayVec<char, MAX_ZEROWIDTH_CHARS>,
     underline_color: Option<Color>,
     hyperlink: Option<Hyperlink>,
+    /// The cell is an [`IMAGE_PLACEHOLDER`]. Its `zerowidth` characters say
+    /// which part of the image it shows and are not text.
+    #[cfg_attr(feature = "serde", serde(default))]
+    image_placeholder: bool,
 }
 
 impl Hash for CellExtra {
@@ -141,6 +149,7 @@ impl Hash for CellExtra {
         self.zerowidth.hash(state);
         hash_color_option(self.underline_color, state);
         self.hyperlink.hash(state);
+        self.image_placeholder.hash(state);
     }
 }
 
@@ -211,7 +220,28 @@ impl Cell {
     /// Zerowidth characters stored in this cell.
     #[inline]
     pub fn zerowidth(&self) -> Option<&[char]> {
-        self.extra.as_ref().map(|extra| extra.zerowidth.as_slice())
+        self.extra
+            .as_ref()
+            .filter(|extra| !extra.image_placeholder)
+            .map(|extra| extra.zerowidth.as_slice())
+    }
+
+    /// Turn this cell into an image placeholder. Its text stays one space, so
+    /// no reader of the grid sees the placeholder character or its marks.
+    #[inline(never)]
+    pub fn set_image_placeholder(&mut self) {
+        self.c = ' ';
+        let extra = self.extra.get_or_insert(Default::default());
+        Arc::make_mut(extra).image_placeholder = true;
+    }
+
+    /// Combining marks of an image placeholder, or `None` for any other cell.
+    #[inline]
+    pub fn image_placeholder(&self) -> Option<&[char]> {
+        self.extra
+            .as_ref()
+            .filter(|extra| extra.image_placeholder)
+            .map(|extra| extra.zerowidth.as_slice())
     }
 
     /// Write a new zerowidth character to this cell.
@@ -290,7 +320,10 @@ impl GridCell for Cell {
                     | Flags::WIDE_CHAR_SPACER
                     | Flags::LEADING_WIDE_CHAR_SPACER,
             )
-            && self.extra.as_ref().map(|extra| extra.zerowidth.is_empty()) != Some(false)
+            && self
+                .extra
+                .as_ref()
+                .is_none_or(|extra| extra.zerowidth.is_empty() && !extra.image_placeholder)
     }
 
     #[inline]
@@ -331,9 +364,7 @@ impl LineLength for grid::Row<Cell> {
         }
 
         for (index, cell) in self.into_iter().rev().enumerate() {
-            if cell.c != ' '
-                || cell.extra.as_ref().map(|extra| extra.zerowidth.is_empty()) == Some(false)
-            {
+            if cell.c != ' ' || cell.zerowidth().is_some_and(|marks| !marks.is_empty()) {
                 length = Column(self.len() - index);
                 break;
             }
@@ -359,6 +390,29 @@ mod tests {
 
         // Ensure that cell size isn't growing by accident.
         assert!(mem::size_of::<Cell>() <= EXPECTED_CELL_SIZE);
+    }
+
+    #[test]
+    fn image_placeholder_reads_as_a_space_and_keeps_its_marks() {
+        let mut cell = Cell::default();
+        cell.set_image_placeholder();
+        assert_eq!(cell.image_placeholder(), Some(&[][..]));
+        assert!(!cell.is_empty(), "a resize must not trim an image cell");
+
+        cell.push_zerowidth('\u{305}');
+        cell.push_zerowidth('\u{30d}');
+        assert_eq!(cell.c, ' ');
+        assert_eq!(cell.zerowidth(), None);
+        assert_eq!(cell.image_placeholder(), Some(&['\u{305}', '\u{30d}'][..]));
+
+        let mut text = Cell::default();
+        text.push_zerowidth('\u{305}');
+        assert_eq!(text.image_placeholder(), None);
+        assert_eq!(text.zerowidth(), Some(&['\u{305}'][..]));
+
+        let mut row = Row::<Cell>::new(4);
+        row[Column(2)] = cell;
+        assert_eq!(row.line_length(), Column(0), "copied text must not end in image cells");
     }
 
     #[test]

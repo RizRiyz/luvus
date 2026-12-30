@@ -282,23 +282,6 @@ fn pane_image_ids_are_isolated_and_close_deletes_only_that_pane() {
 }
 
 #[test]
-fn placeholder_characters_are_ordinary_single_width_spaces() {
-    assert_eq!(host_cell_symbol("\u{10EEEE}"), " ");
-    assert_eq!(host_cell_symbol("\u{10EEEE}\u{0305}\u{030d}"), " ");
-    assert_eq!(host_cell_symbol("A"), "A");
-    assert_eq!(
-        unicode_width::UnicodeWidthStr::width(host_cell_symbol("\u{10EEEE}")),
-        1
-    );
-
-    let mut plain = Vec::new();
-    let mut swallow = false;
-    emit_plain("A\u{10EEEE}\u{0305}B".as_bytes(), &mut plain, &mut swallow);
-    assert_eq!(plain, b"A B");
-    assert!(!plain.windows(4).any(|bytes| bytes == PLACEHOLDER));
-}
-
-#[test]
 fn direct_placement_parses_without_leaking_the_escape_into_text() {
     let pixels = rgba(1, 1, 7);
     let mut payload = Vec::new();
@@ -508,7 +491,7 @@ fn pane_clip_and_overlay_share_offset_aware_source_boundaries() {
 }
 
 #[test]
-fn feature_query_does_not_advertise_unicode_placeholders() {
+fn feature_query_reports_unicode_placeholders() {
     let mut graphics = PaneGraphics::default();
     let mut plain = Vec::new();
     let actions = graphics.push(b"\x1b_Ga=q,i=31,e=T,U=1,C=1\x1b\\", &mut plain);
@@ -517,7 +500,7 @@ fn feature_query_does_not_advertise_unicode_placeholders() {
             let reply = text(bytes);
             assert!(reply.contains("e=T"), "{reply}");
             assert!(reply.contains("C=1"), "{reply}");
-            assert!(!reply.contains("U=1"), "{reply}");
+            assert!(reply.contains("U=1"), "{reply}");
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -608,7 +591,7 @@ fn ordinary_escapes_do_not_enter_the_graphics_path() {
     assert!(!chunk_needs_graphics_path(text));
     assert!(chunk_needs_graphics_path(b"\x1b_Ga=q"));
     assert!(chunk_needs_graphics_path(b"\x1b[?2026h"));
-    assert!(chunk_needs_graphics_path(b"\xF4\x8E\xBB\xAE"));
+    assert!(!chunk_needs_graphics_path("\u{10EEEE}\u{0305}".as_bytes()));
     assert_eq!(trailing_graphics_prefix(b"ready\x1b"), 1);
     assert_eq!(trailing_graphics_prefix(b"ready\x1b[?20"), 5);
     assert_eq!(trailing_graphics_prefix(b"\x1b_G"), 0);
@@ -879,28 +862,11 @@ fn host_placement_ids_are_retired_and_exhaustion_is_bounded() {
     }
     let mut images = vec![screen(1, visible(0, 0, 0)); 3];
     for (i, p) in images.iter_mut().enumerate() {
-        p.visible.placement_id = i as u32 + 100;
+        p.visible.placement_id = i as u64 + 100;
     }
     frame(&mut cache, &images, &live);
     assert_eq!(cache.host_placements.len(), 2);
     assert_eq!(allocate_host_placement(&mut cache), None);
-}
-
-#[test]
-fn placeholder_utf8_and_marks_split_at_every_byte() {
-    let text = "A\u{10EEEE}\u{0301}B".as_bytes();
-    for split in 1..text.len() {
-        let mut parser = GraphicsParser::default();
-        let mut plain = Vec::new();
-        for bytes in [&text[..split], &text[split..]] {
-            for event in parser.drain(bytes) {
-                if let StreamEvent::Plain(bytes) = event {
-                    plain.extend(bytes);
-                }
-            }
-        }
-        assert_eq!(plain, b"A B", "split {split}");
-    }
 }
 
 #[test]
@@ -920,25 +886,6 @@ fn passive_projection_does_not_change_runtime_cell_size() {
     command.extend_from_slice(b"\x1b\\");
     engine.advance(&command);
     assert_eq!((engine.cursor().x, engine.cursor().y), (2, 1));
-}
-
-#[test]
-fn placeholder_marks_from_the_next_read_do_not_stick() {
-    let mut parser = GraphicsParser::default();
-    let first = parser.drain("\u{10EEEE}".as_bytes());
-    let second = parser.drain("\u{0301}X".as_bytes());
-    let plain = |events: Vec<StreamEvent>| {
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                StreamEvent::Plain(bytes) => Some(bytes),
-                StreamEvent::Command(_) => None,
-            })
-            .flatten()
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(plain(first), b" ");
-    assert_eq!(plain(second), b"X");
 }
 
 #[test]
@@ -1094,13 +1041,15 @@ fn input_bytes(action: crate::terminal::pty::InputAction) -> Vec<u8> {
 }
 
 #[test]
-fn long_placeholder_runs_are_scanned_once() {
-    // Quadratic scanning took minutes for this much output.
-    let row = "\u{10EEEE}\u{0305}\u{030D}".repeat(100_000);
-    let mut parser = GraphicsParser::default();
-    let plain = plain_events(&parser.drain(format!("{row}é").as_bytes()));
-    assert_eq!(plain.len(), 100_000 + "é".len());
-    assert!(plain.ends_with("é".as_bytes()));
+fn text_around_commands_is_passed_through_unchanged() {
+    let text = "日\u{10EEEE}\u{0305}\u{030D}é";
+    let input = format!("{text}\x1b_Ga=d,q=2\x1b\\{text}");
+    for split in 1..input.len() {
+        let mut parser = GraphicsParser::default();
+        let mut plain = plain_events(&parser.drain(&input.as_bytes()[..split]));
+        plain.extend(plain_events(&parser.drain(&input.as_bytes()[split..])));
+        assert_eq!(plain, text.repeat(2).as_bytes(), "split {split}");
+    }
 }
 
 #[test]

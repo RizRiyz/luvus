@@ -434,15 +434,7 @@ pub(super) fn patch_terminal_damage(
                     combined.extend(cell.zero_width.iter());
                     &combined
                 };
-                paint_terminal_cell(
-                    buffer,
-                    content,
-                    row.row,
-                    cell.column,
-                    symbol,
-                    style,
-                    app.config.kitty_graphics,
-                );
+                paint_terminal_cell(buffer, content, row.row, cell.column, symbol, style);
             }
             for hyperlink in &row.hyperlinks {
                 let start = hyperlink.start.min(content.width);
@@ -659,15 +651,7 @@ fn draw_one_pane(
                             .fg(t.accent)
                             .add_modifier(ratatui::style::Modifier::UNDERLINED);
                     }
-                    let width = paint_terminal_cell(
-                        f.buffer_mut(),
-                        content,
-                        row,
-                        col,
-                        sym,
-                        style,
-                        app.config.kitty_graphics,
-                    );
+                    let width = paint_terminal_cell(f.buffer_mut(), content, row, col, sym, style);
                     if (drag && selected) || copied || copy_cursor {
                         // The cell painter includes a wide glyph's spacer in its highlight.
                         if selected_run.y == y
@@ -869,9 +853,6 @@ fn terminal_cell_style(
     style
 }
 
-/// `kitty_graphics` blanks Kitty placeholder cells. With the setting off,
-/// cells are painted exactly as the child wrote them.
-#[allow(clippy::too_many_arguments)]
 /// Graphics are on, but this terminal cannot draw them. Label each image's
 /// reserved area so it does not read as unexplained blank space. The image
 /// stays stored for a terminal that can draw it.
@@ -914,7 +895,6 @@ fn paint_terminal_cell(
     column: u16,
     symbol: &str,
     style: Style,
-    kitty_graphics: bool,
 ) -> u16 {
     if row >= content.height || column >= content.width {
         return 0;
@@ -923,8 +903,6 @@ fn paint_terminal_cell(
     // grapheme cluster, including combining marks and emoji joiners.
     let symbol = if symbol.starts_with(char::is_control) {
         " "
-    } else if kitty_graphics {
-        crate::terminal::kitty_graphics::host_cell_symbol(symbol)
     } else {
         symbol
     };

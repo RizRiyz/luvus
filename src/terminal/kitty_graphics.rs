@@ -1,9 +1,9 @@
 //! Kitty graphics for child panes.
 //!
-//! Placements are anchored to terminal rows and drawn with direct `a=p`
-//! commands. Unicode placeholder cells (`U+10EEEE`) and their combining marks
-//! are never used to position an image and never reach the host grid: a
-//! placeholder becomes one ordinary space so scrolling cannot change text width.
+//! Images reach the host as direct `a=p` commands. A child's direct placement
+//! is anchored to its terminal row. A child's Unicode placeholder (`U+10EEEE`)
+//! is a grid cell that reads as one ordinary space and remembers which part of
+//! the image it shows; neither the character nor its marks reach the host.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -11,7 +11,6 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-const PLACEHOLDER: &[u8] = &[0xF4, 0x8E, 0xBB, 0xAE];
 const MAX_APC_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STORED_IMAGES: usize = 32;
@@ -131,6 +130,10 @@ impl KittyPipeline {
         self.0.load(Ordering::Acquire)
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.generation() & 1 != 0
+    }
+
     pub(crate) fn set(&self, enabled: bool) {
         // Only the app event loop writes the shared setting.
         let previous = self.0.load(Ordering::Relaxed);
@@ -154,8 +157,8 @@ pub(crate) fn set_kitty_pipeline(enabled: bool) {
     current_kitty_pipeline().set(enabled);
 }
 
-/// One scan. The slow path is only for a Kitty command, a synchronized-output
-/// marker, or the Kitty placeholder's UTF-8 lead byte.
+/// One scan. The slow path is only for a Kitty command or a synchronized-output
+/// marker.
 pub(crate) fn chunk_needs_graphics_path(bytes: &[u8]) -> bool {
     let mut index = 0;
     while index < bytes.len() {
@@ -164,8 +167,6 @@ pub(crate) fn chunk_needs_graphics_path(bytes: &[u8]) -> bool {
             if rest.starts_with(b"_G") || rest.starts_with(b"[?2026") {
                 return true;
             }
-        } else if bytes[index] == 0xF4 {
-            return true;
         }
         index += 1;
     }
@@ -195,19 +196,12 @@ pub(crate) fn cell_size_query_required(graphics_ok: bool, ioctl: Option<(u16, u1
     graphics_ok && ioctl.is_none() && !cfg!(windows)
 }
 
-/// Replace a Kitty Unicode placeholder cluster with one width-1 space.
-pub(crate) fn host_cell_symbol(symbol: &str) -> &str {
-    if symbol.chars().any(|ch| ch == '\u{10EEEE}') {
-        " "
-    } else {
-        symbol
-    }
-}
-
 mod parser;
-#[cfg(test)]
-use parser::emit_plain;
 pub(crate) use parser::{GraphicsParser, ParsedCommand, StreamEvent};
+
+mod placeholder;
+use placeholder::VirtualPlacement;
+pub(crate) use placeholder::{PlaceholderCell, PlaceholderScan};
 
 #[derive(Debug, Clone)]
 struct Keys {
@@ -347,7 +341,8 @@ struct PendingTransfer {
 #[derive(Debug, Clone)]
 pub(crate) struct VisiblePlacement {
     pub image_id: u32,
-    pub placement_id: u32,
+    /// Wider than a child id, so placeholder rectangles never share one.
+    pub placement_id: u64,
     pub z: i32,
     pub viewport_col: i32,
     pub viewport_row: i32,
@@ -406,6 +401,8 @@ pub(crate) struct PaneGraphics {
     images: HashMap<u32, ImageRecord>,
     image_order: Vec<u32>,
     placements: Vec<Placement>,
+    /// Prototypes for Unicode placeholder cells, oldest first.
+    virtual_placements: Vec<VirtualPlacement>,
     next_anchor: u64,
     next_image_id: u32,
     next_local_placement: u32,
@@ -426,6 +423,7 @@ impl Default for PaneGraphics {
             images: HashMap::new(),
             image_order: Vec::new(),
             placements: Vec::new(),
+            virtual_placements: Vec::new(),
             next_anchor: 0,
             next_image_id: 0,
             next_local_placement: 0,
@@ -438,8 +436,22 @@ impl Default for PaneGraphics {
 }
 
 impl PaneGraphics {
+    /// Whether any image may be on screen, by either method.
     pub(crate) fn has_placements(&self) -> bool {
+        self.has_direct_placements() || self.has_virtual_placements()
+    }
+
+    pub(crate) fn has_direct_placements(&self) -> bool {
         !self.placements.is_empty()
+    }
+
+    pub(crate) fn has_virtual_placements(&self) -> bool {
+        !self.virtual_placements.is_empty()
+    }
+
+    fn image_is_placed(&self, id: u32) -> bool {
+        self.placements.iter().any(|p| p.image_id == id)
+            || self.virtual_placements.iter().any(|p| p.image_id == id)
     }
 
     pub(crate) fn take_gc(&mut self) -> bool {
@@ -547,11 +559,7 @@ impl PaneGraphics {
         self.placements = keep;
         if free_image {
             for image_id in removed {
-                if !self
-                    .placements
-                    .iter()
-                    .any(|placement| placement.image_id == image_id)
-                {
+                if !self.image_is_placed(image_id) {
                     self.remove_image(image_id);
                 }
             }
@@ -559,10 +567,10 @@ impl PaneGraphics {
     }
 
     /// Delete only placements intersecting the live screen, not scrollback.
-    pub(crate) fn delete_visible(&mut self, visible_ids: &HashSet<(u32, u32)>, free_image: bool) {
+    pub(crate) fn delete_visible(&mut self, visible_ids: &HashSet<(u32, u64)>, free_image: bool) {
         let mut removed = HashSet::new();
         self.placements.retain(|p| {
-            let hit = visible_ids.contains(&(p.image_id, p.local_placement_id));
+            let hit = visible_ids.contains(&(p.image_id, u64::from(p.local_placement_id)));
             if hit {
                 removed.insert(p.image_id);
             }
@@ -570,7 +578,7 @@ impl PaneGraphics {
         });
         if free_image {
             for id in removed {
-                if !self.placements.iter().any(|p| p.image_id == id) {
+                if !self.image_is_placed(id) {
                     self.remove_image(id);
                 }
             }
@@ -740,6 +748,11 @@ impl PaneGraphics {
                 !(existing.image_id == placement.image_id
                     && existing.child_placement_id == placement.child_placement_id)
             });
+            // One placement ID names one placement, whichever kind it is.
+            self.virtual_placements.retain(|existing| {
+                existing.image_id != placement.image_id
+                    || existing.placement_id != placement.child_placement_id
+            });
         }
         self.placements.push(Placement {
             anchor,
@@ -798,7 +811,7 @@ impl PaneGraphics {
                 .max(1);
             visible.push(VisiblePlacement {
                 image_id: placement.image_id,
-                placement_id: placement.local_placement_id,
+                placement_id: u64::from(placement.local_placement_id),
                 z: placement.z,
                 viewport_col: i32::from(placement.column),
                 viewport_row: *line,
@@ -823,6 +836,55 @@ impl PaneGraphics {
             });
         }
         visible
+    }
+
+    /// Images shown by the placeholder cells of the visible rows.
+    pub(crate) fn visible_placeholders(
+        &self,
+        scan: PlaceholderScan,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        scroll_offset: u32,
+    ) -> Vec<VisiblePlacement> {
+        let mut shown = HashMap::<u32, u32>::new();
+        scan.finish()
+            .into_iter()
+            .filter_map(|block| {
+                let image = self.images.get(&block.image_id)?;
+                let placement = self.virtual_placements.iter().find(|placement| {
+                    placement.image_id == block.image_id
+                        && (block.placement_id == 0 || placement.placement_id == block.placement_id)
+                })?;
+                let nth = shown.entry(block.image_id).or_default();
+                let visible = placeholder::visible_block(
+                    block,
+                    *nth,
+                    placement,
+                    image,
+                    (cell_width_px, cell_height_px),
+                    scroll_offset,
+                )?;
+                *nth += 1;
+                Some(visible)
+            })
+            .collect()
+    }
+
+    fn record_virtual(&mut self, placement: VirtualPlacement) {
+        self.virtual_placements.retain(|existing| {
+            existing.image_id != placement.image_id
+                || existing.placement_id != placement.placement_id
+        });
+        if placement.placement_id != 0 {
+            self.placements.retain(|existing| {
+                existing.image_id != placement.image_id
+                    || existing.child_placement_id != placement.placement_id
+            });
+        }
+        if self.virtual_placements.len() == MAX_PLACEMENTS {
+            self.virtual_placements.remove(0);
+        }
+        self.virtual_placements.push(placement);
     }
 
     fn command(&mut self, command: ParsedCommand) -> Vec<GraphicsAction> {
@@ -934,6 +996,16 @@ impl PaneGraphics {
         if keys.columns > MAX_PLACEMENT_CELLS || keys.rows > MAX_PLACEMENT_CELLS {
             return error_action(&keys, "EINVAL").into_iter().collect();
         }
+        if keys.unicode_placeholder {
+            self.record_virtual(VirtualPlacement {
+                image_id,
+                placement_id: keys.placement_id,
+                columns: keys.columns,
+                rows: keys.rows,
+                z: keys.z,
+            });
+            return reply.map(GraphicsAction::Reply).into_iter().collect();
+        }
         let local_placement_id = self.allocate_local_placement(keys.placement_id);
         let placement = NewPlacement {
             image_id,
@@ -948,7 +1020,7 @@ impl PaneGraphics {
             source_height: keys.source_height,
             x_offset: keys.x_offset,
             y_offset: keys.y_offset,
-            move_cursor: keys.cursor_policy != 1 && !keys.unicode_placeholder,
+            move_cursor: keys.cursor_policy != 1,
         };
         let mut actions = Vec::new();
         if let Some(bytes) = reply {
@@ -983,6 +1055,9 @@ impl PaneGraphics {
             if keys.cursor_policy == 1 {
                 body.push_str(",C=1");
             }
+            if keys.unicode_placeholder {
+                body.push_str(",U=1");
+            }
         }
         GraphicsAction::Reply(format!("\x1b_G{body};OK\x1b\\").into_bytes())
     }
@@ -997,16 +1072,19 @@ impl PaneGraphics {
             }
             Some('i') => {
                 if let Some(id) = keys.image_id {
-                    self.placements.retain(|placement| {
-                        placement.image_id != id
-                            || (keys.placement_id != 0
-                                && placement.child_placement_id != keys.placement_id)
-                    });
+                    let keep = |image_id: u32, placement_id: u32| {
+                        image_id != id
+                            || (keys.placement_id != 0 && placement_id != keys.placement_id)
+                    };
+                    self.placements
+                        .retain(|p| keep(p.image_id, p.child_placement_id));
+                    self.virtual_placements
+                        .retain(|p| keep(p.image_id, p.placement_id));
                 }
             }
             Some('I') => {
                 if let Some(id) = keys.image_id {
-                    self.placements.retain(|placement| placement.image_id != id);
+                    self.remove_placements(id);
                     self.remove_image(id);
                 }
             }
@@ -1060,7 +1138,7 @@ impl PaneGraphics {
             self.image_order.push(id);
         } else {
             // Retransmission replaces storage, not every old placement's pixels.
-            self.placements.retain(|placement| placement.image_id != id);
+            self.remove_placements(id);
         }
         self.enforce_budget();
         true
@@ -1073,6 +1151,11 @@ impl PaneGraphics {
                 return self.next_image_id;
             }
         }
+    }
+
+    fn remove_placements(&mut self, image_id: u32) {
+        self.placements.retain(|p| p.image_id != image_id);
+        self.virtual_placements.retain(|p| p.image_id != image_id);
     }
 
     fn remove_image(&mut self, id: u32) {
@@ -1090,8 +1173,7 @@ impl PaneGraphics {
                 total = total.saturating_sub(image.data.len());
             }
             self.image_order.remove(0);
-            self.placements
-                .retain(|placement| placement.image_id != oldest);
+            self.remove_placements(oldest);
         }
     }
 }
@@ -1322,7 +1404,7 @@ pub(crate) struct SourceKey {
 struct HostPlacementKey {
     pane_id: u32,
     image_id: u32,
-    placement_id: u32,
+    placement_id: u64,
     piece: Option<ratatui::layout::Rect>,
 }
 

@@ -47,6 +47,9 @@ const _: () = assert!(
         > super::pi::DESCRIPTOR.identity.overlap_priority
 );
 
+/// Variables that let an agent draw images in a pane that supports them.
+pub(crate) const TERMINAL_IMAGE_ENV: &[(&str, &str)] = &[super::claude::TERMINAL_IMAGE_ENV];
+
 pub(crate) fn descriptors() -> &'static [&'static AgentDescriptor] {
     BUILTINS
 }
