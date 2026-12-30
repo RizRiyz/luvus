@@ -243,10 +243,19 @@ impl App {
             let tab_given = tab.is_some() || p.get("tab").is_some_and(|value| !value.is_null());
             let destinations =
                 usize::from(new_tab) + usize::from(tab_given) + usize::from(target_pane.is_some());
-            if destinations != 1 {
+            let workspace = self.optional_socket_workspace(p)?;
+            if workspace.is_some() && target_pane.is_some() {
                 return Err((
                     "invalid_request".to_string(),
-                    "pass exactly one destination: tab (1-based), new_tab=true, or target_pane"
+                    "target_pane already names its workspace; omit workspace and workspace_id"
+                        .to_string(),
+                ));
+            }
+            // A workspace alone means a new tab there.
+            if destinations != 1 && !(destinations == 0 && workspace.is_some()) {
+                return Err((
+                    "invalid_request".to_string(),
+                    "pass exactly one destination: tab (1-based), new_tab=true, target_pane, or workspace"
                         .to_string(),
                 ));
             }
@@ -270,6 +279,16 @@ impl App {
                     }
                 };
                 MoveTarget::NextTo { pane: anchor, axis }
+            } else if let Some(index) = workspace {
+                let id = self
+                    .workspaces
+                    .get(index)
+                    .map(|workspace| workspace.id.clone())
+                    .ok_or_else(|| workspace_update_error(index, WorkspaceUpdateError::NotFound))?;
+                let tab = tab_given
+                    .then(|| required_one_based_param(p, "tab"))
+                    .transpose()?;
+                MoveTarget::Workspace { id, tab }
             } else if new_tab {
                 MoveTarget::NewTab
             } else {

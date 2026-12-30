@@ -1521,15 +1521,15 @@ static HELP: &[Translation] = &[
         "패널에 포커스 (해당 작업 공간/탭으로 이동)"
     ),
     tr!(
-        "move a pane within its workspace",
-        "mover un panel dentro de su espacio de trabajo",
-        "mover um painel dentro do espaço de trabalho",
-        "déplacer un volet dans son espace de travail",
-        "Bereich innerhalb seines Arbeitsbereichs verschieben",
-        "pindahkan panel di dalam ruang kerjanya",
-        "在其工作区内移动窗格",
-        "ワークスペース内でペインを移動",
-        "작업 공간 내에서 패널 이동"
+        "move a pane to another tab, pane, or workspace",
+        "mover un panel a otra pestaña, panel o espacio de trabajo",
+        "mover um painel para outra aba, painel ou espaço de trabalho",
+        "déplacer un volet vers un autre onglet, volet ou espace de travail",
+        "Bereich in einen anderen Tab, Bereich oder Arbeitsbereich verschieben",
+        "pindahkan panel ke tab, panel, atau ruang kerja lain",
+        "将窗格移到其他标签页、窗格或工作区",
+        "ペインを別のタブ、ペイン、ワークスペースへ移動",
+        "패널을 다른 탭, 패널 또는 작업 공간으로 이동"
     ),
     tr!(
         "run a command in a pane",
@@ -2978,6 +2978,61 @@ static TEXT: &[Translation] = &[
         "다른 기기를 위한 자리가 없습니다. 모두 연결되어 있습니다. Devices에서 브라우저를 잊거나 모든 탭을 닫거나 --max-devices를 늘려 다시 시작하세요."
     ),
     tr!(
+        "--workspace needs a 0-based workspace number",
+        "--workspace requiere un número de espacio de trabajo que empieza en 0",
+        "--workspace requer um número de espaço de trabalho a partir de 0",
+        "--workspace exige un numéro d'espace de travail à partir de 0",
+        "--workspace erfordert eine Arbeitsbereichsnummer ab 0",
+        "--workspace memerlukan nomor ruang kerja yang dimulai dari 0",
+        "--workspace 需要一个从 0 开始的工作区编号",
+        "--workspace には 0 から始まるワークスペース番号が必要です",
+        "--workspace에는 0부터 시작하는 작업 공간 번호가 필요합니다"
+    ),
+    tr!(
+        "--workspace-id needs a workspace id",
+        "--workspace-id requiere un id de espacio de trabajo",
+        "--workspace-id requer um id de espaço de trabalho",
+        "--workspace-id exige un id d'espace de travail",
+        "--workspace-id erfordert eine Arbeitsbereichs-ID",
+        "--workspace-id memerlukan id ruang kerja",
+        "--workspace-id 需要一个工作区 ID",
+        "--workspace-id にはワークスペース ID が必要です",
+        "--workspace-id에는 작업 공간 ID가 필요합니다"
+    ),
+    tr!(
+        "pass only one --workspace or --workspace-id",
+        "indica solo un --workspace o --workspace-id",
+        "informe apenas um --workspace ou --workspace-id",
+        "indiquez un seul --workspace ou --workspace-id",
+        "nur ein --workspace oder --workspace-id angeben",
+        "berikan hanya satu --workspace atau --workspace-id",
+        "只能指定一个 --workspace 或 --workspace-id",
+        "--workspace または --workspace-id は 1 つだけ指定してください",
+        "--workspace 또는 --workspace-id를 하나만 지정하세요"
+    ),
+    tr!(
+        "--beside and --below already name a workspace; omit --workspace or --workspace-id",
+        "--beside y --below ya indican un espacio de trabajo; omite --workspace o --workspace-id",
+        "--beside e --below já indicam um espaço de trabalho; omita --workspace ou --workspace-id",
+        "--beside et --below désignent déjà un espace de travail ; omettez --workspace ou --workspace-id",
+        "--beside und --below legen den Arbeitsbereich bereits fest; --workspace oder --workspace-id weglassen",
+        "--beside dan --below sudah menentukan ruang kerja; hapus --workspace atau --workspace-id",
+        "--beside 和 --below 已确定工作区；请省略 --workspace 或 --workspace-id",
+        "--beside と --below でワークスペースは決まるため、--workspace または --workspace-id は省略してください",
+        "--beside와 --below가 이미 작업 공간을 지정하므로 --workspace 또는 --workspace-id는 생략하세요"
+    ),
+    tr!(
+        "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>, or --workspace-id <id>",
+        "indica exactamente un destino: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i> o --workspace-id <id>",
+        "informe exatamente um destino: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i> ou --workspace-id <id>",
+        "indiquez exactement une destination : --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i> ou --workspace-id <id>",
+        "genau ein Ziel angeben: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i> oder --workspace-id <id>",
+        "berikan tepat satu tujuan: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>, atau --workspace-id <id>",
+        "必须且只能指定一个目标：--tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i> 或 --workspace-id <id>",
+        "移動先を 1 つだけ指定してください: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>、--workspace-id <id>",
+        "대상을 정확히 하나만 지정하세요: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i> 또는 --workspace-id <id>"
+    ),
+    tr!(
         "--cwd may be passed only once",
         "--cwd solo puede especificarse una vez",
         "--cwd só pode ser especificado uma vez",
@@ -3447,6 +3502,27 @@ mod tests {
             assert!(translated.contains("luvus pane split [<id>] [--cwd <path>]"));
             if language != Language::En {
                 assert_ne!(translated, usage, "{code} kept the English usage label");
+            }
+        }
+    }
+
+    #[test]
+    fn pane_move_workspace_diagnostics_are_localized() {
+        for source in [
+            "--workspace needs a 0-based workspace number",
+            "--workspace-id needs a workspace id",
+            "pass only one --workspace or --workspace-id",
+            "--beside and --below already name a workspace; omit --workspace or --workspace-id",
+            "pass exactly one destination: --tab <n>, --new-tab, --beside <pane>, --below <pane>, --workspace <i>, or --workspace-id <id>",
+        ] {
+            for code in crate::i18n::LANGS {
+                let language = Language::from_code(code);
+                let translated = diagnostic(source, language);
+                assert_eq!(translated, text(source, language), "{code}");
+                assert!(translated.contains("--workspace"), "{code}: {translated}");
+                if language != Language::En {
+                    assert_ne!(translated, source, "{code} kept the English diagnostic");
+                }
             }
         }
     }

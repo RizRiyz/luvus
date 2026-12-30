@@ -117,6 +117,10 @@ boundaries are:
   catalogs, and explicit remote setup/provisioning.
 - `src/ipc/api.rs` and `src/ipc/transport.rs`: bounded local API handling plus
   Unix-socket and Windows-named-pipe transport.
+- `src/app/mod.rs`: `App` state, startup, and restore. Each `App` topic keeps
+  its methods and types in its own file beside it, such as `worktrees.rs`,
+  `panes.rs`, `tabs.rs`, `sidebar.rs`, `close.rs`, and the `*_menu.rs` files.
+  Add behavior to the matching topic file rather than to `mod.rs`.
 - `src/ui/`: Ratatui rendering, panes, sidebars, docks, tab bar, settings,
   Git/files/diff, document previews, Mission Control, session overlays, and
   hit-test geometry.
@@ -450,6 +454,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
 ```
+
+Keep unit tests out of large source files. A file declares
+`#[cfg(test)] mod tests;` and its tests live beside it, for example
+`src/detect/tests.rs` for `src/detect.rs`. Split a test module that grows past a
+few thousand lines into topic files the way `src/app/tests/` is split.
 
 Run formatting after Rust edits. Before final handoff, run focused regression
 tests plus the broad checks proportionate to risk. Platform, PTY, IPC, rendering,

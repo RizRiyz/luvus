@@ -299,6 +299,62 @@ impl AutomationState {
         Ok(result)
     }
 
+    /// Follow a pane the user moved to another workspace. Only targets in `from`
+    /// bound to this exact terminal or native `conversation` change, with their
+    /// unfinished runs. Returns
+    /// the definitions that changed, or `None` when nothing did: an edited
+    /// definition can leave a pending run behind that still names this pane.
+    pub(crate) fn move_active_target(
+        &mut self,
+        pane: u32,
+        terminal: Option<&str>,
+        conversation: Option<&DurableAgentIdentity>,
+        from: &str,
+        to: &str,
+        now: u64,
+    ) -> Option<Vec<Automation>> {
+        let follow = |target: &mut AutomationTarget, task: &mut TaskTemplate| {
+            let AutomationTarget::ActiveAgent {
+                pane_id,
+                terminal_id,
+                durable,
+                ..
+            } = target
+            else {
+                return false;
+            };
+            let routed = *pane_id == pane && terminal == Some(terminal_id.as_str());
+            let owned = conversation.is_some() && durable.as_ref() == conversation;
+            if task.workspace_id != from || !(routed || owned) {
+                return false;
+            }
+            task.workspace_id = to.to_string();
+            if let Some(identity) = durable {
+                identity.workspace_id = to.to_string();
+            }
+            true
+        };
+        let mut run_moved = false;
+        for run in self
+            .runs
+            .iter_mut()
+            .filter(|run| matches!(run.status, RunStatus::Pending | RunStatus::Starting))
+        {
+            run_moved |= follow(&mut run.target, &mut run.task);
+        }
+        let definitions = self
+            .automations
+            .iter_mut()
+            .filter_map(|automation| {
+                follow(&mut automation.target, &mut automation.task).then(|| {
+                    automation.updated_at = now;
+                    automation.clone()
+                })
+            })
+            .collect::<Vec<_>>();
+        (run_moved || !definitions.is_empty()).then_some(definitions)
+    }
+
     pub(crate) fn replace_active_target(
         &mut self,
         id: &str,

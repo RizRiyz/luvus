@@ -9,7 +9,8 @@ homebrew-bohay/
 homebrew-luvus/
 .claude/
 .agents/skills/
-tests/
+/tests/
+.DS_Store
 
 # Local-only maintainer identity map (contains email; not for GitHub).
 .mailmap

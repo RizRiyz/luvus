@@ -160,6 +160,26 @@ pub enum AutomationTarget {
 }
 
 impl AutomationTarget {
+    /// Whether both address the same terminal and native conversation. Their
+    /// workspace may differ, because moving the pane updates it in place.
+    pub fn same_agent(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        if let (
+            Self::ActiveAgent {
+                durable: Some(ours),
+                ..
+            },
+            Self::ActiveAgent {
+                durable: Some(theirs),
+                ..
+            },
+        ) = (self, &mut other)
+        {
+            theirs.workspace_id.clone_from(&ours.workspace_id);
+        }
+        *self == other
+    }
+
     pub fn is_durable_active_agent(&self) -> bool {
         matches!(
             self,
