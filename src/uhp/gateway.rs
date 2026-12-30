@@ -297,9 +297,54 @@ fn shutdown_connections(shared: &Shared) {
     }
 }
 
+/// Read one frame, which must arrive in full within [`INITIAL_FRAME_TIMEOUT`].
 fn read_frame(reader: &mut BufReader<TcpStream>) -> Result<Value> {
-    let frame = crate::ipc::api::read_request_frame(reader).context("invalid UHP-access frame")?;
+    let mut reader = Deadline {
+        reader,
+        deadline: Instant::now() + INITIAL_FRAME_TIMEOUT,
+    };
+    let frame =
+        crate::ipc::api::read_request_frame(&mut reader).context("invalid UHP-access frame")?;
     serde_json::from_str(&frame).context("invalid UHP-access JSON")
+}
+
+/// Reads through `reader` until `deadline`, however slowly the peer sends. A
+/// read timeout alone restarts with every byte, so one byte every few seconds
+/// could hold a connection slot for as long as the sender liked.
+struct Deadline<'a> {
+    reader: &'a mut BufReader<TcpStream>,
+    deadline: Instant,
+}
+
+impl Deadline<'_> {
+    fn arm(&self) -> io::Result<()> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "UHP-access frame took too long",
+            ));
+        }
+        self.reader.get_ref().set_read_timeout(Some(remaining))
+    }
+}
+
+impl io::Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.reader.read(buf)
+    }
+}
+
+impl io::BufRead for Deadline<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.arm()?;
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.reader.consume(amount);
+    }
 }
 
 fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
@@ -314,6 +359,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
         stream.flush()?;
         value = read_frame(&mut reader)?;
     }
+    // `read_frame` shortened the timeout toward its deadline.
+    stream.set_read_timeout(Some(INITIAL_FRAME_TIMEOUT))?;
     if shared.cancelled.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "UHP access stopped").into());
     }
@@ -323,6 +370,18 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
     }
 
     let id = value.get("id").cloned().unwrap_or(Value::Null);
+    let Some(auth) = value.get("auth").and_then(Value::as_str) else {
+        write_gateway_error(stream, id, "forbidden")?;
+        return Ok(());
+    };
+    if authority_expired(shared)
+        || !constant_time_eq(shared.client_token.as_bytes(), auth.as_bytes())
+    {
+        write_gateway_error(stream, id, "forbidden")?;
+        return Ok(());
+    }
+    // Only the paired client's requests count, so junk from another local
+    // process cannot use up the client's budget.
     if !shared
         .rate
         .lock()
@@ -340,14 +399,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
         write_gateway_error(stream, id, "invalid_request")?;
         return Ok(());
     };
-    let Some(auth) = value.get("auth").and_then(Value::as_str) else {
-        write_gateway_error(stream, id, "forbidden")?;
-        return Ok(());
-    };
-    if authority_expired(shared)
-        || !constant_time_eq(shared.client_token.as_bytes(), auth.as_bytes())
-        || !allowed_method_with_machines(shared.mode, &method, shared.machine_access)
-    {
+    if !allowed_method_with_machines(shared.mode, &method, shared.machine_access) {
         write_gateway_error(stream, id, "forbidden")?;
         return Ok(());
     }
@@ -587,8 +639,9 @@ fn allowed_method_with_machines(mode: AccessMode, method: &str, machines: bool) 
     if machines && crate::machine::api::allowed(method, mode == AccessMode::Control) {
         return true;
     }
-    let safe_read =
-        crate::api::capabilities::is_read_only(method) && !method.starts_with("uhp.token.");
+    let safe_read = crate::api::capabilities::is_read_only(method)
+        && !method.starts_with("uhp.token.")
+        && !crate::api::capabilities::reveals_secrets(method);
     safe_read
         || (mode == AccessMode::Control
             && matches!(
@@ -1154,11 +1207,49 @@ mod tests {
     use std::io::{BufReader, Write};
 
     #[test]
+    fn a_frame_sent_one_byte_at_a_time_still_meets_its_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            // Each byte arrives well inside any per-read timeout.
+            for byte in b"{\"type\":\"pair\"".iter().cycle().take(80) {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let started = Instant::now();
+        let mut deadline = Deadline {
+            reader: &mut reader,
+            deadline: started + Duration::from_millis(300),
+        };
+
+        let result = crate::ipc::api::read_request_frame(&mut deadline);
+
+        assert!(result.is_err());
+        // Long before the sender stops after two seconds.
+        assert!(started.elapsed() < Duration::from_millis(900));
+        drop(reader);
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn access_allowlist_separates_observation_from_control() {
         assert!(allowed_method(AccessMode::ReadOnly, "uhp.capabilities"));
         assert!(allowed_method(AccessMode::ReadOnly, "session.snapshot"));
         assert!(allowed_method(AccessMode::ReadOnly, "events.subscribe"));
         assert!(!allowed_method(AccessMode::ReadOnly, "workspace.focus"));
+        assert!(allowed_method(AccessMode::ReadOnly, "module.settings.list"));
+        for mode in [AccessMode::ReadOnly, AccessMode::Control] {
+            assert!(
+                !allowed_method(mode, "module.settings.get"),
+                "secret module settings never leave through access"
+            );
+        }
         assert!(allowed_method(AccessMode::Control, "workspace.focus"));
         assert!(allowed_method(AccessMode::Control, "tab.focus"));
         assert!(allowed_method(AccessMode::Control, "pane.focus"));
@@ -1405,7 +1496,8 @@ mod tests {
 
         for (secret, nonce) in [(None, nonce), (Some(secret), "short")] {
             let (refused, paired) = ask(secret, nonce);
-            assert_eq!(refused["error"]["code"], "invalid_request");
+            // An unanswered challenge is an ordinary frame without a token.
+            assert_eq!(refused["error"]["code"], "forbidden");
             assert!(paired.is_none());
         }
     }

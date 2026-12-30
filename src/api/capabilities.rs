@@ -288,6 +288,15 @@ const READ_ONLY_METHODS: &[&str] = &[
     "terminal.backend.events.subscribe",
 ];
 
+/// Read-only methods whose answer can include a secret. A token's `read` scope
+/// does not cover them, so a read-only bridge or delegated harness cannot use
+/// them; they need their own scope. `module.settings.get` returns the exact
+/// value of a setting its module marks secret, while `module.settings.list`
+/// reports only whether such a setting is set.
+pub fn reveals_secrets(method: &str) -> bool {
+    method == "module.settings.get"
+}
+
 pub fn is_read_only(method: &str) -> bool {
     READ_ONLY_METHODS.contains(&method)
 }

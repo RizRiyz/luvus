@@ -1,15 +1,20 @@
+import { stripDirectionControls } from "@luvus/uhp-client";
 import { parseAnsi, type AnsiRun } from "./ansi.js";
 import { element } from "./dom.js";
 
 export type TerminalPart = ({ kind: "text" } & AnsiRun) | { kind: "cursor" };
 
-/** Cursor offsets count Unicode characters, not UTF-16 units or ANSI bytes. */
+/**
+ * Cursor offsets count Unicode characters, not UTF-16 units or ANSI bytes.
+ * They also count direction controls, which are dropped from what is drawn.
+ */
 export function terminalFrameParts(text: string, cursorOffset?: number, cursorPadding = 0): TerminalPart[] {
   const parts: TerminalPart[] = [];
   let remaining = cursorOffset;
   let placed = false;
   const append = (text: string, style?: AnsiRun["style"]) => {
-    if (text) parts.push({ kind: "text", text, ...(style ? { style } : {}) });
+    const shown = stripDirectionControls(text);
+    if (shown) parts.push({ kind: "text", text: shown, ...(style ? { style } : {}) });
   };
   for (const run of parseAnsi(text)) {
     const characters = Array.from(run.text);

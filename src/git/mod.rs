@@ -8,6 +8,7 @@
 //! async fetch. PRs/issues (GIT-2), actions (GIT-3), and the flow renderer +
 //! integrations (GIT-4) build on these pieces.
 
+pub(crate) mod command;
 pub mod github;
 pub mod local;
 pub mod model;

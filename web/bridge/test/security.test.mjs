@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BrowserAuthority } from "../dist/auth.js";
-import { loadConfig, originAllowed } from "../dist/config.js";
+import { hostAllowed, loadConfig, originAllowed } from "../dist/config.js";
 
 test("browser pairing gives each allowed device an independent reusable ticket", () => {
   const authority = new BrowserAuthority(600, 2);
@@ -71,4 +71,16 @@ test("device limits and public pairing URLs are bounded configuration", () => {
   assert.throws(() => loadConfig({ LUVUS_WEB_PUBLIC_URL: "http://phone.example" }), /HTTPS URL/);
   assert.throws(() => loadConfig({ LUVUS_WEB_PUBLIC_URL: "https://user:secret@phone.example" }), /without credentials/);
   assert.throws(() => loadConfig({ LUVUS_WEB_PUBLIC_URL: "https://phone.example/luvus" }), /must not include a path prefix/);
+});
+
+test("only loopback and configured host names are answered", () => {
+  const config = { origins: new Set(["https://tunnel.example"]), publicUrl: "https://phone.example" };
+  assert.equal(hostAllowed("127.0.0.1:4174", 4174, config), true);
+  assert.equal(hostAllowed("LOCALHOST:4174", 4174, config), true);
+  assert.equal(hostAllowed("tunnel.example", 4174, config), true);
+  assert.equal(hostAllowed("tunnel.example:443", 4174, config), true);
+  assert.equal(hostAllowed("phone.example", 4174, config), true);
+  assert.equal(hostAllowed("rebound.attacker.example:4174", 4174, config), false);
+  assert.equal(hostAllowed("127.0.0.1:9999", 4174, config), false);
+  assert.equal(hostAllowed(undefined, 4174, config), false);
 });

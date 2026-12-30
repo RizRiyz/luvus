@@ -18,9 +18,10 @@ verifies that a connected server process belongs to the current Windows user.
 
 - **Panes** run what you type, and luvus adds nothing.
 - **Modules**: installing shows every declared command and requires your
-  confirmation before anything executes. Builds run with a scrubbed
-  environment, manifests can't change silently post-install, and uninstall only
-  deletes luvus-managed paths.
+  confirmation before anything executes. Builds don't inherit Luvus's control
+  variables (`LUVUS_*`). That is not isolation: like any command, a build runs
+  as you and can reach your sessions. Manifests can't change silently
+  post-install, and uninstall only deletes luvus-managed paths.
 - **Themes** are data-only TOML: schema 1 accepts bounded metadata and explicit
   semantic colors, never scripts, CSS, commands, keybindings, or paths. Remote
   installs require HTTPS, are capped at 64 KiB, validate before atomic storage,
@@ -36,6 +37,12 @@ verifies that a connected server process belongs to the current Windows user.
   diff drivers, text conversion, color, and submodule recursion, and strips
   terminal controls from displayed code. It has no staging, discard, commit,
   push, or GitHub-publishing action.
+- **Background Git checks** (DIFF, FILES, search, and the git tab) never start a
+  program named by repository config: no file monitor and no signature
+  program. With Git 2.38 or later they also refuse a bare repository committed
+  inside a cloned project. Git still trusts the `.git/config` of a repository
+  you open, so treat a downloaded project that ships its own `.git` folder like
+  any script you run.
 - **Orchestration workers** start only on your explicit action. Worktree mode is
   isolated and merges in a dedicated integration worktree. Workspace mode is
   explicitly labeled as a shared checkout and has no merge action.

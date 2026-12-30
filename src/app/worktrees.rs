@@ -1212,7 +1212,8 @@ pub(super) fn linked_worktree_branch(
     repo: &std::path::Path,
     path: &std::path::Path,
 ) -> Result<Option<String>, String> {
-    let worktrees = crate::git::local::worktrees(repo)?;
+    // `repo` is the main entry of the worktree list, possibly a bare repository.
+    let worktrees = crate::git::local::repo_worktrees(repo)?;
     let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     worktrees
         .iter()

@@ -18,6 +18,15 @@ test("terminal cursor offsets count Unicode characters across ANSI runs", () => 
   assert.equal(parts[0].style.color, "#9ed68a");
 });
 
+test("direction controls are not drawn but still count toward the cursor", () => {
+  const parts = terminalFrameParts("a\u202Eb", 3);
+  assert.equal(plain(parts), "ab");
+  assert.equal(beforeCursor(parts), "ab");
+  const twoLines = terminalFrameParts("a\u202Eb\nnext", 3);
+  assert.equal(beforeCursor(twoLines), "ab", "the caret stays on the first line");
+  assert.equal(plain(twoLines), "ab\nnext");
+});
+
 test("terminal cursor padding is inserted only at the cursor", () => {
   const parts = terminalFrameParts("prompt", 6, 2);
   assert.equal(beforeCursor(parts), "prompt  ");

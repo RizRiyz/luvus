@@ -648,8 +648,8 @@ the top-level module `id` may contain dots.
 command = ["bun", "install"]
 ```
 
-Runs at git-install time with a **scrubbed environment** (no `LUVUS_*`, no
-socket access). For local `link` you run your own setup.
+Runs at git-install time without Luvus's control variables (`LUVUS_*`). It
+still runs as the user. For local `link` you run your own setup.
 
 ### Validation
 
@@ -1141,8 +1141,8 @@ luvus module install owner/repo --ref v1   # pin a branch / tag / commit
 ```
 
 Install does a shallow clone, **shows every command the module declares and
-asks to proceed** (`--yes` for CI), runs `[[build]]` in a scrubbed
-environment, verifies the manifest didn't change during the build, and pins
+asks to proceed** (`--yes` for CI), runs `[[build]]` without `LUVUS_*`
+variables, verifies the manifest didn't change during the build, and pins
 the checkout to the installed commit. There's intentionally **no central
 registry**: publishing is pushing a public repo.
 

@@ -1,13 +1,18 @@
 use std::time::{Duration, Instant};
 
 const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-const MAX_ATTEMPTS: u8 = 5;
 
+/// A one-use pairing code.
+///
+/// Wrong guesses do not spend it. The listener is loopback-only and cannot
+/// tell one local client from another, so a cap on failures let anyone who
+/// reached the port lock the real client out with five junk frames. The code
+/// carries 60 random bits and lasts at most five minutes, so a million guesses
+/// a second for all five minutes would succeed about once in four billion tries.
 #[derive(Debug)]
 pub(super) struct Pairing {
     code: String,
     expires_at: Instant,
-    attempts: u8,
     used: bool,
 }
 
@@ -29,7 +34,6 @@ impl Pairing {
         Ok(Self {
             code,
             expires_at: Instant::now() + ttl,
-            attempts: 0,
             used: false,
         })
     }
@@ -39,10 +43,9 @@ impl Pairing {
     }
 
     pub(super) fn consume(&mut self, candidate: &str) -> bool {
-        if self.used || self.attempts >= MAX_ATTEMPTS || Instant::now() >= self.expires_at {
+        if self.used || Instant::now() >= self.expires_at {
             return false;
         }
-        self.attempts = self.attempts.saturating_add(1);
         if constant_time_eq(self.code.as_bytes(), candidate.as_bytes()) {
             self.used = true;
             true
@@ -88,13 +91,14 @@ mod tests {
     }
 
     #[test]
-    fn pairing_exhausts_after_five_failures() {
+    fn wrong_guesses_never_lock_out_the_real_code() {
         let mut pairing = Pairing::new(Duration::from_secs(60)).unwrap();
         let code = pairing.display_code().to_string();
-        for _ in 0..MAX_ATTEMPTS {
+        for _ in 0..1_000 {
             assert!(!pairing.consume("WRONG-CODE"));
         }
-        assert!(!pairing.consume(&code));
+        assert!(pairing.consume(&code));
+        assert!(!pairing.consume(&code), "still one use");
     }
 
     #[test]

@@ -314,7 +314,8 @@ fn authorize_request(
             || scope == required
             || (scope == "read"
                 && required != "admin"
-                && crate::api::capabilities::is_read_only(method))
+                && crate::api::capabilities::is_read_only(method)
+                && !crate::api::capabilities::reveals_secrets(method))
     });
     allowed
         .then(|| (method == "uhp.token.create").then(|| token.scopes.clone()))

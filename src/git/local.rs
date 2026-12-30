@@ -10,25 +10,48 @@ use super::model::{
     BranchInfo, Commit, CommitShow, Contributor, FileChange, RepoInfo, RepoStatus, Worktree,
 };
 
-/// A `git` command that never starts a file-monitor command named by the
-/// repository's own config, which `status` and `diff` would otherwise run.
+/// A `git` command that never starts a program named by repository data. See
+/// [`crate::git::command`].
 fn git() -> Command {
-    let mut command = Command::new("git");
-    // No optional index refresh from `status` (see `diff::git`), and never a
-    // repository-configured file-monitor command.
-    command.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
-    command
+    super::command::background()
 }
 
 /// Run `git <args>` in `cwd`, returning stdout (trimmed of a trailing newline).
 fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::platform::no_window(git().args(args).current_dir(cwd))
+    output(git().args(args).current_dir(cwd))
+}
+
+/// Git whose error text is compared against: untranslated, whatever the
+/// user's language (`LANGUAGE` is ignored under the C locale).
+fn untranslated_git() -> Command {
+    let mut command = git();
+    command.env("LC_ALL", "C").env_remove("LANGUAGE");
+    command
+}
+
+fn output(command: &mut Command) -> Result<String, String> {
+    let out = crate::platform::no_window(command)
         .output()
         .map_err(|e| format!("git not found: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// [`run`] in a repository folder that Git's own worktree list named. That
+/// list's main entry can be a bare repository (`git clone --bare`, or the
+/// `.git` → `.bare` layout), and background Git opens a bare repository only
+/// when it is named. So after that refusal, and only then, the folder is named
+/// with `--git-dir`. Discovery elsewhere keeps refusing bare folders.
+fn run_repo(repo: &Path, args: &[&str]) -> Result<String, String> {
+    match output(untranslated_git().args(args).current_dir(repo)) {
+        Err(error) if error.contains("cannot use bare repository") => {
+            let git_dir = format!("--git-dir={}", repo.display());
+            output(git().arg(git_dir).args(args).current_dir(repo))
+        }
+        result => result,
+    }
 }
 
 /// Whether `cwd` is inside a git work tree.
@@ -58,8 +81,9 @@ pub enum RepoCheck {
 /// collapses "ran, exited non-zero" (the ordinary not-a-repo case) and "could
 /// not run at all" (the actual problem) into the same `Err`.
 pub fn repo_check(cwd: &Path) -> RepoCheck {
+    // The failure is told apart by Git's message, so it must be untranslated.
     match crate::platform::no_window(
-        Command::new("git")
+        untranslated_git()
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(cwd),
     )
@@ -79,7 +103,12 @@ pub fn repo_check(cwd: &Path) -> RepoCheck {
         // surface instead of being folded into the same silent no-op.
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("not a git repository") {
+            // A bare repository has no work tree. Background Git refuses to
+            // open one (`safe.bareRepository=explicit`); that is not a fault,
+            // and the caller still tries the pane's own checkout.
+            if stderr.contains("not a git repository")
+                || stderr.contains("cannot use bare repository")
+            {
                 RepoCheck::NotRepo
             } else {
                 RepoCheck::Error(stderr.trim().to_string())
@@ -129,6 +158,19 @@ pub fn common_dir(cwd: &Path) -> Option<PathBuf> {
 /// the newline-delimited form — that costs one extra process only on the
 /// error path, and keeps the listing working everywhere.
 pub fn worktrees(cwd: &Path) -> Result<Vec<Worktree>, String> {
+    list_worktrees(cwd, run)
+}
+
+/// [`worktrees`] run in the main entry of a worktree list, which can be a bare
+/// repository (see [`run_repo`]).
+pub fn repo_worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
+    list_worktrees(repo, run_repo)
+}
+
+fn list_worktrees(
+    cwd: &Path,
+    run: fn(&Path, &[&str]) -> Result<String, String>,
+) -> Result<Vec<Worktree>, String> {
     match run(cwd, &["worktree", "list", "--porcelain", "-z"]) {
         Ok(raw) => Ok(parse_worktrees(raw.split('\0'))),
         Err(_) => {
@@ -191,15 +233,16 @@ pub fn worktree_add(repo: &Path, path: &Path, branch: &str) -> Result<(), String
 }
 
 /// `git worktree remove <path>` — detach a worktree (its branch is untouched).
+/// `repo` may be a bare main repository (see [`run_repo`]).
 pub fn worktree_remove(repo: &Path, path: &Path) -> Result<(), String> {
-    run(repo, &["worktree", "remove", &path.to_string_lossy()]).map(|_| ())
+    run_repo(repo, &["worktree", "remove", &path.to_string_lossy()]).map(|_| ())
 }
 
 /// `git worktree remove --force <path>` — remove the worktree **and its folder**
 /// even when it has uncommitted or untracked changes. The branch is kept. Used by
 /// the sidebar "Delete worktree" action, which gates it behind a confirm prompt.
 pub fn worktree_remove_force(repo: &Path, path: &Path) -> Result<(), String> {
-    run(
+    run_repo(
         repo,
         &["worktree", "remove", "--force", &path.to_string_lossy()],
     )
@@ -435,6 +478,10 @@ pub fn commit_show(cwd: &Path, sha: &str) -> Result<CommitShow, String> {
         &[
             "show",
             "--no-color",
+            // Git's own diff only: never an external or text-conversion
+            // command from config.
+            "--no-ext-diff",
+            "--no-textconv",
             "--stat",
             "--patch",
             "--end-of-options",
@@ -669,6 +716,117 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// Plain Git for a test fixture: no global or system config, and never a
+    /// repository chosen by the environment.
+    fn fixture_git(dir: &std::path::Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for name in crate::git::command::REPOSITORY_ENV {
+            command.env_remove(name);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Luvus's own Git calls inherit the environment. When it names another
+    /// repository, a test of those calls would act on that repository instead.
+    fn repository_chosen_by_environment() -> bool {
+        let chosen = crate::git::command::REPOSITORY_ENV
+            .iter()
+            .any(|name| std::env::var_os(name).is_some());
+        if chosen {
+            eprintln!("skipped: a GIT_DIR-style variable is set");
+        }
+        chosen
+    }
+
+    /// A bare repository is not a work tree. Background Git refuses to open
+    /// it, and that must stay a quiet `NotRepo`, so the git tab can still use
+    /// a linked checkout the pane moved into.
+    #[test]
+    fn repo_check_treats_a_bare_repository_as_not_a_repo() {
+        use super::{repo_check, RepoCheck};
+        if repository_chosen_by_environment() {
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("luvus-rc-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        fixture_git(&root, &["init", "-q", "--bare", "repo.git"]);
+
+        assert!(matches!(
+            repo_check(&root.join("repo.git")),
+            RepoCheck::NotRepo
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A worktree whose main repository is bare (the `.git` → `.bare` layout)
+    /// can still be listed and removed from that main entry, even though
+    /// background Git refuses to discover a bare repository on its own.
+    #[test]
+    fn worktrees_of_a_bare_main_repository_can_be_removed() {
+        use super::{repo_worktrees, worktree_remove, worktrees};
+        if repository_chosen_by_environment() {
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("luvus-wt-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Start from a commit: Git before 2.42 cannot add a worktree to a
+        // repository whose HEAD has none.
+        fixture_git(&root, &["init", "-q", "--initial-branch=main", "source"]);
+        fixture_git(
+            &root.join("source"),
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        fixture_git(&root, &["clone", "-q", "--bare", "source", ".bare"]);
+        std::fs::write(root.join(".git"), "gitdir: ./.bare\n").unwrap();
+        fixture_git(&root, &["worktree", "add", "-q", "main", "main"]);
+        fixture_git(
+            &root.join("main"),
+            &["worktree", "add", "-q", "-b", "feature", "../feature"],
+        );
+        let feature = root.join("feature");
+
+        // The removal flow finds the main entry from the linked checkout.
+        let bare = worktrees(&feature)
+            .unwrap()
+            .into_iter()
+            .find(|worktree| worktree.is_main)
+            .unwrap()
+            .path;
+        assert!(repo_worktrees(&bare)
+            .unwrap()
+            .iter()
+            .any(|worktree| worktree.branch.as_deref() == Some("feature")));
+        worktree_remove(&bare, &feature).unwrap();
+        assert!(!feature.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A `.git` with a malformed config makes `git rev-parse` exit non-zero

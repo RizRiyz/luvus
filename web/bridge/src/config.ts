@@ -61,6 +61,26 @@ export function originAllowed(origin: string | undefined, host: string | undefin
   return configured.has(normalized) || parsed.host.toLowerCase() === host.toLowerCase();
 }
 
+/**
+ * Whether the bridge answers to this Host header: loopback on its port, or the
+ * host of a configured origin or public URL. A page on another domain pointed
+ * at 127.0.0.1 (DNS rebinding) sends its own name and is refused, as in the
+ * native bridge.
+ */
+export function hostAllowed(host: string | undefined, port: number, config: Pick<BridgeConfig, "origins" | "publicUrl">): boolean {
+  if (!host) return false;
+  const allowed = new Set([canonicalHost(`127.0.0.1:${port}`), canonicalHost(`localhost:${port}`)]);
+  for (const origin of [...config.origins, ...(config.publicUrl ? [config.publicUrl] : [])]) {
+    allowed.add(canonicalHost(new URL(origin).host));
+  }
+  return allowed.has(canonicalHost(host));
+}
+
+/** Lowercase, without a default port: browsers omit it from Host. */
+function canonicalHost(value: string): string {
+  return value.trim().toLowerCase().replace(/:(?:80|443)$/, "");
+}
+
 function normalizeOrigin(value: string): string {
   const parsed = new URL(value);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {

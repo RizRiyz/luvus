@@ -114,6 +114,14 @@ test("native paste and beforeinput/input fallbacks preserve paste semantics and 
   assert.equal(input.element.value, guard + guard);
 }));
 
+test("dropped text is sent as a paste, not typed line by line", () => withInput(({ actions, edit }) => {
+  const text = "echo one\necho two";
+  edit("insertFromDrop", text);
+  edit("insertFromDrop", text, false);
+  edit("insertFromPasteAsQuotation", text);
+  assert.deepEqual(actions, Array.from({ length: 3 }, () => ({ action: "paste_text", params: { text } })));
+}));
+
 test("composition commits once and does not forward candidate editing", () => withInput(({ input, actions, edit, key, flush }) => {
   input.element.dispatchEvent(event("compositionstart"));
   input.element.value = `${guard}你好${guard}`;

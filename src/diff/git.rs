@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use sha2::{Digest, Sha256};
 
@@ -709,21 +709,15 @@ fn run_git_bytes_truncating(
     args: &[OsString],
     cap: usize,
 ) -> Result<(Vec<u8>, bool), String> {
-    let mut command = Command::new("git");
+    // Never a program named by repository data, and no index rewrite that
+    // would wake the repository watch. See `crate::git::command`.
+    let mut command = crate::git::command::background();
     command
         .arg("--no-pager")
-        // `status` may otherwise rewrite the index to refresh file stat data.
-        // That write would wake the repository watch and start another scan,
-        // and its lock can make the user's own Git command fail.
-        .arg("--no-optional-locks")
         .arg("-c")
         .arg("color.ui=false")
         .arg("-c")
         .arg("core.quotepath=false")
-        // A repository's own config can name a file-monitor command, and
-        // `status` and `diff` would run it. Background scans never do.
-        .arg("-c")
-        .arg("core.fsmonitor=false")
         .args(args)
         .current_dir(cwd)
         .env("LC_ALL", "C")

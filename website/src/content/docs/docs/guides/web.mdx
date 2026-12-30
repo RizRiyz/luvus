@@ -208,7 +208,10 @@ You can also add or update the pairing address while the bridge is running.
 From an authorized browser, open **Devices**, enter the tunnel's origin under
 **Pairing address**, and choose **Save address**. New QR codes and links use the
 updated address immediately, including an unspent link already shown in the
-panel. Clear the field to use the address of the current browser again.
+panel. Clear the field to use the address of the current browser again. The
+address must be one the bridge already answers to, from `--public-url`,
+`--origin`, or an address pasted into its terminal, so a paired browser cannot
+point other devices' links at another site.
 
 The device setting lasts for the current bridge process. Use `--public-url` to
 set its initial value after a restart. Changing the pairing address does not

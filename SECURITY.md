@@ -17,8 +17,16 @@ luvus is a **single-user, local-trust** tool:
   grant full control of your panes — protect that directory like your shell.
 - Agents and modules you run inside panes execute with your privileges, like
   any terminal. Module *installs* are previewed and confirmed before anything
-  runs; module builds get a scrubbed environment.
-- Remote attach rides plain `ssh` — luvus adds no network listener of its own.
+  runs. Module builds don't inherit Luvus's control variables (`LUVUS_*`).
+  That is not isolation: a build runs as you, with the rest of your
+  environment, and can reach your sessions like any program you run.
+- Git checks that luvus runs on its own (DIFF, FILES, search, the git tab) turn
+  off repository settings that name a program. Refusing a bare repository
+  committed inside a project needs Git 2.38 or later. Git still trusts the
+  `.git/config` of a repository you open, so treat a downloaded project that
+  ships its own `.git` folder like any script you run.
+- Remote attach rides plain `ssh`. luvus listens on the network only while you
+  run `luvus web` or `luvus uhp access`, and only on loopback (`127.0.0.1`).
 
 Reports that cross these boundaries (e.g. another local user reaching the
 socket, a repo's data executing code without confirmation, escaping the
