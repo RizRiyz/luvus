@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,9 @@ pub fn index_cached(root: &Path) -> Arc<FileCatalog> {
 
 fn git_files(root: &Path) -> Option<FileCatalog> {
     let deadline = Instant::now() + GIT_INDEX_TIMEOUT;
-    let mut command = Command::new("git");
+    // `ls-files` would otherwise start a file-monitor command named by the
+    // repository's config. See `crate::git::command`.
+    let mut command = crate::git::command::background();
     command
         .arg("-C")
         .arg(root)

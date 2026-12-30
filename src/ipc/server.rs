@@ -2326,6 +2326,12 @@ fn start_client_listener(
 ) {
     thread::spawn(move || {
         for (id, stream) in (1u64..).zip(transport::incoming(&listener)) {
+            // Same owner check as the API socket. The private socket folder
+            // already keeps other accounts out; this holds even if its
+            // permissions were loosened.
+            if transport::validate_peer(&stream).is_err() {
+                continue;
+            }
             let app_tx = app_tx.clone();
             let handshake = handshake.clone();
             thread::spawn(move || handle_client(id, stream, app_tx, handshake));

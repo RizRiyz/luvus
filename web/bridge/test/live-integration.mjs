@@ -44,15 +44,13 @@ try {
   const origin = page.origin;
   const socketUrl = `${page.protocol === "https:" ? "wss:" : "ws:"}//${page.host}/bridge`;
 
-  await assert.rejects(connect(socketUrl, "https://invalid.example"));
-  const first = await connect(socketUrl, origin);
-  const ready = await exchange(first, { type: "authenticate", code }, "ready");
+  await assert.rejects(connect(socketUrl, "https://invalid.example", { code }));
+  const { socket: first, ready } = await authenticate(socketUrl, origin, { code });
   assert.equal(ready.authority.mode, "control");
   assert.ok(ready.ticket);
   first.close();
 
-  const socket = await connect(socketUrl, origin);
-  const paired = await exchange(socket, { type: "authenticate", ticket: ready.ticket }, "ready");
+  const { socket, ready: paired } = await authenticate(socketUrl, origin, { ticket: ready.ticket });
   assert.equal(paired.ticket, undefined);
   const deviceStatus = await request(socket, "device-status", "web.devices.status", {});
   assert.equal(deviceStatus.paired_devices, 1);
@@ -66,8 +64,7 @@ try {
   assert.equal(phonePairing.type, "browser_device_pairing");
   assert.equal(phonePairing.url, `https://phone.example/#pair=${encodeURIComponent(phonePairing.code)}`);
   const pairedDeviceEvent = waitFor(socket, (frame) => frame.type === "devices" && frame.devices?.paired_devices === 2);
-  const phone = await connect(socketUrl, origin);
-  const phoneReady = await exchange(phone, { type: "authenticate", code: phonePairing.code }, "ready");
+  const { socket: phone, ready: phoneReady } = await authenticate(socketUrl, origin, { code: phonePairing.code });
   assert.ok(phoneReady.ticket);
   const phoneCapabilities = await request(phone, "phone-caps", "uhp.capabilities", {});
   assert.equal(phoneCapabilities.type, "uhp_capabilities");
@@ -285,9 +282,28 @@ function childLine(child, timeoutMs) {
   });
 }
 
-function connect(url, origin) {
+// Credentials travel as WebSocket subprotocols, like the browser client's.
+function bridgeProtocols(credential) {
+  return [
+    "luvus.web",
+    ...(credential.ticket ? ["luvus.ticket." + credential.ticket] : []),
+    ...(credential.code ? ["luvus.code." + credential.code] : []),
+  ];
+}
+
+async function authenticate(url, origin, credential) {
+  let ready;
+  const socket = await connect(url, origin, credential, (opening) => {
+    // The bridge answers as the socket opens, so listen before it does.
+    ready = waitFor(opening, (frame) => frame.type === "ready");
+  });
+  return { socket, ready: await ready };
+}
+
+function connect(url, origin, credential, beforeOpen = () => {}) {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, { origin });
+    const socket = new WebSocket(url, bridgeProtocols(credential), { origin });
+    beforeOpen(socket);
     const timer = setTimeout(() => { socket.terminate(); reject(new Error("WebSocket connection timed out")); }, 5_000);
     socket.once("open", () => { clearTimeout(timer); resolve(socket); });
     socket.once("unexpected-response", (_request, response) => {
@@ -296,12 +312,6 @@ function connect(url, origin) {
     });
     socket.once("error", (error) => { clearTimeout(timer); reject(error); });
   });
-}
-
-function exchange(socket, frame, expectedType) {
-  const response = waitFor(socket, (candidate) => candidate.type === expectedType);
-  socket.send(JSON.stringify(frame));
-  return response;
 }
 
 async function request(socket, id, method, params) {

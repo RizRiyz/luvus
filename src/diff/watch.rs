@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -655,17 +655,9 @@ fn git_check_ignore(git_cwd: &Path, relative: &BTreeSet<String>) -> Vec<String> 
     if relative.is_empty() {
         return Vec::new();
     }
-    let mut command = Command::new("git");
+    let mut command = crate::git::command::background();
     command
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "check-ignore",
-            "--stdin",
-            "-z",
-        ])
+        .args(["--no-pager", "check-ignore", "--stdin", "-z"])
         .current_dir(git_cwd)
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())

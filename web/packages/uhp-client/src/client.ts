@@ -45,6 +45,24 @@ type StreamState = {
 };
 
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const BRIDGE_PROTOCOL = "luvus.web";
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * The WebSocket subprotocols for one connection. A page's WebSocket cannot
+ * send headers, so the ticket and pairing code travel in the upgrade request
+ * as two more subprotocols, and the bridge checks them as the socket opens.
+ * `undefined` when a credential is not a token the bridge could ever accept.
+ */
+export function bridgeProtocols(credential: { ticket?: string; code?: string }): string[] | undefined {
+  const protocols = [BRIDGE_PROTOCOL];
+  for (const [prefix, value] of [["luvus.ticket.", credential.ticket], ["luvus.code.", credential.code]] as const) {
+    if (value === undefined) continue;
+    if (!TOKEN_PATTERN.test(value)) return undefined;
+    protocols.push(prefix + value);
+  }
+  return protocols;
+}
 
 export class BridgeClient extends EventTarget {
   #socket: WebSocket | undefined;
@@ -79,7 +97,9 @@ export class BridgeClient extends EventTarget {
 
   async #connect(signal?: AbortSignal): Promise<ReadyFrame> {
     this.close("replaced");
-    const socket = new WebSocket(this.url);
+    const protocols = bridgeProtocols(this.credential());
+    if (!protocols) throw new BridgeError("Pairing or ticket was rejected", "forbidden");
+    const socket = new WebSocket(this.url, protocols);
     this.#socket = socket;
     const ready = await new Promise<ReadyFrame>((resolve, reject) => {
       const timer = setTimeout(() => fail(new BridgeError("Bridge connection timed out", "timeout")), 8_000);
@@ -94,9 +114,6 @@ export class BridgeClient extends EventTarget {
         reject(error);
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      socket.addEventListener("open", () => {
-        socket.send(JSON.stringify({ type: "authenticate", ...this.credential() }));
-      }, { once: true });
       socket.addEventListener("error", () => fail(new BridgeError("Could not reach the bridge", "unavailable")), { once: true });
       socket.addEventListener("close", (event) => fail(new BridgeError(event.reason || "Bridge closed", "closed")), { once: true });
       socket.addEventListener("message", (event) => {
@@ -270,9 +287,40 @@ export class BridgeClient extends EventTarget {
   }
 }
 
-function parseFrame(raw: unknown): ServerFrame {
+// Unicode direction overrides, embeddings and isolates. Pane titles, Git
+// branches, agent names and terminal text all reach the page as frames, and one
+// of these characters would let a label display as different text, such as one
+// pane's title passing for another's. Terminals do not reorder text for them
+// either, so they are removed once, here, for every frame.
+const DIRECTION_CONTROL = /[\u202A-\u202E\u2066-\u2069]/;
+const DIRECTION_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+// The same characters written as JSON escapes.
+const ESCAPED_DIRECTION_CONTROL = /\\u20(?:2[a-eA-E]|6[6-9])/;
+
+export function withoutDirectionControls<T>(value: T): T {
+  if (typeof value === "string") return value.replace(DIRECTION_CONTROLS, "") as T;
+  if (Array.isArray(value)) return value.map((item) => withoutDirectionControls(item)) as T;
+  if (value && typeof value === "object") {
+    const clean: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      // Defined, not assigned, so a "__proto__" key stays a plain key.
+      Object.defineProperty(clean, withoutDirectionControls(key), {
+        value: withoutDirectionControls(item),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return clean as T;
+  }
+  return value;
+}
+
+export function parseFrame(raw: unknown): ServerFrame {
   if (typeof raw !== "string") throw new BridgeError("Binary bridge frame rejected", "invalid_frame");
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown = JSON.parse(raw);
+  // Most frames contain none, and skip the walk.
+  if (DIRECTION_CONTROL.test(raw) || ESCAPED_DIRECTION_CONTROL.test(raw)) parsed = withoutDirectionControls(parsed);
   if (!parsed || typeof parsed !== "object" || typeof (parsed as { type?: unknown }).type !== "string") {
     throw new BridgeError("Invalid bridge frame", "invalid_frame");
   }

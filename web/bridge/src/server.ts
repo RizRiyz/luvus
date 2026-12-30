@@ -4,11 +4,36 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { BridgeConfig } from "./config.js";
-import { normalizePublicUrl, originAllowed } from "./config.js";
+import { hostAllowed, normalizePublicUrl, originAllowed } from "./config.js";
 import { BrowserAuthority } from "./auth.js";
 import { UhpAccess, type UpstreamStream } from "./uhp.js";
 
 const MAX_CLIENTS = 8;
+// The browser bridge's WebSocket subprotocol. Credentials arrive as two more,
+// `luvus.ticket.<ticket>` and `luvus.code.<code>`, so a socket that cannot
+// authenticate is closed as it opens. See src/web/server.rs.
+const BRIDGE_PROTOCOL = "luvus.web";
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+type OfferedCredentials = { current: boolean; wellFormed: boolean; ticket?: string; code?: string };
+
+export function offeredCredentials(header: string | string[] | undefined): OfferedCredentials {
+  const offered: OfferedCredentials = { current: false, wellFormed: true };
+  const values = header === undefined ? [] : Array.isArray(header) ? header : [header];
+  for (const protocol of values.flatMap((value) => value.split(",")).map((value) => value.trim())) {
+    if (protocol === BRIDGE_PROTOCOL) offered.current = true;
+    else if (protocol.startsWith("luvus.ticket.")) {
+      const ticket = protocol.slice("luvus.ticket.".length);
+      offered.wellFormed &&= offered.ticket === undefined && TOKEN_PATTERN.test(ticket);
+      offered.ticket = ticket;
+    } else if (protocol.startsWith("luvus.code.")) {
+      const code = protocol.slice("luvus.code.".length);
+      offered.wellFormed &&= offered.code === undefined && TOKEN_PATTERN.test(code);
+      offered.code = code;
+    }
+  }
+  return offered;
+}
 const MAX_PAYLOAD = 256 * 1024;
 const MAX_PENDING = 16;
 const MAX_STREAMS = 3;
@@ -62,11 +87,20 @@ export class BridgeServer {
   async start(): Promise<void> {
     if (!existsSync(this.config.appDir)) throw new Error(`Web app build not found: ${this.config.appDir}`);
     const server = http.createServer((request, response) => void this.#serve(request, response));
-    const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
+    const wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: MAX_PAYLOAD,
+      perMessageDeflate: false,
+      handleProtocols: (protocols) => protocols.has(BRIDGE_PROTOCOL) ? BRIDGE_PROTOCOL : false,
+    });
     this.#http = server;
     this.#wss = wss;
     server.on("upgrade", (request, socket, head) => {
-      if (request.url !== "/bridge" || !originAllowed(request.headers.origin, request.headers.host, this.config.origins)) {
+      if (
+        request.url !== "/bridge"
+        || !hostAllowed(request.headers.host, this.port, this.config)
+        || !originAllowed(request.headers.origin, request.headers.host, this.config.origins)
+      ) {
         socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         socket.destroy();
         return;
@@ -78,7 +112,7 @@ export class BridgeServer {
       }
       wss.handleUpgrade(request, socket, head, (websocket) => wss.emit("connection", websocket, request));
     });
-    wss.on("connection", (socket) => this.#client(socket));
+    wss.on("connection", (socket, request: IncomingMessage) => this.#client(socket, request));
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(this.config.port, this.config.host, () => {
@@ -95,7 +129,7 @@ export class BridgeServer {
     this.#http?.close();
   }
 
-  #client(socket: WebSocket): void {
+  #client(socket: WebSocket, request: IncomingMessage): void {
     const state: ClientState = {
       authenticated: false,
       pending: 0,
@@ -109,52 +143,57 @@ export class BridgeServer {
       terminalFlush: undefined,
     };
     this.#clients.set(socket, state);
-    const authTimer = setTimeout(() => socket.close(1008, "authentication timeout"), 5_000);
     socket.on("message", (raw, binary) => {
       if (binary) return socket.close(1003, "binary messages are not supported");
       void this.#message(socket, state, raw).catch(() => socket.close(1011, "bridge failure"));
     });
     socket.on("close", () => {
       this.#clients.delete(socket);
-      clearTimeout(authTimer);
       if (state.expiryTimer) clearTimeout(state.expiryTimer);
       if (state.terminalFlush) clearTimeout(state.terminalFlush);
       for (const stream of state.streams.values()) stream.close();
       state.streams.clear();
     });
-    socket.once("message", () => clearTimeout(authTimer));
+    this.#authenticate(socket, state, offeredCredentials(request.headers["sec-websocket-protocol"]));
+  }
+
+  /** Authenticate from the upgrade's subprotocols, as the socket opens. */
+  #authenticate(socket: WebSocket, state: ClientState, offered: OfferedCredentials): void {
+    if (!offered.current) {
+      send(socket, { type: "error", code: "reload_required", message: "Reload this page to finish updating Luvus Web" });
+      return socket.close(1008, "reload required");
+    }
+    const result = offered.wellFormed
+      ? this.authority.authenticate({
+        ...(offered.code !== undefined ? { code: offered.code } : {}),
+        ...(offered.ticket !== undefined ? { ticket: offered.ticket } : {}),
+      })
+      : { accepted: false as const };
+    if (!result.accepted || !result.ticketDigest) {
+      send(socket, { type: "error", code: "forbidden", message: "Pairing or ticket was rejected" });
+      return socket.close(1008, "authentication rejected");
+    }
+    state.authenticated = true;
+    state.ticketDigest = result.ticketDigest;
+    if (result.expiresAt !== undefined) {
+      const expiresInMs = Math.max(1, result.expiresAt * 1000 - Date.now());
+      state.expiryTimer = setTimeout(() => {
+        socket.close(1008, "browser ticket expired");
+        this.#broadcastDevices(socket);
+      }, expiresInMs);
+    }
+    send(socket, {
+      type: "ready",
+      ...(result.ticket ? { ticket: result.ticket } : {}),
+      ...(result.expiresAt === undefined ? { expires_on_close: true } : { expires_at: result.expiresAt }),
+      authority: this.uhp.authority,
+    });
+    this.#broadcastDevices(socket);
   }
 
   async #message(socket: WebSocket, state: ClientState, raw: RawData): Promise<void> {
     const frame = parseClientFrame(raw);
-    if (!state.authenticated) {
-      if (frame.type !== "authenticate") return socket.close(1008, "authentication required");
-      const result = this.authority.authenticate({
-        ...(typeof frame.code === "string" ? { code: frame.code } : {}),
-        ...(typeof frame.ticket === "string" ? { ticket: frame.ticket } : {}),
-      });
-      if (!result.accepted || !result.ticketDigest) {
-        send(socket, { type: "error", code: "forbidden", message: "Pairing or ticket was rejected" });
-        return socket.close(1008, "authentication rejected");
-      }
-      state.authenticated = true;
-      state.ticketDigest = result.ticketDigest;
-      if (result.expiresAt !== undefined) {
-        const expiresInMs = Math.max(1, result.expiresAt * 1000 - Date.now());
-        state.expiryTimer = setTimeout(() => {
-          socket.close(1008, "browser ticket expired");
-          this.#broadcastDevices(socket);
-        }, expiresInMs);
-      }
-      send(socket, {
-        type: "ready",
-        ...(result.ticket ? { ticket: result.ticket } : {}),
-        ...(result.expiresAt === undefined ? { expires_on_close: true } : { expires_at: result.expiresAt }),
-        authority: this.uhp.authority,
-      });
-      this.#broadcastDevices(socket);
-      return;
-    }
+    if (!state.authenticated) return socket.close(1008, "authentication required");
     if (!state.ticketDigest || !this.authority.isValid(state.ticketDigest)) {
       return socket.close(1008, "browser access revoked");
     }
@@ -419,6 +458,7 @@ export class BridgeServer {
   }
 
   async #serve(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (!hostAllowed(request.headers.host, this.port, this.config)) return reply(response, 403, "Unknown host name");
     if (request.method !== "GET" && request.method !== "HEAD") return reply(response, 405, "Method not allowed");
     let url: URL;
     try {

@@ -21,6 +21,13 @@ const encoder = new TextEncoder();
 // browser-only guards to the terminal.
 const INPUT_GUARD = "\u200b";
 
+// Text the browser inserts in one piece reaches the terminal as a paste, so an
+// application that asked for bracketed paste receives it as one block. Dropped
+// text must not run line by line as if it were typed.
+function pastedInput(inputType: string): boolean {
+  return inputType === "insertFromPaste" || inputType === "insertFromPasteAsQuotation" || inputType === "insertFromDrop";
+}
+
 export class NativeTerminalInput {
   readonly element = element("textarea", {
     className: "terminal-input-proxy",
@@ -172,7 +179,7 @@ export class NativeTerminalInput {
     if (event.cancelable && event.data && event.inputType.startsWith("insert")) {
       event.preventDefault();
       this.#resetInput();
-      this.#commitText(event.data, event.inputType === "insertFromPaste");
+      this.#commitText(event.data, pastedInput(event.inputType));
     }
   }
 
@@ -186,7 +193,7 @@ export class NativeTerminalInput {
     const deletionKey = deletionInputKey(event.inputType);
     if (deletionKey) this.sendKey(deletionKey);
     else if (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph") this.sendKey("enter");
-    else this.#commitText(text, event.inputType === "insertFromPaste");
+    else this.#commitText(text, pastedInput(event.inputType));
   }
 
   #resetInput(): void {

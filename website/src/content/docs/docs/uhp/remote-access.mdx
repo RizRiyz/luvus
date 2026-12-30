@@ -70,6 +70,9 @@ Process-bound descriptors expose `authority.expires_on_close:true`. Luvus keeps
 its upstream server tokens bounded and rotates them internally, so
 `--no-expiry` does not create a permanent token in the server.
 
+Neither mode reads a module's secret settings: `module.settings.get` is
+withheld, and `module.settings.list` reports only whether a secret is set.
+
 Control mode does not expose every local mutation. The gateway allows the
 advertised read surface plus selected focus, pane-rename, prompt, agent-key,
 terminal-control, and automation methods. An automation created remotely is durable and can run

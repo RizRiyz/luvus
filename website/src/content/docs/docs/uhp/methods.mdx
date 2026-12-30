@@ -515,7 +515,10 @@ Create a delegated credential with:
 ```
 
 The secret is returned once. Supported scopes are `read`, `workspace`,
-`agent`, `terminal`, `orchestration`, `extensions`, `admin`, and `all`. Tokens
+`agent`, `terminal`, `orchestration`, `extensions`, `admin`, and `all`. The
+`read` scope covers read-only methods except `module.settings.get`, which can
+return a setting its module marks secret and needs `extensions`;
+`module.settings.list` reports only whether a secret is set. Tokens
 are memory-only, expire after at most 24 hours, are capped at 64 per server, and
 can be listed by public ID or revoked. They are a least-authority delegation
 tool; Unix socket ownership or the Windows named-pipe DACL remains the security

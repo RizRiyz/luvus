@@ -24,7 +24,8 @@ let stderr = "";
 const sockets = new Set();
 
 try {
-  const paired = await startBridge();
+  // The phone address stands for a tunnel the bridge was told to answer to.
+  const paired = await startBridge(["--origin", "https://phone.example"]);
   const code = paired.hash.startsWith("#pair=") ? decodeURIComponent(paired.hash.slice(6)) : "";
   assert.ok(code);
 
@@ -39,6 +40,12 @@ try {
   assert.equal((await request(second.socket, "tab-devices", "web.devices.status", {})).paired_devices, 1);
   await request(second.socket, "tab-snapshot", "session.snapshot", {});
   await rejected(paired, { code }); // Spent links still cannot pair a different browser.
+  // A page from an older bridge sends no subprotocols and is told to reload.
+  const outdated = new WebSocket(paired.origin.replace(/^http/, "ws") + "/bridge", { origin: paired.origin });
+  sockets.add(outdated);
+  const reload = waitFor(outdated, (frame) => frame.type === "error");
+  await opened(outdated);
+  assert.equal((await reload).code, "reload_required");
 
   const capabilities = await request(socket, "capabilities", "uhp.capabilities", {});
   assert.equal(capabilities.type, "uhp_capabilities");
@@ -49,6 +56,11 @@ try {
 
   const deviceStatus = await request(socket, "device-status", "web.devices.status", {});
   assert.equal(deviceStatus.public_url, null);
+  await assert.rejects(
+    request(socket, "elsewhere-url", "web.devices.set_public_url", { url: "https://elsewhere.example" }),
+    /^Error: forbidden/,
+    "pairing links never point at an address the bridge does not answer to",
+  );
   const publicStatus = await request(socket, "public-url", "web.devices.set_public_url", {
     url: "https://phone.example",
   });
@@ -200,13 +212,22 @@ async function startBridge(extra = []) {
   return new URL(await waitForLine(lines, (line) => line.startsWith("http://"), 20_000));
 }
 
+// Credentials travel as WebSocket subprotocols, like the browser client's.
+function bridgeProtocols(credential) {
+  return [
+    "luvus.web",
+    ...(credential.ticket ? ["luvus.ticket." + credential.ticket] : []),
+    ...(credential.code ? ["luvus.code." + credential.code] : []),
+  ];
+}
+
 async function authenticate(address, credential) {
-  const socket = new WebSocket(address.origin.replace(/^http/, "ws") + "/bridge", { origin: address.origin });
+  const socket = new WebSocket(address.origin.replace(/^http/, "ws") + "/bridge", bridgeProtocols(credential), { origin: address.origin });
   sockets.add(socket);
   socket.once("close", () => sockets.delete(socket));
-  await opened(socket);
+  // The bridge answers as the socket opens, so listen before it does.
   const response = waitFor(socket, (frame) => frame.type === "ready" || frame.type === "error");
-  socket.send(JSON.stringify({ type: "authenticate", ...credential }));
+  await opened(socket);
   return { socket, ready: await response };
 }
 

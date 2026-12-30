@@ -1210,6 +1210,12 @@ fn delegated_tokens_enforce_scope_and_can_be_revoked() {
         authorize_request("workspace.close", Some(secret)),
         Err("auth token scope denied")
     );
+    // Module secrets need the extensions scope; the listing hides them.
+    assert!(authorize_request("module.settings.list", Some(secret)).is_ok());
+    assert_eq!(
+        authorize_request("module.settings.get", Some(secret)),
+        Err("auth token scope denied")
+    );
     handle_auth_method("revoke", "uhp.token.revoke", &json!({"id":token_id}), None).unwrap();
     assert_eq!(
         authorize_request("workspace.get", Some(secret)),

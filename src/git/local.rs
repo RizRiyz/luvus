@@ -10,14 +10,10 @@ use super::model::{
     BranchInfo, Commit, CommitShow, Contributor, FileChange, RepoInfo, RepoStatus, Worktree,
 };
 
-/// A `git` command that never starts a file-monitor command named by the
-/// repository's own config, which `status` and `diff` would otherwise run.
+/// A `git` command that never starts a program named by repository data. See
+/// [`crate::git::command`].
 fn git() -> Command {
-    let mut command = Command::new("git");
-    // No optional index refresh from `status` (see `diff::git`), and never a
-    // repository-configured file-monitor command.
-    command.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
-    command
+    super::command::background()
 }
 
 /// Run `git <args>` in `cwd`, returning stdout (trimmed of a trailing newline).
@@ -59,7 +55,7 @@ pub enum RepoCheck {
 /// not run at all" (the actual problem) into the same `Err`.
 pub fn repo_check(cwd: &Path) -> RepoCheck {
     match crate::platform::no_window(
-        Command::new("git")
+        git()
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(cwd),
     )
@@ -435,6 +431,10 @@ pub fn commit_show(cwd: &Path, sha: &str) -> Result<CommitShow, String> {
         &[
             "show",
             "--no-color",
+            // Git's own diff only: never an external or text-conversion
+            // command from config.
+            "--no-ext-diff",
+            "--no-textconv",
             "--stat",
             "--patch",
             "--end-of-options",

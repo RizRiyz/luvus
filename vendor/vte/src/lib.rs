@@ -46,6 +46,14 @@ const MAX_OSC_PARAMS: usize = 16;
 // Sized for legal OSC 7501 reports in no-std builds. The std parser retains
 // its existing behavior for other OSCs (notably large OSC 52 clipboard writes).
 const MAX_OSC_RAW: usize = 4096;
+// Clipboard writes (OSC 52) carry base64 text and can be large. Past this, the
+// std parser drops the whole sequence: an OSC that never ends would otherwise
+// grow memory with every byte a program printed.
+#[cfg(feature = "std")]
+const MAX_STD_OSC_RAW: usize = 8 * 1024 * 1024;
+// Storage kept between sequences once a large one has ended.
+#[cfg(feature = "std")]
+const KEPT_OSC_CAPACITY: usize = 64 * 1024;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
@@ -665,6 +673,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline(always)]
     fn action_osc_put(&mut self, byte: u8) {
+        #[cfg(feature = "std")]
+        if self.osc_raw.len() >= MAX_STD_OSC_RAW {
+            self.osc_overflowed = true;
+            return;
+        }
         #[cfg(not(feature = "std"))]
         {
             if self.osc_raw.is_full() {
@@ -688,12 +701,20 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         let program_status = self.is_program_status();
         let program_status_candidate = program_status
             || (self.osc_num_params == 0 && self.osc_raw.starts_with(b"7501"));
-        if !(program_status_candidate && self.osc_overflowed)
+        // A no-std buffer passes other truncated OSCs on as before; the std
+        // limit drops them, since a cut clipboard write is not the one sent.
+        let dropped =
+            self.osc_overflowed && (program_status_candidate || cfg!(feature = "std"));
+        if !dropped
             && !(program_status && (self.osc_invalid || self.osc_wire_len > 4096)) {
             self.action_osc_put_param();
             self.osc_dispatch(performer, byte);
         }
         self.osc_raw.clear();
+        #[cfg(feature = "std")]
+        if self.osc_raw.capacity() > KEPT_OSC_CAPACITY {
+            self.osc_raw = Vec::new();
+        }
         self.osc_num_params = 0;
         self.osc_overflowed = false;
         self.osc_invalid = false;
@@ -1314,6 +1335,43 @@ mod tests {
         assert!(dispatcher.dispatched.is_empty());
         parser.advance(&mut dispatcher, b"\x1b]7501;?\x07");
         assert!(matches!(&dispatcher.dispatched[..], [Sequence::Osc(_, true)]));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn unending_osc_has_bounded_storage_and_is_dropped() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        parser.advance(&mut dispatcher, b"\x1b]52;c;");
+        let chunk = [b'A'; 64 * 1024];
+        for _ in 0..(MAX_STD_OSC_RAW / chunk.len() + 4) {
+            parser.advance(&mut dispatcher, &chunk);
+        }
+        assert!(parser.osc_raw.len() <= MAX_STD_OSC_RAW);
+        parser.advance(&mut dispatcher, b"\x07");
+        assert!(dispatcher.dispatched.is_empty(), "a cut clipboard write is not sent");
+        assert!(parser.osc_raw.capacity() <= KEPT_OSC_CAPACITY);
+
+        parser.advance(&mut dispatcher, b"\x1b]52;c;aGk=\x07");
+        match &dispatcher.dispatched[..] {
+            [Sequence::Osc(params, true)] => assert_eq!(params[2], b"aGk="),
+            other => panic!("expected one clipboard write, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn large_clipboard_write_under_the_limit_still_arrives() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        let payload = vec![b'A'; 4 * 1024 * 1024];
+        parser.advance(&mut dispatcher, b"\x1b]52;c;");
+        parser.advance(&mut dispatcher, &payload);
+        parser.advance(&mut dispatcher, b"\x07");
+        match &dispatcher.dispatched[..] {
+            [Sequence::Osc(params, true)] => assert_eq!(params[2].len(), payload.len()),
+            other => panic!("expected one clipboard write, got {} items", other.len()),
+        }
     }
 
     #[test]
