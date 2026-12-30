@@ -3,14 +3,14 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
-use super::{pairing::Pairing, AccessMode};
+use super::{identity, pairing::Pairing, AccessMode};
 
 const INITIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +31,7 @@ pub(super) struct Gateway {
 struct Shared {
     socket_path: PathBuf,
     client_token: String,
+    launcher_secret: OnceLock<String>,
     authority_expires_unix: Option<u64>,
     upstream_token: Mutex<String>,
     pairing: Mutex<Pairing>,
@@ -115,6 +116,7 @@ impl Gateway {
         let shared = Arc::new(Shared {
             socket_path,
             client_token,
+            launcher_secret: OnceLock::new(),
             authority_expires_unix,
             upstream_token: Mutex::new(upstream_token),
             pairing: Mutex::new(pairing),
@@ -148,6 +150,11 @@ impl Gateway {
 
     pub(super) fn machine_access(&self) -> bool {
         self.shared.machine_access
+    }
+
+    /// Answer the identity challenges of the launcher that shares `secret`.
+    pub(super) fn identify_with(&self, secret: String) {
+        let _ = self.shared.launcher_secret.set(secret);
     }
 
     pub(super) fn replace_upstream_token(&self, token: String) {
@@ -290,13 +297,23 @@ fn shutdown_connections(shared: &Shared) {
     }
 }
 
+fn read_frame(reader: &mut BufReader<TcpStream>) -> Result<Value> {
+    let frame = crate::ipc::api::read_request_frame(reader).context("invalid UHP-access frame")?;
+    serde_json::from_str(&frame).context("invalid UHP-access JSON")
+}
+
 fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
     stream.set_read_timeout(Some(INITIAL_FRAME_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let frame =
-        crate::ipc::api::read_request_frame(&mut reader).context("invalid UHP-access frame")?;
-    let value: Value = serde_json::from_str(&frame).context("invalid UHP-access JSON")?;
+    let mut value = read_frame(&mut reader)?;
+    if let (Some(secret), Some(nonce)) =
+        (shared.launcher_secret.get(), identity::challenged(&value))
+    {
+        writeln!(stream, "{}", identity::answer(secret, nonce))?;
+        stream.flush()?;
+        value = read_frame(&mut reader)?;
+    }
     if shared.cancelled.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "UHP access stopped").into());
     }
@@ -1349,6 +1366,48 @@ mod tests {
         );
         assert_eq!(omitted_auth["error"]["code"], "forbidden");
         gateway.stop();
+    }
+
+    /// Only a launcher that shares a secret gets an answer, and its request
+    /// follows on the connection that was proven.
+    #[test]
+    fn a_launcher_can_check_that_it_talks_to_its_own_gateway() {
+        let ask = |secret: Option<&str>, nonce: &str| {
+            let pairing = Pairing::new(Duration::from_secs(60)).unwrap();
+            let code = pairing.display_code().to_string();
+            let mut gateway = Gateway::start(
+                PathBuf::from("target/test-state/uhp/no-server.sock"),
+                "luv_tok_identity_test".to_string(),
+                Some(4_000_000_000),
+                "luv_upstream_identity_test".to_string(),
+                pairing,
+                AccessMode::ReadOnly,
+            )
+            .unwrap();
+            if let Some(secret) = secret {
+                gateway.identify_with(secret.to_string());
+            }
+            let mut stream = TcpStream::connect(gateway.address()).unwrap();
+            writeln!(stream, "{}", identity::challenge(nonce)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let proof = read_frame(&mut reader).unwrap();
+            let _ = writeln!(stream, "{}", json!({"type":"pair","code":code}));
+            let paired = read_frame(&mut reader).ok();
+            gateway.stop();
+            (proof, paired)
+        };
+        let secret = "0123456789abcdef0123456789abcdef";
+        let nonce = "fedcba9876543210fedcba9876543210";
+
+        let (proof, paired) = ask(Some(secret), nonce);
+        assert_eq!(proof, identity::answer(secret, nonce));
+        assert_eq!(paired.unwrap()["type"], "paired");
+
+        for (secret, nonce) in [(None, nonce), (Some(secret), "short")] {
+            let (refused, paired) = ask(secret, nonce);
+            assert_eq!(refused["error"]["code"], "invalid_request");
+            assert!(paired.is_none());
+        }
     }
 
     #[test]

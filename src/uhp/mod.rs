@@ -1,7 +1,8 @@
 mod gateway;
+pub(crate) mod identity;
 mod pairing;
 
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
@@ -14,6 +15,10 @@ const DEFAULT_ACCESS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 const TOKEN_REFRESH_WINDOW: u64 = 5 * 60;
 const MAX_ACCESS_TTL_SECS: u64 = 24 * 60 * 60;
+/// Set by a launcher that writes a secret line to this process's stdin, see
+/// [`identity`], and holds it open for as long as it needs the endpoint.
+/// Closing it, or exiting, stops the endpoint cleanly.
+pub(crate) const LAUNCHER_STDIN_ENV: &str = "LUVUS_UHP_LAUNCHER_STDIN";
 const ACCESS_USAGE: &str =
     "usage: luvus uhp access [--machines] [--control] [--ttl <seconds> | --no-expiry]";
 
@@ -162,9 +167,30 @@ impl Drop for AccessSession {
 /// the descriptor to any compatible client without knowing Luvus internals.
 pub(crate) fn run_cli(args: &[String], context: crate::i18n::cli::Context) -> Result<i32> {
     let options = parse_options(args, context)?;
+    let mut launcher_secret = None;
+    if std::env::var_os(LAUNCHER_STDIN_ENV).is_some() {
+        let mut line = String::new();
+        std::io::stdin().lock().take(256).read_line(&mut line)?;
+        let secret = line.trim_end();
+        if !crate::terminal::backend::valid_id(secret) {
+            // The launcher is already gone.
+            return Ok(1);
+        }
+        launcher_secret = Some(secret.to_string());
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            shutdown::request();
+        });
+    }
     let mut access =
         AccessSession::start(options.mode, options.lifetime, options.machines, context)?;
+    if let Some(secret) = launcher_secret {
+        access.gateway.identify_with(secret);
+    }
     shutdown::install();
+    if shutdown::requested() {
+        return Ok(0);
+    }
     println!("{}", serde_json::to_string(&access.descriptor())?);
     std::io::stdout().flush()?;
 
@@ -394,6 +420,10 @@ mod shutdown {
         REQUESTED.load(Ordering::Relaxed)
     }
 
+    pub(super) fn request() {
+        REQUESTED.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn install() {
         extern "C" fn on_signal(_signal: libc::c_int) {
             REQUESTED.store(true, Ordering::Relaxed);
@@ -424,6 +454,10 @@ mod shutdown {
 
     pub(super) fn requested() -> bool {
         REQUESTED.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn request() {
+        REQUESTED.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn install() {

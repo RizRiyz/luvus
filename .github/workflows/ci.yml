@@ -240,6 +240,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows client-sidebar tests failed" }
           cargo test --locked app::backend::tests
           cargo test --locked terminal::backend::tests
+          cargo test --locked web::uhp::tests
           cargo test --locked altgr
           cargo test --locked prefix_digits_jump_to_tabs_and_shifted_digits_jump_to_workspaces
           cargo test --locked diff::git::tests::tree_tint_uses_nested_visible_spelling_and_new_rename_path

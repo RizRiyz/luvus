@@ -83,6 +83,7 @@ async fn run(session: String, options: Options) -> Result<()> {
             .map_err(anyhow::Error::msg)
             .context("could not establish scoped web authority")?,
     );
+    tokio::spawn(Arc::clone(&uhp).supervise());
     let (authority, initial) = BrowserAuthority::new(options.ticket_seconds, options.max_devices)
         .map_err(anyhow::Error::msg)?;
     // Bind before building the state: the Host allowlist needs the real port,
