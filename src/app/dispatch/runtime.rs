@@ -399,6 +399,9 @@ impl App {
             if self.runtime_sessions_dirty && !self.sessions_scan_inflight {
                 consider(self.last_sessions_at + SESSION_SCAN_INTERVAL, true);
             }
+            if let Some(retry) = self.git_status_retry_at() {
+                consider(retry, true);
+            }
         }
         let proc_demanded = self.proc_scan_demanded();
         if !self.proc_scan_inflight
@@ -704,6 +707,9 @@ impl App {
         let repaired_location = if has_active_workspace {
             let repaired_location = self.follow_active_file_root() || repaired_location;
             self.schedule_runtime_scans(now, clients_attached);
+            if clients_attached {
+                self.retry_pending_git_status(now);
+            }
             repaired_location
         } else {
             repaired_location

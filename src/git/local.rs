@@ -10,9 +10,17 @@ use super::model::{
     BranchInfo, Commit, CommitShow, Contributor, FileChange, RepoInfo, RepoStatus, Worktree,
 };
 
+/// A `git` command that never starts a file-monitor command named by the
+/// repository's own config, which `status` and `diff` would otherwise run.
+fn git() -> Command {
+    let mut command = Command::new("git");
+    command.args(["-c", "core.fsmonitor=false"]);
+    command
+}
+
 /// Run `git <args>` in `cwd`, returning stdout (trimmed of a trailing newline).
 fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::platform::no_window(Command::new("git").args(args).current_dir(cwd))
+    let out = crate::platform::no_window(git().args(args).current_dir(cwd))
         .output()
         .map_err(|e| format!("git not found: {e}"))?;
     if !out.status.success() {
@@ -450,7 +458,7 @@ pub enum MergeOutcome {
 /// Like [`run`] but returns the exit status + streams instead of erroring on a
 /// non-zero exit — a merge "fails" on conflict, but we need its output to react.
 fn run_status(cwd: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
-    let out = crate::platform::no_window(Command::new("git").args(args).current_dir(cwd))
+    let out = crate::platform::no_window(git().args(args).current_dir(cwd))
         .output()
         .map_err(|e| format!("git not found: {e}"))?;
     Ok((
@@ -1164,8 +1172,20 @@ pub fn file_changes(path: &Path) -> Vec<ChangeSpan> {
         return Vec::new();
     };
     // `--` separates the pathspec, so a file named like a flag cannot be read as
-    // one. This is argv, not a shell, so there is nothing to quote.
-    let out = match run(dir, &["diff", "-U0", "--no-color", "--", p]) {
+    // one. This is argv, not a shell, so there is nothing to quote. Git's own
+    // diff only: never an external or text-conversion command from config.
+    let out = match run(
+        dir,
+        &[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            p,
+        ],
+    ) {
         Ok(o) => o,
         Err(_) => return Vec::new(),
     };

@@ -66,14 +66,8 @@ impl App {
     /// there is nothing to do (a few `HashSet` checks), and a no-op when the dock
     /// isn't mounted.
     pub fn ensure_file_tree(&mut self) {
-        let dock_visible =
-            self.client_files_visible || self.sidebars.side_of(&DockKind::Files).is_some();
-        let diff_visible = self
-            .layout()
-            .leaves()
-            .into_iter()
-            .any(|id| matches!(self.views.get(&id), Some(ViewKind::Diff(_))));
-        if !dock_visible && !diff_visible {
+        let dock_visible = self.files_dock_visible();
+        if !dock_visible && !self.diff_view_visible() {
             return;
         }
         let cwd = self.ws().cwd.clone();
@@ -107,9 +101,7 @@ impl App {
     /// scan it schedules stay on worker threads. Returns whether it re-rooted,
     /// so the caller repaints the dock's loading state right away.
     pub(crate) fn follow_active_file_root(&mut self) -> bool {
-        let dock_visible =
-            self.client_files_visible || self.sidebars.side_of(&DockKind::Files).is_some();
-        if !dock_visible || self.file_tree.root() == self.ws().cwd.as_path() {
+        if !self.files_dock_visible() || self.file_tree.root() == self.ws().cwd.as_path() {
             return false;
         }
         self.ensure_file_tree();
@@ -1381,12 +1373,31 @@ impl App {
         }
     }
 
+    /// Whether the FILES dock is shown by a client or a sidebar.
+    fn files_dock_visible(&self) -> bool {
+        self.client_files_visible || self.sidebars.side_of(&DockKind::Files).is_some()
+    }
+
+    /// Whether a DIFF view is open in the active tab.
+    fn diff_view_visible(&self) -> bool {
+        self.layout()
+            .leaves()
+            .into_iter()
+            .any(|id| matches!(self.views.get(&id), Some(ViewKind::Diff(_))))
+    }
+
+    /// Whether anything shows the shared FILES/DIFF Git status.
+    pub(super) fn files_or_diff_visible(&self) -> bool {
+        self.files_dock_visible() || self.diff_view_visible()
+    }
+
     /// After a create/rename/delete: re-read the tree, reveal the path, re-tint.
     pub(super) fn after_fs_change(&mut self, path: &Path) {
         self.file_tree.invalidate();
         self.load_pending_dirs();
         self.file_tree.reveal(path);
-        // Force a git re-tint on the next tick, not up to 2s later.
+        // Re-tint on the next tick, even after idle scans have slowed down.
+        self.note_git_status_activity();
         self.last_git_status_at = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(10))
             .unwrap_or_else(std::time::Instant::now);

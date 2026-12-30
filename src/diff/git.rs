@@ -14,6 +14,13 @@ use super::{DIFF_FILE_CAP, PATCH_BYTE_CAP, PATCH_LINE_BYTE_CAP, PATCH_LINE_CAP};
 
 const STATUS_BYTE_CAP: usize = 16 * 1024 * 1024;
 
+/// Whether a `scan` error means the folder is not inside a Git repository.
+/// Git runs with `LC_ALL=C`, so its message is fixed English text. Older Git
+/// versions capitalize it.
+pub fn is_not_a_repository(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("not a git repository")
+}
+
 pub fn scan(root: &Path, generation: u64) -> Result<DiffSnapshot, String> {
     scan_with_untracked_cap(root, generation, STATUS_BYTE_CAP)
 }
@@ -709,6 +716,10 @@ fn run_git_bytes_truncating(
         .arg("color.ui=false")
         .arg("-c")
         .arg("core.quotepath=false")
+        // A repository's own config can name a file-monitor command, and
+        // `status` and `diff` would run it. Background scans never do.
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .args(args)
         .current_dir(cwd)
         .env("LC_ALL", "C")

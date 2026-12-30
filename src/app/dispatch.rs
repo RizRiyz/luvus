@@ -181,8 +181,18 @@ impl App {
             "pane.list" => self.api_pane_list(method, p),
             "pane.split" => self.api_pane_split(method, p),
             "pane.move" => self.api_pane_move(method, p),
-            "pane.run" => self.api_pane_run(method, p),
-            "pane.send_input" => self.api_pane_send_input(method, p),
+            "pane.run" => {
+                let target = self.resolve_pane(p).ok().flatten();
+                let result = self.api_pane_run(method, p);
+                self.note_pane_input(&result, target);
+                result
+            }
+            "pane.send_input" => {
+                let target = self.resolve_pane(p).ok().flatten();
+                let result = self.api_pane_send_input(method, p);
+                self.note_pane_input(&result, target);
+                result
+            }
             "pane.read" => self.api_pane_read(method, p),
             // Global scrollback search (docs/63): scan every pane's retained
             // output. Returns matches with the scroll offset that lands on each,
