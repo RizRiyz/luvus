@@ -40,8 +40,8 @@ Install is deliberately a conversation, not a one-shot. It:
 
 1. Shallow-clones the repo to a staging directory.
 2. **Prints every command the module declares** and asks you to confirm.
-3. Runs any `[[build]]` steps with a **scrubbed environment** (no `LUVUS_*` and no
-   socket access), so a build script can't drive your session.
+3. Runs any `[[build]]` steps without Luvus's control variables (`LUVUS_*`).
+   A build still runs as you, so review its commands like any script.
 4. Verifies the manifest didn't change during the build.
 5. Moves the checkout into luvus-managed storage and records the exact commit.
 
@@ -77,7 +77,7 @@ luvus module update owner/repo --ref v1.2
 
 Select the session that owns the module; its server must be running and support
 `module.update`. The CLI downloads and builds a separate checkout using the same
-command preview, approval prompt, scrubbed build environment, and manifest
+command preview, approval prompt, build without `LUVUS_*` variables, and manifest
 immutability check as installation. `--yes` skips approval only for trusted
 sources. No background update checks or automatic upgrades run.
 
@@ -219,7 +219,7 @@ deal as an editor extension or a shell plugin, and the same judgment applies.
 What luvus does for you:
 
 - Shows every declared command before an install, and waits for confirmation.
-- Runs build steps with a scrubbed environment and no socket access.
+- Runs build steps without Luvus's control variables (`LUVUS_*`).
 - Refuses an install if the manifest changed after you saw the preview.
 - Pins the installed commit, so a later force-push doesn't change what you ran.
 - Keeps each module's config and state in its own directory.

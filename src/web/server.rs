@@ -30,6 +30,9 @@ const MAX_CLIENTS: usize = 8;
 /// authority, but each one costs a task and a socket, so their number is capped
 /// separately from authenticated clients.
 const MAX_PENDING: usize = 16;
+/// How long a refused WebSocket may take to receive its error and close. A
+/// peer that never reads cannot keep its pending slot past this.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_STREAMS: usize = 3;
 const OUTBOUND_FRAMES: usize = 128;
@@ -412,6 +415,20 @@ fn offered_credentials(headers: &HeaderMap) -> OfferedCredentials {
     offered
 }
 
+/// Sends one error frame and a close, within [`REFUSAL_TIMEOUT`].
+async fn refuse(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: &str,
+    message: &str,
+) {
+    let refusal = async {
+        let frame = json!({"type": "error", "code": code, "message": message});
+        let _ = sink.send(text_message(frame)).await;
+        let _ = sink.send(Message::Close(None)).await;
+    };
+    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, refusal).await;
+}
+
 /// Tickets and pairing codes are base64url tokens.
 fn credential_token(value: &str) -> bool {
     (1..=128).contains(&value.len())
@@ -427,15 +444,16 @@ async fn client(
     offered: OfferedCredentials,
 ) {
     let (mut sink, mut source) = socket.split();
+    // A page loaded from an older bridge offers no subprotocol. Tickets live in
+    // memory, so its ticket ended when that bridge stopped; `forbidden` makes it
+    // stop retrying and show how to pair again.
     if !offered.current {
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "reload_required",
-                "message": "Reload this page to finish updating Luvus Web",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(
+            &mut sink,
+            "forbidden",
+            "Reload this page to finish updating Luvus Web",
+        )
+        .await;
         return;
     }
     let authentication = offered.well_formed.then(|| {
@@ -446,32 +464,23 @@ async fn client(
             .authenticate(offered.code.as_deref(), offered.ticket.as_deref())
     });
     let Some(authentication) = authentication.flatten() else {
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "forbidden",
-                "message": "Pairing or ticket was rejected",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(&mut sink, "forbidden", "Pairing or ticket was rejected").await;
         return;
     };
-    // Idle or rejected upgrades must never occupy the authenticated client
-    // budget. Their only lifetime is the bounded authentication timeout above.
+    // Rejected upgrades never occupy the authenticated client budget, and are
+    // closed within `REFUSAL_TIMEOUT`.
     let Some(_connection) = ConnectionGuard::acquire(&state.connected, MAX_CLIENTS) else {
         state
             .authority
             .lock()
             .expect("browser authority poisoned")
             .rollback(authentication);
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "connection_limit",
-                "message": "Authenticated browser capacity is full",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(
+            &mut sink,
+            "connection_limit",
+            "Authenticated browser capacity is full",
+        )
+        .await;
         return;
     };
     // Authenticated: this socket now counts against the client budget instead.
@@ -480,14 +489,7 @@ async fn client(
     // proof and sending ready cannot be missed by an otherwise idle tab.
     let mut devices = state.devices.subscribe();
     let Some(_live) = LiveTicket::open(&state.authority, authentication.ticket_digest) else {
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "forbidden",
-                "message": "Pairing or ticket was rejected",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(&mut sink, "forbidden", "Pairing or ticket was rejected").await;
         return;
     };
     let authority = state.uhp.authority();

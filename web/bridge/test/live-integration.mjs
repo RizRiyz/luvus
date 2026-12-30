@@ -33,6 +33,8 @@ try {
       LUVUS_SESSION: session,
       LUVUS_WEB_PORT: "0",
       LUVUS_WEB_CONTROL: "1",
+      // Stands for a tunnel the bridge was started for.
+      LUVUS_WEB_ORIGINS: "https://phone.example",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -45,6 +47,11 @@ try {
   const socketUrl = `${page.protocol === "https:" ? "wss:" : "ws:"}//${page.host}/bridge`;
 
   await assert.rejects(connect(socketUrl, "https://invalid.example", { code }));
+  await assert.rejects(
+    connect(socketUrl, origin, { code }, undefined, "rebound.example"),
+    /rejected with 403/,
+    "an unknown host name is refused",
+  );
   const { socket: first, ready } = await authenticate(socketUrl, origin, { code });
   assert.equal(ready.authority.mode, "control");
   assert.ok(ready.ticket);
@@ -56,6 +63,11 @@ try {
   assert.equal(deviceStatus.paired_devices, 1);
   assert.equal(deviceStatus.max_devices, 2);
   assert.equal(deviceStatus.public_url, null);
+  await assert.rejects(
+    request(socket, "elsewhere-url", "web.devices.set_public_url", { url: "https://elsewhere.example" }),
+    /^Error: forbidden/,
+    "pairing links never point at an address the bridge does not answer to",
+  );
   const publicStatus = await request(socket, "public-url", "web.devices.set_public_url", {
     url: "https://phone.example",
   });
@@ -64,7 +76,14 @@ try {
   assert.equal(phonePairing.type, "browser_device_pairing");
   assert.equal(phonePairing.url, `https://phone.example/#pair=${encodeURIComponent(phonePairing.code)}`);
   const pairedDeviceEvent = waitFor(socket, (frame) => frame.type === "devices" && frame.devices?.paired_devices === 2);
-  const { socket: phone, ready: phoneReady } = await authenticate(socketUrl, origin, { code: phonePairing.code });
+  // The phone opens the generated address, which the tunnel forwards here.
+  const phoneUrl = new URL(phonePairing.url);
+  const { socket: phone, ready: phoneReady } = await authenticate(
+    socketUrl,
+    phoneUrl.origin,
+    { code: phonePairing.code },
+    phoneUrl.host,
+  );
   assert.ok(phoneReady.ticket);
   const phoneCapabilities = await request(phone, "phone-caps", "uhp.capabilities", {});
   assert.equal(phoneCapabilities.type, "uhp_capabilities");
@@ -291,18 +310,19 @@ function bridgeProtocols(credential) {
   ];
 }
 
-async function authenticate(url, origin, credential) {
+async function authenticate(url, origin, credential, host) {
   let ready;
   const socket = await connect(url, origin, credential, (opening) => {
     // The bridge answers as the socket opens, so listen before it does.
     ready = waitFor(opening, (frame) => frame.type === "ready");
-  });
+  }, host);
   return { socket, ready: await ready };
 }
 
-function connect(url, origin, credential, beforeOpen = () => {}) {
+/** `host` sends another Host header, as a tunnel forwarding a public name does. */
+function connect(url, origin, credential, beforeOpen = () => {}, host = undefined) {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, bridgeProtocols(credential), { origin });
+    const socket = new WebSocket(url, bridgeProtocols(credential), { origin, ...(host ? { headers: { host } } : {}) });
     beforeOpen(socket);
     const timer = setTimeout(() => { socket.terminate(); reject(new Error("WebSocket connection timed out")); }, 5_000);
     socket.once("open", () => { clearTimeout(timer); resolve(socket); });

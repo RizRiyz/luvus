@@ -45,7 +45,8 @@ try {
   sockets.add(outdated);
   const reload = waitFor(outdated, (frame) => frame.type === "error");
   await opened(outdated);
-  assert.equal((await reload).code, "reload_required");
+  // `forbidden` is the code that page's client stops retrying on.
+  assert.equal((await reload).code, "forbidden");
 
   const capabilities = await request(socket, "capabilities", "uhp.capabilities", {});
   assert.equal(capabilities.type, "uhp_capabilities");

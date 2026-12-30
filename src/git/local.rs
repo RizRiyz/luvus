@@ -75,7 +75,12 @@ pub fn repo_check(cwd: &Path) -> RepoCheck {
         // surface instead of being folded into the same silent no-op.
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("not a git repository") {
+            // A bare repository has no work tree. Background Git refuses to
+            // open one (`safe.bareRepository=explicit`); that is not a fault,
+            // and the caller still tries the pane's own checkout.
+            if stderr.contains("not a git repository")
+                || stderr.contains("cannot use bare repository")
+            {
                 RepoCheck::NotRepo
             } else {
                 RepoCheck::Error(stderr.trim().to_string())
@@ -669,6 +674,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// A bare repository is not a work tree. Background Git refuses to open
+    /// it, and that must stay a quiet `NotRepo`, so the git tab can still use
+    /// a linked checkout the pane moved into.
+    #[test]
+    fn repo_check_treats_a_bare_repository_as_not_a_repo() {
+        use super::{repo_check, RepoCheck};
+
+        let dir = std::env::temp_dir().join(format!("luvus-rc-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::process::Command::new("git")
+            .args(["init", "-q", "--bare", dir.to_str().unwrap()])
+            .env_remove("GIT_DIR")
+            .output()
+            .unwrap();
+
+        assert!(matches!(repo_check(&dir), RepoCheck::NotRepo));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `.git` with a malformed config makes `git rev-parse` exit non-zero

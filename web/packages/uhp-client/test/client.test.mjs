@@ -111,3 +111,18 @@ test("direction controls never reach the page from a frame", async () => {
   const plain = parseFrame('{"type":"pong"}');
   assert.deepEqual(plain, { type: "pong" });
 });
+
+test("terminal text keeps direction controls for its cursor offset", async () => {
+  const { parseFrame } = await import("../dist/index.js");
+  const frame = parseFrame(JSON.stringify({
+    type: "stream.frame",
+    stream_id: "control",
+    frame: {
+      event: "terminal.frame",
+      data: { text: "a\u202Eb", cursor: { offset: 3, padding_cells: 0 }, pane_id: "p\u202E1" },
+    },
+  }));
+  assert.equal(frame.frame.data.text, "a\u202Eb");
+  assert.equal(frame.frame.data.cursor.offset, 3);
+  assert.equal(frame.frame.data.pane_id, "p1");
+});

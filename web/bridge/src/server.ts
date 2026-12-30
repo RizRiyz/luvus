@@ -9,6 +9,7 @@ import { BrowserAuthority } from "./auth.js";
 import { UhpAccess, type UpstreamStream } from "./uhp.js";
 
 const MAX_CLIENTS = 8;
+const REFUSAL_TIMEOUT_MS = 2_000;
 // The browser bridge's WebSocket subprotocol. Credentials arrive as two more,
 // `luvus.ticket.<ticket>` and `luvus.code.<code>`, so a socket that cannot
 // authenticate is closed as it opens. See src/web/server.rs.
@@ -159,20 +160,17 @@ export class BridgeServer {
 
   /** Authenticate from the upgrade's subprotocols, as the socket opens. */
   #authenticate(socket: WebSocket, state: ClientState, offered: OfferedCredentials): void {
-    if (!offered.current) {
-      send(socket, { type: "error", code: "reload_required", message: "Reload this page to finish updating Luvus Web" });
-      return socket.close(1008, "reload required");
-    }
+    // A page loaded from an older bridge offers no subprotocol. Its ticket
+    // ended with that bridge; `forbidden` makes it stop retrying and show how
+    // to pair again.
+    if (!offered.current) return refuse(socket, "forbidden", "Reload this page to finish updating Luvus Web");
     const result = offered.wellFormed
       ? this.authority.authenticate({
         ...(offered.code !== undefined ? { code: offered.code } : {}),
         ...(offered.ticket !== undefined ? { ticket: offered.ticket } : {}),
       })
       : { accepted: false as const };
-    if (!result.accepted || !result.ticketDigest) {
-      send(socket, { type: "error", code: "forbidden", message: "Pairing or ticket was rejected" });
-      return socket.close(1008, "authentication rejected");
-    }
+    if (!result.accepted || !result.ticketDigest) return refuse(socket, "forbidden", "Pairing or ticket was rejected");
     state.authenticated = true;
     state.ticketDigest = result.ticketDigest;
     if (result.expiresAt !== undefined) {
@@ -313,11 +311,19 @@ export class BridgeServer {
         || (params.url !== null && typeof params.url !== "string")) {
         return send(socket, { type: "response", id, error: { code: "invalid_params", message: "Public URL must be an HTTP(S) origin without a path" } });
       }
+      let url: string | undefined;
       try {
-        this.#publicUrl = params.url === null ? undefined : normalizePublicUrl(params.url);
+        url = params.url === null ? undefined : normalizePublicUrl(params.url);
       } catch {
         return send(socket, { type: "response", id, error: { code: "invalid_params", message: "Public URL must be an HTTP(S) origin without a path" } });
       }
+      // Only an address this bridge already answers to, as in the native
+      // bridge. Any other could not reach it, and would hand the next device's
+      // pairing code to whoever runs that site.
+      if (url !== undefined && !hostAllowed(new URL(url).host, this.port, this.config)) {
+        return send(socket, { type: "response", id, error: { code: "forbidden", message: "Use an address this bridge answers to. Start the bridge with it in LUVUS_WEB_ORIGINS or LUVUS_WEB_PUBLIC_URL" } });
+      }
+      this.#publicUrl = url;
       send(socket, { type: "response", id, result: deviceStatus(this.authority.status(), this.#publicUrl) });
       this.#broadcastDevices();
       return;
@@ -507,6 +513,21 @@ function parseClientFrame(raw: RawData): Record<string, unknown> {
   const value: unknown = JSON.parse(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid bridge message");
   return value as Record<string, unknown>;
+}
+
+/**
+ * Sends one error frame, then drops the connection once it is written. A
+ * refused client counts against `MAX_CLIENTS` until its socket is gone, so it
+ * must not be able to stay by ignoring a close handshake.
+ */
+function refuse(socket: WebSocket, code: string, message: string): void {
+  const timer = setTimeout(() => socket.terminate(), REFUSAL_TIMEOUT_MS);
+  timer.unref();
+  if (socket.readyState !== WebSocket.OPEN) return socket.terminate();
+  socket.send(JSON.stringify({ type: "error", code, message }), () => {
+    clearTimeout(timer);
+    socket.terminate();
+  });
 }
 
 function send(socket: WebSocket, frame: object): void {

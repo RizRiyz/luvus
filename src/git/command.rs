@@ -7,8 +7,11 @@
 //!
 //! - `safe.bareRepository=explicit`: a project can commit a folder laid out as
 //!   a bare repository, with its own config. Without this, Git uses that folder
-//!   as the repository whenever the working folder is inside it.
-//! - `core.fsmonitor=false`: never a file-monitor command.
+//!   as the repository whenever the working folder is inside it. Git 2.38 and
+//!   later honor it; older Git ignores the setting.
+//! - `core.fsmonitor=` (empty): never a file-monitor command. Empty rather
+//!   than `false`, because Git before 2.36 reads the value as a program path
+//!   and would start a program named `false`; every version reads empty as off.
 //! - `log.showSignature=false`: `git log` never runs a signature program.
 //! - `--no-optional-locks` and `diff.autoRefreshIndex=false`: neither `status`
 //!   nor `diff` rewrites the index. That write would wake the repository watch
@@ -29,7 +32,7 @@ pub(crate) const BACKGROUND_OPTIONS: [&str; 9] = [
     "-c",
     "diff.autoRefreshIndex=false",
     "-c",
-    "core.fsmonitor=false",
+    "core.fsmonitor=",
     "-c",
     "safe.bareRepository=explicit",
     "-c",
@@ -47,6 +50,7 @@ pub(crate) fn background() -> Command {
 #[cfg(all(test, unix))]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     use super::background;
 
@@ -69,15 +73,39 @@ mod tests {
         }
     }
 
-    /// Plain Git, isolated from the user's global and system config.
-    fn plain_git(dir: &Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(args)
+    /// Runs in `dir` only: no global or system config, and no repository
+    /// chosen by the environment (a `GIT_DIR` exported by a Git hook would
+    /// otherwise point every fixture at that repository).
+    fn isolated(mut command: Command, dir: &Path) -> Command {
+        command
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    /// Plain Git, as the user would run it.
+    fn plain(dir: &Path) -> Command {
+        isolated(Command::new("git"), dir)
+    }
+
+    /// Git as Luvus runs it in the background.
+    fn ours(dir: &Path) -> Command {
+        isolated(background(), dir)
+    }
+
+    fn plain_git(dir: &Path, args: &[&str]) {
+        let output = plain(dir).args(args).output().unwrap();
         assert!(
             output.status.success(),
             "git {args:?}: {}",
@@ -90,6 +118,29 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, text).unwrap();
+    }
+
+    /// A script that creates `marker` when run.
+    fn marker_program(path: &Path, marker: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        write(
+            path,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        );
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn committed_repository(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        plain_git(&repo, &["init", "-q"]);
+        plain_git(&repo, &["config", "user.email", "t@t"]);
+        plain_git(&repo, &["config", "user.name", "t"]);
+        write(&repo.join("same"), "a\n");
+        write(&repo.join("edited"), "x\n");
+        plain_git(&repo, &["add", "same", "edited"]);
+        plain_git(&repo, &["commit", "-qm", "init"]);
+        repo
     }
 
     /// A folder committed to look like a bare repository, as a cloned project
@@ -119,27 +170,18 @@ mod tests {
         let marker = scratch.0.join("RAN");
         let bare = embedded_bare_repository(&scratch.0, &marker);
         // Control: plain Git does use the folder as a repository.
-        let plain = std::process::Command::new("git")
+        let control = plain(&bare)
             .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(&bare)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "true");
+        assert_eq!(String::from_utf8_lossy(&control.stdout).trim(), "true");
 
-        let status = background()
+        let status = ours(&bare)
             .args(["status", "--porcelain=v2"])
-            .current_dir(&bare)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
-        let files = background()
+        let files = ours(&bare)
             .args(["ls-files", "-co", "--exclude-standard"])
-            .current_dir(&bare)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
 
@@ -149,26 +191,41 @@ mod tests {
     }
 
     #[test]
-    fn background_git_diff_leaves_the_index_alone() {
-        let scratch = Scratch::new("refresh");
-        let repo = scratch.0.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        plain_git(&repo, &["init", "-q"]);
-        write(&repo.join("same"), "a\n");
-        write(&repo.join("edited"), "x\n");
-        plain_git(&repo, &["add", "same", "edited"]);
+    fn background_git_never_runs_a_file_monitor_from_repository_config() {
+        let scratch = Scratch::new("fsmonitor");
+        let marker = scratch.0.join("RAN");
+        let repo = committed_repository(&scratch.0);
+        let program = scratch.0.join("monitor.sh");
+        marker_program(&program, &marker);
         plain_git(
             &repo,
-            &[
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "commit",
-                "-qm",
-                "init",
-            ],
+            &["config", "core.fsmonitor", program.to_str().unwrap()],
         );
+        // Control: plain `git status` starts the configured program.
+        let _ = plain(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(marker.exists(), "control: plain git status did not run it");
+        std::fs::remove_file(&marker).unwrap();
+
+        let status = ours(&repo)
+            .args(["status", "--porcelain=v2"])
+            .output()
+            .unwrap();
+
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert!(!marker.exists(), "git status started the file monitor");
+    }
+
+    #[test]
+    fn background_git_diff_leaves_the_index_alone() {
+        let scratch = Scratch::new("refresh");
+        let repo = committed_repository(&scratch.0);
         let index = repo.join(".git").join("index");
         let before = std::fs::read(&index).unwrap();
         // Only the time changes on one file; the other really changes.
@@ -181,11 +238,8 @@ mod tests {
             .unwrap();
         write(&repo.join("edited"), "x\ny\n");
 
-        let diff = background()
+        let diff = ours(&repo)
             .args(["diff", "--numstat", "--no-ext-diff", "--no-textconv"])
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
 
@@ -202,31 +256,16 @@ mod tests {
     fn background_git_log_never_runs_a_signature_program() {
         let scratch = Scratch::new("signature");
         let marker = scratch.0.join("RAN");
-        let repo = scratch.0.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        plain_git(&repo, &["init", "-q"]);
-        plain_git(&repo, &["config", "user.email", "t@t"]);
-        plain_git(&repo, &["config", "user.name", "t"]);
-        write(&repo.join("a"), "a\n");
-        plain_git(&repo, &["add", "a"]);
-        plain_git(&repo, &["commit", "-qm", "a"]);
+        let repo = committed_repository(&scratch.0);
         // `log.showSignature` makes `git log` run the signature program for
         // every commit, signed or not, when the commit has a signature header.
         plain_git(&repo, &["config", "log.showSignature", "true"]);
         let program = scratch.0.join("gpg.sh");
-        write(
-            &program,
-            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-        );
+        marker_program(&program, &marker);
         plain_git(&repo, &["config", "gpg.program", program.to_str().unwrap()]);
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         // A signature header, so plain `git log` would call the program.
-        let raw = std::process::Command::new("git")
+        let raw = plain(&repo)
             .args(["cat-file", "commit", "HEAD"])
-            .current_dir(&repo)
             .output()
             .unwrap()
             .stdout;
@@ -235,9 +274,8 @@ mod tests {
         let signed = format!(
             "{headers}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n{message}"
         );
-        let mut hash = std::process::Command::new("git")
+        let mut hash = plain(&repo)
             .args(["hash-object", "-t", "commit", "-w", "--stdin"])
-            .current_dir(&repo)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -253,11 +291,8 @@ mod tests {
         let oid = String::from_utf8(hash.wait_with_output().unwrap().stdout).unwrap();
         plain_git(&repo, &["update-ref", "HEAD", oid.trim()]);
         // Control: plain `git log` does start the program here.
-        let _ = std::process::Command::new("git")
+        let _ = plain(&repo)
             .args(["log", "--no-color", "-n1", "--pretty=format:%h %s"])
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(
@@ -266,11 +301,8 @@ mod tests {
         );
         std::fs::remove_file(&marker).unwrap();
 
-        let log = background()
+        let log = ours(&repo)
             .args(["log", "--no-color", "-n1", "--pretty=format:%h %s"])
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
 

@@ -1,6 +1,6 @@
 //! `luvus module install owner/repo[/sub]` (docs/13 MOD-4): shallow-clone a git
 //! source into a staging dir, **preview every command + confirm**, run
-//! `[[build]]` with a scrubbed env, verify the manifest didn't change, then
+//! `[[build]]` without `LUVUS_*` variables, verify the manifest didn't change, then
 //! atomically move it into the managed modules dir with a pinned commit. The CLI
 //! registers the result over the socket. Rolls back the staging dir on any error.
 
@@ -155,7 +155,7 @@ fn install_inner(
         bail!("aborted");
     }
 
-    // 4. Run [[build]] with a scrubbed environment (no LUVUS_*/socket access).
+    // 4. Run [[build]] without LUVUS_*/BOHAY_* variables (see `run_build`).
     // A step gated to other platforms is skipped, so one manifest can carry
     // both a `npm.cmd` step for Windows and a `make` step for Unix.
     for b in &manifest.build {
@@ -335,8 +335,9 @@ fn confirm() -> Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
-/// Run a build command in `dir` with a scrubbed environment and no socket
-/// access, so build steps cannot inherit current or retired control data.
+/// Run a build command in `dir` without Luvus's control variables, so build
+/// steps do not inherit current or retired control data. The build still runs
+/// as the user, with the rest of the environment.
 fn run_build(dir: &Path, argv: &[String]) -> Result<()> {
     let Some((program, args)) = argv.split_first() else {
         bail!("empty build command");

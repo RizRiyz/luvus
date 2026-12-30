@@ -291,11 +291,17 @@ export class BridgeClient extends EventTarget {
 // branches, agent names and terminal text all reach the page as frames, and one
 // of these characters would let a label display as different text, such as one
 // pane's title passing for another's. Terminals do not reorder text for them
-// either, so they are removed once, here, for every frame.
+// either, so they are removed here for every frame, and from terminal text as
+// the terminal view draws it.
 const DIRECTION_CONTROL = /[\u202A-\u202E\u2066-\u2069]/;
 const DIRECTION_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
 // The same characters written as JSON escapes.
 const ESCAPED_DIRECTION_CONTROL = /\\u20(?:2[a-eA-E]|6[6-9])/;
+
+/** `text` without Unicode direction controls. */
+export function stripDirectionControls(text: string): string {
+  return text.replace(DIRECTION_CONTROLS, "");
+}
 
 export function withoutDirectionControls<T>(value: T): T {
   if (typeof value === "string") return value.replace(DIRECTION_CONTROLS, "") as T;
@@ -316,11 +322,26 @@ export function withoutDirectionControls<T>(value: T): T {
   return value;
 }
 
+/**
+ * Every string loses its direction controls except terminal text. A terminal
+ * frame's cursor offset counts them, so the terminal view drops them as it
+ * draws and the caret stays where the server put it.
+ */
+function withoutFrameDirectionControls(parsed: unknown): unknown {
+  const frame = parsed as { type?: unknown; frame?: { event?: unknown; data?: { text?: unknown } } } | null;
+  const data = frame?.type === "stream.frame" && frame.frame?.event === "terminal.frame" ? frame.frame.data : undefined;
+  const clean = withoutDirectionControls(parsed);
+  if (data && typeof data.text === "string") {
+    (clean as { frame: { data: { text: string } } }).frame.data.text = data.text;
+  }
+  return clean;
+}
+
 export function parseFrame(raw: unknown): ServerFrame {
   if (typeof raw !== "string") throw new BridgeError("Binary bridge frame rejected", "invalid_frame");
   let parsed: unknown = JSON.parse(raw);
   // Most frames contain none, and skip the walk.
-  if (DIRECTION_CONTROL.test(raw) || ESCAPED_DIRECTION_CONTROL.test(raw)) parsed = withoutDirectionControls(parsed);
+  if (DIRECTION_CONTROL.test(raw) || ESCAPED_DIRECTION_CONTROL.test(raw)) parsed = withoutFrameDirectionControls(parsed);
   if (!parsed || typeof parsed !== "object" || typeof (parsed as { type?: unknown }).type !== "string") {
     throw new BridgeError("Invalid bridge frame", "invalid_frame");
   }
