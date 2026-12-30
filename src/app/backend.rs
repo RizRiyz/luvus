@@ -105,16 +105,20 @@ impl App {
     }
 
     pub(super) fn handle_terminal_backend(&mut self, req: &ApiRequest) -> String {
-        let result = self.dispatch_terminal_backend(&req.method, &req.params);
-        if matches!(
+        let input = matches!(
             req.method.as_str(),
             "terminal.backend.type_literal"
                 | "terminal.backend.paste_text"
                 | "terminal.backend.submit_text"
                 | "terminal.backend.send_key"
-        ) {
+        );
+        let target = input
+            .then(|| self.resolve_backend_runtime(&req.params, true).ok())
+            .flatten();
+        let result = self.dispatch_terminal_backend(&req.method, &req.params);
+        if input {
             // Input written to a pane can change files, like typing.
-            self.note_pane_input_result(&result);
+            self.note_pane_input(&result, target);
         }
 
         match result {

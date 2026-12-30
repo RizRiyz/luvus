@@ -2908,6 +2908,28 @@ fn input_sent_through_the_api_counts_as_typing() {
     assert_eq!(app.git_status_interval, GIT_STATUS_MIN_INTERVAL);
 }
 
+#[test]
+fn api_input_to_a_background_workspace_leaves_the_active_scans_alone() {
+    let _env = crate::persist::test_env("diff-status-api-background");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let background = app.layout().focus.0.to_string();
+    let other = add_test_workspace(&mut app, std::env::temp_dir());
+    app.active_ws = other;
+
+    app.git_status_interval = GIT_STATUS_MAX_INTERVAL;
+    app.dispatch(
+        "pane.send_input",
+        &serde_json::json!({"pane": background, "text": "x"}),
+    )
+    .unwrap();
+
+    assert_eq!(
+        app.git_status_interval, GIT_STATUS_MAX_INTERVAL,
+        "the active workspace saw no input"
+    );
+}
+
 #[cfg(unix)]
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

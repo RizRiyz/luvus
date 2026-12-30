@@ -344,9 +344,17 @@ impl App {
         self.git_status_interval = GIT_STATUS_MIN_INTERVAL;
     }
 
-    /// Input sent to a pane through the API counts as typing once it lands.
-    pub(super) fn note_pane_input_result<T, E>(&mut self, result: &Result<T, E>) {
-        if result.is_ok() {
+    /// Input sent to a pane through the API counts as typing once it lands,
+    /// but only for a pane in the active workspace: input to a background
+    /// workspace never speeds up the foreground scans.
+    pub(super) fn note_pane_input<T, E>(&mut self, result: &Result<T, E>, target: Option<PaneId>) {
+        let in_active_workspace = target.is_some_and(|id| {
+            self.ws()
+                .tabs
+                .iter()
+                .any(|tab| tab.layout.leaves().contains(&id))
+        });
+        if result.is_ok() && in_active_workspace {
             self.note_git_status_activity();
         }
     }

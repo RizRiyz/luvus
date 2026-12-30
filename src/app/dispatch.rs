@@ -182,13 +182,15 @@ impl App {
             "pane.split" => self.api_pane_split(method, p),
             "pane.move" => self.api_pane_move(method, p),
             "pane.run" => {
+                let target = self.resolve_pane(p).ok().flatten();
                 let result = self.api_pane_run(method, p);
-                self.note_pane_input_result(&result);
+                self.note_pane_input(&result, target);
                 result
             }
             "pane.send_input" => {
+                let target = self.resolve_pane(p).ok().flatten();
                 let result = self.api_pane_send_input(method, p);
-                self.note_pane_input_result(&result);
+                self.note_pane_input(&result, target);
                 result
             }
             "pane.read" => self.api_pane_read(method, p),
