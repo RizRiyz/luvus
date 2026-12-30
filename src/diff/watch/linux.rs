@@ -2,7 +2,7 @@
 //! for every folder Git can see and skips the ones it ignores. A repository
 //! too large for the per-user watch limit falls back to timed scans.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +13,7 @@ use super::{classify, Relevance, Shared, Spec, WatchStatus};
 
 /// Most folders one watch may cover. Past this, timed scans are cheaper.
 const MAX_WATCHES: usize = 16_384;
-/// How often the first walk checks whether the watch was dropped.
+/// How often a folder walk checks whether the watch was dropped.
 const STOP_CHECK_EVERY: usize = 256;
 const WATCH_MASK: u32 = libc::IN_CREATE
     | libc::IN_DELETE
@@ -42,8 +42,7 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
     std::thread::Builder::new()
         .name("luvus-repo-watch".to_string())
         .spawn(move || {
-            let status = run(&root, &shared, &read);
-            if let Some(status) = status {
+            if let Some(status) = run(&root, &shared, &read) {
                 shared.set_status(status);
             }
         })
@@ -51,10 +50,18 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
     Some(Stop { _write: write })
 }
 
+/// How a step ended when it did not simply finish.
+enum Halt {
+    /// The app dropped the watch.
+    Stopped,
+    /// The watch cannot keep up; timed scans take over.
+    Failed,
+}
+
 /// Watch until stopped. Returns the status to report when the loop ends on
 /// its own, or `None` when the app stopped it.
 fn run(root: &Path, shared: &Shared, stop: &OwnedFd) -> Option<WatchStatus> {
-    let Ok(spec) = super::resolve_spec(root) else {
+    let Ok(spec) = super::resolve_spec(root, shared) else {
         return Some(WatchStatus::Failed);
     };
     let Some(mut watcher) = Inotify::new(spec) else {
@@ -62,10 +69,13 @@ fn run(root: &Path, shared: &Shared, stop: &OwnedFd) -> Option<WatchStatus> {
     };
     let roots = watcher.spec.roots.clone();
     for dir in &roots {
-        match watcher.add_tree(dir, Some(stop)) {
-            Walk::Done => {}
-            Walk::Stopped => return None,
-            Walk::Full => return Some(WatchStatus::Failed),
+        match watcher.add_tree(dir, shared, stop) {
+            Ok(()) => {}
+            Err(Halt::Stopped) => return None,
+            Err(Halt::Failed) => return Some(WatchStatus::Failed),
+        }
+        if let Some(wd) = watcher.wd_of(dir) {
+            watcher.root_watches.insert(wd);
         }
     }
     shared.activate();
@@ -94,8 +104,12 @@ fn run(root: &Path, shared: &Shared, stop: &OwnedFd) -> Option<WatchStatus> {
         if polls[1].revents != 0 {
             return None;
         }
-        if polls[0].revents & libc::POLLIN != 0 && !watcher.read_events(&mut buffer.0, shared) {
-            return Some(WatchStatus::Failed);
+        if polls[0].revents & libc::POLLIN != 0 {
+            match watcher.read_events(&mut buffer.0, shared, stop) {
+                Ok(()) => {}
+                Err(Halt::Stopped) => return None,
+                Err(Halt::Failed) => return Some(WatchStatus::Failed),
+            }
         }
     }
 }
@@ -103,16 +117,20 @@ fn run(root: &Path, shared: &Shared, stop: &OwnedFd) -> Option<WatchStatus> {
 #[repr(C, align(8))]
 struct EventBuffer([u8; 64 * 1024]);
 
-enum Walk {
-    Done,
-    Stopped,
-    Full,
+/// One decoded inotify event.
+struct Event {
+    wd: i32,
+    mask: u32,
+    path: Option<PathBuf>,
 }
 
 struct Inotify {
     fd: OwnedFd,
     spec: Spec,
     folders: HashMap<i32, PathBuf>,
+    /// Watches on the watched roots themselves. Losing one means the
+    /// checkout moved or was deleted, so the watch must start again.
+    root_watches: HashSet<i32>,
 }
 
 impl Inotify {
@@ -127,25 +145,30 @@ impl Inotify {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             spec,
             folders: HashMap::new(),
+            root_watches: HashSet::new(),
         })
     }
 
+    fn wd_of(&self, dir: &Path) -> Option<i32> {
+        self.folders
+            .iter()
+            .find(|(_, path)| path.as_path() == dir)
+            .map(|(wd, _)| *wd)
+    }
+
     /// Watch `dir` and every folder below it that Git does not ignore.
-    fn add_tree(&mut self, dir: &Path, stop: Option<&OwnedFd>) -> Walk {
+    fn add_tree(&mut self, dir: &Path, shared: &Shared, stop: &OwnedFd) -> Result<(), Halt> {
         let mut pending = vec![dir.to_path_buf()];
         let mut walked = 0usize;
         while let Some(dir) = pending.pop() {
             walked += 1;
-            if walked.is_multiple_of(STOP_CHECK_EVERY) && stop.is_some_and(stopped) {
-                return Walk::Stopped;
+            if walked.is_multiple_of(STOP_CHECK_EVERY) && stopped(stop) {
+                return Err(Halt::Stopped);
             }
-            if classify(&self.spec, &dir) == Relevance::Ignore {
+            if classify(&self.spec, &shared.ignored(), &dir) == Relevance::Ignore {
                 continue;
             }
-            match self.add_watch(&dir) {
-                Ok(()) => {}
-                Err(Full) => return Walk::Full,
-            }
+            self.add_watch(&dir)?;
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -157,12 +180,12 @@ impl Inotify {
                 }
             }
         }
-        Walk::Done
+        Ok(())
     }
 
-    fn add_watch(&mut self, dir: &Path) -> Result<(), Full> {
+    fn add_watch(&mut self, dir: &Path) -> Result<(), Halt> {
         if self.folders.len() >= MAX_WATCHES {
-            return Err(Full);
+            return Err(Halt::Failed);
         }
         let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
             return Ok(());
@@ -171,7 +194,7 @@ impl Inotify {
         let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), WATCH_MASK) };
         if wd < 0 {
             return match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ENOSPC) | Some(libc::ENOMEM) => Err(Full),
+                Some(libc::ENOSPC) | Some(libc::ENOMEM) => Err(Halt::Failed),
                 // A folder that vanished or cannot be read is skipped.
                 _ => Ok(()),
             };
@@ -181,10 +204,18 @@ impl Inotify {
         Ok(())
     }
 
-    /// Read and act on every queued event. Returns `false` if the watch
-    /// cannot keep up and timed scans must take over.
-    fn read_events(&mut self, buffer: &mut [u8], shared: &Shared) -> bool {
+    /// Read and act on every queued event, one buffer at a time, checking
+    /// between buffers whether the app dropped the watch.
+    fn read_events(
+        &mut self,
+        buffer: &mut [u8],
+        shared: &Shared,
+        stop: &OwnedFd,
+    ) -> Result<(), Halt> {
         loop {
+            if stopped(stop) {
+                return Err(Halt::Stopped);
+            }
             // SAFETY: `buffer` is valid for its full length.
             let read = unsafe {
                 libc::read(
@@ -195,22 +226,23 @@ impl Inotify {
             };
             if read < 0 {
                 return match std::io::Error::last_os_error().kind() {
-                    std::io::ErrorKind::WouldBlock => true,
+                    std::io::ErrorKind::WouldBlock => Ok(()),
                     std::io::ErrorKind::Interrupted => continue,
-                    _ => false,
+                    _ => Err(Halt::Failed),
                 };
             }
             if read == 0 {
-                return true;
+                return Ok(());
             }
-            if !self.handle_events(&buffer[..read as usize], shared) {
-                return false;
-            }
+            let events = self.decode(&buffer[..read as usize]);
+            self.handle_events(events, shared, stop)?;
         }
     }
 
-    fn handle_events(&mut self, bytes: &[u8], shared: &Shared) -> bool {
+    /// Decode one buffer into events with full paths.
+    fn decode(&self, bytes: &[u8]) -> Vec<Event> {
         let header = std::mem::size_of::<libc::inotify_event>();
+        let mut events = Vec::new();
         let mut offset = 0;
         while offset + header <= bytes.len() {
             // SAFETY: the bounds check above covers one header; it may not
@@ -223,42 +255,74 @@ impl Inotify {
                 break;
             }
             offset = name_end;
-            if event.mask & libc::IN_Q_OVERFLOW != 0 {
-                // Events were lost, and new folders may be unwatched.
-                shared.set_status(WatchStatus::Stale);
-                shared.signal();
-                continue;
-            }
-            if event.mask & libc::IN_IGNORED != 0 {
-                self.folders.remove(&event.wd);
-                continue;
-            }
-            let Some(dir) = self.folders.get(&event.wd) else {
-                continue;
-            };
             let name = &bytes[name_start..name_end];
             let name = &name[..name
                 .iter()
                 .position(|byte| *byte == 0)
                 .unwrap_or(name.len())];
-            let path = if name.is_empty() {
-                dir.clone()
-            } else {
-                dir.join(OsStr::from_bytes(name))
+            let path = self.folders.get(&event.wd).map(|dir| {
+                if name.is_empty() {
+                    dir.clone()
+                } else {
+                    dir.join(OsStr::from_bytes(name))
+                }
+            });
+            events.push(Event {
+                wd: event.wd,
+                mask: event.mask,
+                path,
+            });
+        }
+        events
+    }
+
+    fn handle_events(
+        &mut self,
+        events: Vec<Event>,
+        shared: &Shared,
+        stop: &OwnedFd,
+    ) -> Result<(), Halt> {
+        let appeared = libc::IN_CREATE | libc::IN_MOVED_TO;
+        let new_folders: Vec<PathBuf> = events
+            .iter()
+            .filter(|event| event.mask & libc::IN_ISDIR != 0 && event.mask & appeared != 0)
+            .filter_map(|event| event.path.clone())
+            .collect();
+        // Ask Git about new folders first, so a first `target/` is skipped
+        // before any watch is added inside it.
+        shared.note_new_folders(&self.spec, &new_folders);
+        for event in events {
+            if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                // Events were lost, and new folders may be unwatched.
+                shared.go_stale();
+                continue;
+            }
+            let lost_root = self.root_watches.contains(&event.wd)
+                && event.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED) != 0;
+            if event.mask & libc::IN_IGNORED != 0 {
+                self.folders.remove(&event.wd);
+            }
+            if lost_root {
+                // The checkout moved or was deleted. Whatever is at its path
+                // now needs a fresh watch.
+                self.root_watches.remove(&event.wd);
+                shared.go_stale();
+                continue;
+            }
+            if event.mask & libc::IN_IGNORED != 0 {
+                continue;
+            }
+            let Some(path) = event.path else {
+                continue;
             };
-            if event.mask & libc::IN_ISDIR != 0
-                && event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0
-                && matches!(self.add_tree(&path, None), Walk::Full)
-            {
-                return false;
+            if event.mask & libc::IN_ISDIR != 0 && event.mask & appeared != 0 {
+                self.add_tree(&path, shared, stop)?;
             }
             shared.handle(&self.spec, &path);
         }
-        true
+        Ok(())
     }
 }
-
-struct Full;
 
 /// Whether the app dropped the watch: its pipe end was closed.
 fn stopped(stop: &OwnedFd) -> bool {

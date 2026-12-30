@@ -21,7 +21,11 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use super::{Shared, WatchStatus};
+use super::{classify, Relevance, Shared, Spec, WatchStatus};
+
+/// `FILE_NOTIFY_INFORMATION` actions for an entry that appeared.
+const FILE_ACTION_ADDED: u32 = 1;
+const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
 
 /// 64 KiB, the largest buffer a network share accepts.
 const BUFFER_WORDS: usize = 16 * 1024;
@@ -84,7 +88,7 @@ pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
 /// Watch until stopped. Returns the status to report when the loop ends on
 /// its own, or `None` when the app stopped it.
 fn run(root: &Path, shared: &Shared, stop: &Handle) -> Option<WatchStatus> {
-    let Ok(spec) = super::resolve_spec(root) else {
+    let Ok(spec) = super::resolve_spec(root, shared) else {
         return Some(WatchStatus::Failed);
     };
     let mut folders = Vec::with_capacity(spec.roots.len());
@@ -118,13 +122,19 @@ fn run(root: &Path, shared: &Shared, stop: &Handle) -> Option<WatchStatus> {
             return Some(WatchStatus::Failed);
         };
         if bytes == 0 {
-            // The buffer overflowed and changes were lost: rescan.
-            shared.signal();
+            // The buffer overflowed and changes were lost, possibly to an
+            // ignore file.
+            shared.go_stale();
         } else {
-            let root = folder.root.clone();
-            each_path(&root, folder.bytes(bytes as usize), |path| {
-                shared.handle(&spec, &path);
-            });
+            let mut events = Vec::new();
+            each_record(
+                &folder.root,
+                folder.bytes(bytes as usize),
+                |action, path| {
+                    events.push((action, path));
+                },
+            );
+            handle_batch(&spec, shared, &events);
         }
         if !folder.request() {
             return Some(WatchStatus::Failed);
@@ -242,15 +252,35 @@ impl Drop for Folder {
     }
 }
 
-/// Call `f` with the full path of each `FILE_NOTIFY_INFORMATION` record.
-fn each_path(root: &Path, bytes: &[u8], mut f: impl FnMut(PathBuf)) {
+/// Ask Git about folders that appeared in this batch, then act on every
+/// path. Only added entries that are not already skipped are checked for
+/// being a folder, so build output inside `target/` costs nothing here.
+fn handle_batch(spec: &Spec, shared: &Shared, events: &[(u32, PathBuf)]) {
+    let new_folders: Vec<PathBuf> = events
+        .iter()
+        .filter(|(action, _)| matches!(*action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME))
+        .filter(|(_, path)| classify(spec, &shared.ignored(), path) != Relevance::Ignore)
+        .filter(|(_, path)| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .map(|(_, path)| path.clone())
+        .collect();
+    shared.note_new_folders(spec, &new_folders);
+    for (_, path) in events {
+        shared.handle(spec, path);
+    }
+}
+
+/// Call `f` with the action and full path of each
+/// `FILE_NOTIFY_INFORMATION` record.
+fn each_record(root: &Path, bytes: &[u8], mut f: impl FnMut(u32, PathBuf)) {
     let word = |at: usize| -> Option<usize> {
         let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
         Some(u32::from_ne_bytes(raw) as usize)
     };
     let mut offset = 0usize;
     loop {
-        let (Some(next), Some(name_len)) = (word(offset), word(offset + 8)) else {
+        let (Some(next), Some(action), Some(name_len)) =
+            (word(offset), word(offset + 4), word(offset + 8))
+        else {
             return;
         };
         let start = offset + 12;
@@ -263,7 +293,7 @@ fn each_path(root: &Path, bytes: &[u8], mut f: impl FnMut(PathBuf)) {
             .iter()
             .map(|pair| u16::from_ne_bytes(*pair))
             .collect();
-        f(root.join(OsString::from_wide(&units)));
+        f(action as u32, root.join(OsString::from_wide(&units)));
         if next == 0 {
             return;
         }

@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -101,18 +101,22 @@ const CREATE_FLAG_NO_DEFER: u32 = 0x02;
 const CREATE_FLAG_FILE_EVENTS: u32 = 0x10;
 /// Events were dropped or merged, or a watched folder moved: rescan.
 const EVENT_FLAGS_RESCAN: u32 = 0x01 | 0x02 | 0x04 | 0x20;
+/// `ItemCreated` or `ItemRenamed`: something appeared at this path.
+const EVENT_FLAGS_APPEARED: u32 = 0x100 | 0x800;
+/// `ItemIsDir`.
+const EVENT_FLAG_IS_DIR: u32 = 0x0002_0000;
 
 /// Dropping this wakes the watch thread, which then stops the stream.
 pub(super) struct Stop {
     _sender: mpsc::Sender<()>,
 }
 
-pub(super) fn spawn(root: std::path::PathBuf, shared: Arc<Shared>) -> Option<Stop> {
+pub(super) fn spawn(root: PathBuf, shared: Arc<Shared>) -> Option<Stop> {
     let (stop, stopped) = mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("luvus-repo-watch".to_string())
         .spawn(move || {
-            let spec = match super::resolve_spec(&root) {
+            let spec = match super::resolve_spec(&root, &shared) {
                 Ok(spec) => spec,
                 Err(_) => return shared.set_status(WatchStatus::Failed),
             };
@@ -224,7 +228,7 @@ impl Drop for Stream {
 extern "C" fn drain(_context: *mut c_void) {}
 
 /// A CFArray of CFStrings for `paths`, or `None` if one cannot be made.
-fn path_array(paths: &[std::path::PathBuf]) -> Option<CFArrayRef> {
+fn path_array(paths: &[PathBuf]) -> Option<CFArrayRef> {
     let mut strings: Vec<CFStringRef> = Vec::with_capacity(paths.len());
     for path in paths {
         let bytes = path.as_os_str().as_bytes();
@@ -280,18 +284,31 @@ extern "C" fn on_events(
     // until `Stream::drop` has drained this queue.
     let context = unsafe { &*(info as *const Context) };
     let paths = paths as *const *const c_char;
+    let mut events = Vec::with_capacity(count);
+    let mut lost = false;
     for index in 0..count {
         // SAFETY: FSEvents passes `count` flags and, without the CF-types
         // flag, `count` NUL-terminated C strings.
         let (flag, path) = unsafe { (*flags.add(index), *paths.add(index)) };
         if flag & EVENT_FLAGS_RESCAN != 0 || path.is_null() {
-            context.shared.signal();
+            lost = true;
             continue;
         }
         // SAFETY: as above.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-        context
-            .shared
-            .handle(&context.spec, Path::new(OsStr::from_bytes(bytes)));
+        events.push((flag, PathBuf::from(OsStr::from_bytes(bytes))));
+    }
+    if lost {
+        // Changes were dropped or merged, possibly to an ignore file.
+        context.shared.go_stale();
+    }
+    let new_folders: Vec<PathBuf> = events
+        .iter()
+        .filter(|(flag, _)| flag & EVENT_FLAGS_APPEARED != 0 && flag & EVENT_FLAG_IS_DIR != 0)
+        .map(|(_, path)| path.clone())
+        .collect();
+    context.shared.note_new_folders(&context.spec, &new_folders);
+    for (_, path) in &events {
+        context.shared.handle(&context.spec, path);
     }
 }

@@ -3238,3 +3238,80 @@ fn a_good_scan_starts_a_watch_and_replaces_a_stale_one() {
     app.apply_diff_status(token, root, Ok(snapshot));
     assert!(app.repo_watch.is_none(), "nothing shows the status");
 }
+
+#[test]
+fn a_watch_that_skips_a_changed_file_is_replaced_at_most_once_a_minute() {
+    use crate::diff::watch::{RepoWatch, WatchStatus};
+    let (_env, mut app) = app_with_watch("diff-watch-skipped", WatchStatus::Active, false);
+    let root = app.ws().cwd.clone();
+    let snapshot = app.diff.snapshot.clone().unwrap();
+    let token = app.diff.status_generation;
+    // The snapshot holds `src/lib.rs`, as after `git add -f src/lib.rs` with
+    // `src/` ignored when the watch started.
+    app.repo_watch.as_ref().unwrap().skip_for_test("src");
+
+    app.apply_diff_status(token, root.clone(), Ok(snapshot.clone()));
+
+    assert!(app.repo_watch_skip_restart_at.is_some());
+    assert!(
+        !app.repo_watch
+            .as_ref()
+            .is_some_and(|watch| watch.skips("src/lib.rs")),
+        "a fresh watch replaced the stale skip list"
+    );
+
+    let stuck = RepoWatch::for_test(root.clone(), WatchStatus::Active, false);
+    stuck.skip_for_test("src");
+    app.repo_watch = Some(stuck);
+    app.apply_diff_status(token, root, Ok(snapshot));
+    assert!(
+        app.repo_watch
+            .as_ref()
+            .is_some_and(|watch| watch.skips("src/lib.rs")),
+        "within the minute the watch is kept, so it never restarts in a loop"
+    );
+}
+
+#[test]
+fn a_files_dock_in_a_hidden_sidebar_counts_as_hidden() {
+    use crate::app::sidebar::{DockKind, Side};
+    let _env = crate::persist::test_env("diff-watch-sidebar");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let side = app.sidebars.side_of(&DockKind::Files).unwrap_or_else(|| {
+        app.sidebars.get_mut(Side::Left).docks.push(DockKind::Files);
+        Side::Left
+    });
+
+    app.sidebars.get_mut(side).visible = true;
+    assert!(app.files_or_diff_visible());
+
+    app.sidebars.get_mut(side).visible = false;
+    assert!(
+        !app.files_or_diff_visible(),
+        "mounted in a hidden sidebar is not on screen"
+    );
+}
+
+#[test]
+fn hiding_files_and_diff_stops_the_watch_and_showing_them_reads_the_status() {
+    let (_env, mut app) = app_with_watch(
+        "diff-watch-shown",
+        crate::diff::watch::WatchStatus::Active,
+        false,
+    );
+    app.git_status_shown = true;
+
+    app.client_files_visible = false;
+    app.follow_active_file_root();
+    assert!(app.repo_watch.is_none(), "nothing shows the status");
+
+    let generation = app.diff.status_generation;
+    app.client_files_visible = true;
+    assert!(app.follow_active_file_root(), "the dock repaints");
+    assert_eq!(
+        app.diff.status_generation,
+        generation + 1,
+        "the status is read as soon as FILES is back"
+    );
+}

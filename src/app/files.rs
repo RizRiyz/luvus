@@ -103,6 +103,18 @@ impl App {
     /// scan it schedules stay on worker threads. Returns whether it re-rooted,
     /// so the caller repaints the dock's loading state right away.
     pub(crate) fn follow_active_file_root(&mut self) -> bool {
+        let shown = self.files_or_diff_visible();
+        if shown != self.git_status_shown {
+            self.git_status_shown = shown;
+            if !shown {
+                // Nothing shows the Git status: stop watching for it.
+                self.repo_watch = None;
+                return false;
+            }
+            // Shown again after a stretch with no checks: read now.
+            self.ensure_file_tree();
+            return true;
+        }
         if !self.files_dock_visible() || self.file_tree.root() == self.ws().cwd.as_path() {
             return false;
         }
@@ -226,7 +238,15 @@ impl App {
     /// then only real changes in the repository start a scan.
     fn refresh_git_status(&mut self) {
         if self.repo_watch_covers_active_root() {
-            return;
+            // The global ignore file usually sits outside the watched
+            // folders. One file-time read here notices an edit to it.
+            let rules_changed = self
+                .repo_watch
+                .as_ref()
+                .is_some_and(|watch| watch.global_ignore_changed());
+            if !rules_changed {
+                return;
+            }
         }
         self.refresh_diff_status(false);
     }
@@ -1379,9 +1399,15 @@ impl App {
         }
     }
 
-    /// Whether the FILES dock is shown by a client or a sidebar.
+    /// Whether the FILES dock is on screen: shown by a client, or mounted in
+    /// a sidebar that is shown. A dock in a hidden sidebar (`Ctrl+Space b`)
+    /// is not.
     fn files_dock_visible(&self) -> bool {
-        self.client_files_visible || self.sidebars.side_of(&DockKind::Files).is_some()
+        self.client_files_visible
+            || self
+                .sidebars
+                .side_of(&DockKind::Files)
+                .is_some_and(|side| self.sidebars.get(side).shown())
     }
 
     /// Whether a DIFF view is open in the active tab.

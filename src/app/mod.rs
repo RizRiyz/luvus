@@ -1630,6 +1630,13 @@ pub struct App {
     /// Native watch on the active repository while FILES or DIFF is shown.
     /// While it works, only real changes start background Git scans.
     repo_watch: Option<crate::diff::watch::RepoWatch>,
+    /// When a watch was last replaced because a changed file sat in a folder
+    /// it skipped. Limits that replacement to once a minute, so a skip list
+    /// Git keeps producing can never restart the watch in a loop.
+    repo_watch_skip_restart_at: Option<Instant>,
+    /// Whether FILES or DIFF was on screen at the last loop turn, so showing
+    /// one again reads the status at once and hiding both stops the watch.
+    git_status_shown: bool,
     /// When the FILES tree last re-read its on-screen directories, to catch files
     /// created or deleted outside luvus (docs/38). Gated so a huge repo isn't
     /// re-scanned every tick.
@@ -2296,6 +2303,8 @@ impl App {
             git_status_not_repo: false,
             git_status_pending: false,
             repo_watch: None,
+            repo_watch_skip_restart_at: None,
+            git_status_shown: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
@@ -3191,6 +3200,8 @@ impl App {
             git_status_not_repo: false,
             git_status_pending: false,
             repo_watch: None,
+            repo_watch_skip_restart_at: None,
+            git_status_shown: false,
             last_file_scan_at: Instant::now()
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
