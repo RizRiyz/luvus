@@ -139,6 +139,14 @@ A **workspace** is one project folder, fixed at its `cwd` (see
 [Core Concepts](/docs/getting-started/concepts/#2-workspace--tab--pane)). They
 live in the sidebar's top list.
 
+By default, `luvus workspace new`, a new tab, and a split start in the focused
+pane's own folder. When a program in the pane works in another worktree of the
+same repository, they start there instead. A checkout of a different repository,
+such as one an agent downloads for a moment, is never used. To start every new
+tab and split at the workspace root, turn on **Settings → General → Open new
+pane/tab at workspace root** (`layout.new_pane_to_workspace_root`). That setting
+does not change `luvus workspace new`.
+
 Closing the final workspace leaves the client attached with the normal Luvus
 chrome instead of closing the app or showing a separate landing screen. Luvus
 immediately replaces it with a neutral workspace and real terminal rooted at

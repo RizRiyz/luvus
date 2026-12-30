@@ -52,11 +52,7 @@ impl App {
         } else if self.config.layout.new_pane_to_workspace_root {
             vec![root, home.clone()]
         } else {
-            let pane_cwd = self
-                .panes
-                .get(&pane)
-                .map(|pane| pane.cwd.clone())
-                .unwrap_or_else(|| root.clone());
+            let pane_cwd = self.pane_start_cwd(pane).unwrap_or_else(|| root.clone());
             vec![pane_cwd, root, home.clone()]
         };
         let mut chain: Vec<PathBuf> = Vec::new();

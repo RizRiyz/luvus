@@ -20,8 +20,17 @@ pub enum WorkspaceUpdateError {
 
 impl App {
     pub(super) fn new_workspace(&mut self) {
-        // No path chosen (CLI / fallback): use the current directory.
-        let cwd = self.focused_cwd();
+        // No path chosen (CLI and API): the focused pane's own folder, or the
+        // nearest one that still exists.
+        let cwd = [
+            self.pane_start_cwd(self.layout().focus),
+            Some(self.ws().cwd.clone()),
+            crate::platform::home_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| self.ws().cwd.clone());
         self.create_workspace_at(cwd);
     }
 

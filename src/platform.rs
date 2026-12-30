@@ -1871,6 +1871,10 @@ pub struct PaneCwdEvidence {
     pub owner_git_root: Option<PathBuf>,
     pub descendant_git_cwd: Option<PathBuf>,
     pub descendant_git_root: Option<PathBuf>,
+    /// Whether the descendant works in the owner's repository, possibly in
+    /// another worktree of it. A checkout of anything else can be a helper's
+    /// temporary folder.
+    pub descendant_same_repo: bool,
 }
 
 /// Resolve CWD evidence and, optionally, process identities from one platform
@@ -1948,12 +1952,17 @@ fn evidence_from_tree(
         Some((_, cwd, git_root)) => (Some(cwd), Some(git_root)),
         None => (None, None),
     };
+    let descendant_same_repo = match (&owner_git_root, &descendant_git_root) {
+        (Some(owner), Some(descendant)) => same_repository(owner, descendant),
+        _ => false,
+    };
     PaneCwdEvidence {
         pid: root,
         owner_cwd,
         owner_git_root,
         descendant_git_cwd,
         descendant_git_root,
+        descendant_same_repo,
     }
 }
 
@@ -1985,6 +1994,77 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     cwd.ancestors()
         .find(|dir| dir.join(".git").exists())
         .map(|dir| dir.to_path_buf())
+}
+
+/// Whether two checkout roots (see [`git_root`]) belong to one repository:
+/// the same checkout, or worktrees that share a Git folder. Reads at most two
+/// small files per root and never starts Git.
+pub fn same_repository(a: &Path, b: &Path) -> bool {
+    // Both Git folders are canonical, so they compare exactly. `same_path`
+    // would treat two names that are not UTF-8 as one.
+    a == b
+        || shared_git_dir(a)
+            .zip(shared_git_dir(b))
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// The Git folder that every worktree of the checkout at `root` shares.
+fn shared_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // A linked worktree has a file here: `gitdir: <folder>`.
+        root.join(read_git_path(&dot_git, b"gitdir: ")?)
+    };
+    let shared = match read_git_path(&git_dir.join("commondir"), b"") {
+        Some(common) => git_dir.join(common),
+        None => git_dir,
+    };
+    std::fs::canonicalize(shared).ok()
+}
+
+/// The path in one of Git's one-line files, after `prefix`. Only a small
+/// regular file is read. The check is on the opened file, and the open never
+/// waits: a named pipe there would otherwise block the folder scan for good.
+fn read_git_path(file: &Path, prefix: &[u8]) -> Option<PathBuf> {
+    use std::io::Read;
+    const MAX: u64 = 16 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut line = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut line).ok()?;
+    if line.len() as u64 > MAX {
+        return None;
+    }
+    git_path(line.strip_prefix(prefix)?)
+}
+
+/// Git ends the line with a newline and treats every other byte as part of
+/// the path, spaces included. On Unix a path need not be UTF-8.
+fn git_path(line: &[u8]) -> Option<PathBuf> {
+    let end = line
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))?;
+    let line = &line[..=end];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(line).into())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(line).ok().map(PathBuf::from)
+    }
 }
 
 /// Raise the OS timer resolution so the event loop's timed waits (`recv_timeout`,
@@ -2755,6 +2835,96 @@ mod tests {
             "git_root={found:?} worktree={worktree:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_repository_joins_worktrees_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!(
+            "luvus-same-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        // A checkout, a linked worktree of it, and a submodule inside it.
+        write("main/.git/HEAD", "ref: refs/heads/main\n");
+        write("main/.git/worktrees/linked/commondir", "../..\n");
+        let linked = root.join("main/.git/worktrees/linked");
+        write("linked/.git", &format!("gitdir: {}\n", linked.display()));
+        write("main/.git/modules/sub/HEAD", "ref: refs/heads/main\n");
+        write("main/sub/.git", "gitdir: ../.git/modules/sub\n");
+        // An unrelated clone, and the `.git` -> `.bare` layout.
+        write("clone/.git/HEAD", "ref: refs/heads/main\n");
+        write("bare/.bare/worktrees/wt/commondir", "../..\n");
+        write("bare/.git", "gitdir: ./.bare\n");
+        write("bare/wt/.git", "gitdir: ../.bare/worktrees/wt\n");
+        let same = |a: &str, b: &str| super::same_repository(&root.join(a), &root.join(b));
+
+        assert!(same("main", "main"));
+        assert!(same("main", "linked"));
+        assert!(same("linked", "main"));
+        assert!(same("bare", "bare/wt"));
+        assert!(!same("main", "clone"));
+        assert!(
+            !same("main", "main/sub"),
+            "a submodule is its own repository"
+        );
+        assert!(!same("main", "missing"));
+        assert!(!same("missing", "gone"), "two unknown folders never match");
+
+        #[cfg(unix)]
+        {
+            // Opening a named pipe waits for a writer that never comes.
+            std::fs::create_dir_all(root.join("pipe")).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(root.join("pipe/.git"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            assert!(!same("main", "pipe"));
+        }
+        // Only Linux file systems accept names that are not UTF-8.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for (checkout, name) in [("one", b"repo-\xfe"), ("two", b"repo-\xff")] {
+                let git_dir = root.join(std::ffi::OsStr::from_bytes(name));
+                std::fs::create_dir_all(git_dir.join("worktrees/wt")).unwrap();
+                std::fs::write(git_dir.join("worktrees/wt/commondir"), "../..\n").unwrap();
+                for (folder, target) in [
+                    (checkout.to_string(), git_dir.clone()),
+                    (format!("{checkout}-linked"), git_dir.join("worktrees/wt")),
+                ] {
+                    std::fs::create_dir_all(root.join(&folder)).unwrap();
+                    let line = [b"gitdir: ", target.as_os_str().as_bytes(), b"\n"].concat();
+                    std::fs::write(root.join(&folder).join(".git"), line).unwrap();
+                }
+            }
+            assert!(same("one", "one-linked"));
+            assert!(same("two", "two-linked"));
+            assert!(!same("one", "two"), "names that differ in one raw byte");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_path_keeps_every_byte_but_the_line_end() {
+        assert_eq!(super::git_path(b"../..\n"), Some("../..".into()));
+        assert_eq!(super::git_path(b"a b \r\n"), Some("a b ".into()));
+        assert_eq!(super::git_path(b"\n"), None);
+        assert_eq!(super::git_path(b""), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = super::git_path(b"/repo-\xff/.git\n").expect("not UTF-8");
+            assert_eq!(path.as_os_str().as_bytes(), b"/repo-\xff/.git");
+        }
     }
 }
 
