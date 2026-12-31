@@ -2104,3 +2104,61 @@ fn local_failover_replaces_only_the_pending_selection() {
         Some(Endpoint::Local)
     ));
 }
+
+#[test]
+fn a_failed_local_write_keeps_the_servers_shutdown_reason() {
+    use crate::ipc::client::ClientExit;
+    let wait = Duration::from_millis(200);
+    let reason = |reason: &str| ServerMessage::ServerShutdown {
+        reason: reason.to_string(),
+    };
+    let (events, queue) = mpsc::sync_channel(8);
+    events.send(ShellEvent::LocalClosed(7)).unwrap();
+    events
+        .send(ShellEvent::Local(7, reason(protocol::SHUTDOWN_STOPPED)))
+        .unwrap();
+    events
+        .send(ShellEvent::Local(0, reason(protocol::SHUTDOWN_RESTARTING)))
+        .unwrap();
+    // Other connections' events are skipped; the restart keeps its long wait.
+    assert!(matches!(
+        local_exit_after_send_failure(&queue, 0, wait),
+        ClientExit::ServerGone { announced: true }
+    ));
+
+    events
+        .send(ShellEvent::Local(0, reason(protocol::SHUTDOWN_STOPPED)))
+        .unwrap();
+    assert!(matches!(
+        local_exit_after_send_failure(&queue, 0, wait),
+        ClientExit::ServerStopped
+    ));
+
+    events.send(ShellEvent::LocalClosed(0)).unwrap();
+    assert!(matches!(
+        local_exit_after_send_failure(&queue, 0, wait),
+        ClientExit::ServerGone { announced: false }
+    ));
+
+    // Nothing arrives: give up after the bounded wait.
+    let started = Instant::now();
+    assert!(matches!(
+        local_exit_after_send_failure(&queue, 0, wait),
+        ClientExit::ServerGone { announced: false }
+    ));
+    assert!(started.elapsed() >= wait);
+}
+
+#[test]
+fn only_a_failed_local_write_counts_as_a_lost_server() {
+    let other = local_connection_lost(anyhow!("terminal error"), None);
+    assert!(other.is_err());
+    let lost = local_connection_lost(
+        LocalSendFailed(std::io::ErrorKind::BrokenPipe.into()).into(),
+        None,
+    );
+    assert!(matches!(
+        lost,
+        Ok(crate::ipc::client::ClientExit::ServerGone { announced: false })
+    ));
+}

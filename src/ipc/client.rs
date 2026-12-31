@@ -964,6 +964,15 @@ pub(super) fn print_session_stopped(session: &str) {
     crate::cli::print_status_card("Luvus session", &rows);
 }
 
+/// Automatic reconnection could not run. The server may already be back.
+pub(super) fn print_reconnect_failed() {
+    let context = crate::i18n::cli::Context::configured();
+    eprintln!(
+        "luvus: {}",
+        context.text("Could not reconnect automatically. Run the same command again to reattach.")
+    );
+}
+
 /// A remote server said it is restarting. Attaching again reaches the new one.
 fn print_session_restarting(session: &str) {
     let context = crate::i18n::cli::Context::configured();

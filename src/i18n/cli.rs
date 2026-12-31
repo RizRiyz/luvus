@@ -3126,6 +3126,8 @@ static TEXT: &[Translation] = &[
         "중지됨"),
     tr!("restarting", "reiniciándose", "reiniciando", "en redémarrage", "wird neu gestartet", "sedang dimulai ulang", "正在重启", "再起動中",
         "다시 시작하는 중"),
+    tr!("Could not reconnect automatically. Run the same command again to reattach.", "No se pudo reconectar automáticamente. Vuelve a ejecutar el mismo comando para conectarte de nuevo.", "Não foi possível reconectar automaticamente. Execute o mesmo comando novamente para se conectar de novo.", "Impossible de se reconnecter automatiquement. Relancez la même commande pour vous rattacher.", "Automatisches Wiederverbinden war nicht möglich. Führen Sie denselben Befehl erneut aus, um sich wieder anzuhängen.", "Tidak dapat terhubung kembali secara otomatis. Jalankan perintah yang sama lagi untuk terhubung kembali.", "无法自动重新连接。请再次运行同一命令以重新连接。", "自動で再接続できませんでした。同じコマンドをもう一度実行して再接続してください。",
+        "자동으로 다시 연결하지 못했습니다. 같은 명령을 다시 실행해 다시 연결하세요."),
     tr!("Run the same command again to reconnect.", "Vuelve a ejecutar el mismo comando para reconectarte.", "Execute o mesmo comando novamente para reconectar.", "Relancez la même commande pour vous reconnecter.", "Führen Sie denselben Befehl erneut aus, um sich wieder zu verbinden.", "Jalankan perintah yang sama lagi untuk terhubung kembali.", "再次运行同一命令即可重新连接。", "同じコマンドをもう一度実行すると再接続します。",
         "같은 명령을 다시 실행하면 다시 연결됩니다."),
     tr!("The server is slow to answer. Waiting for it…", "El servidor tarda en responder. Esperándolo…", "O servidor está demorando para responder. Aguardando…", "Le serveur met du temps à répondre. En attente…", "Der Server antwortet langsam. Warte darauf…", "Server lambat merespons. Menunggu…", "服务器响应缓慢，正在等待…", "サーバーの応答が遅れています。待機しています…",
@@ -3653,6 +3655,12 @@ mod tests {
             assert_ne!(
                 context.text("The server is slow to answer. Waiting for it…"),
                 "The server is slow to answer. Waiting for it…"
+            );
+            assert_ne!(
+                context.text(
+                    "Could not reconnect automatically. Run the same command again to reattach."
+                ),
+                "Could not reconnect automatically. Run the same command again to reattach."
             );
         }
     }
