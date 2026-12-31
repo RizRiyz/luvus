@@ -2,18 +2,28 @@ use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 
-use super::catalog::{self, ConnectionPolicy, MachineProfile};
+use super::catalog::{self, MachineProfile};
+use super::ops::{self, AddRequest, ApprovalPolicy, MutationOutcome, ProfileId, PromptDecision};
 
 pub(crate) fn run(args: &[String], context: crate::i18n::cli::Context) -> Result<i32> {
+    run_with(args, context, &mut ops::SshPreparer, &mut cli_prompt)
+}
+
+pub(super) fn run_with(
+    args: &[String],
+    context: crate::i18n::cli::Context,
+    preparer: &mut impl ops::RemotePreparer,
+    prompt: &mut dyn FnMut(&MachineProfile, &anyhow::Error) -> Result<PromptDecision>,
+) -> Result<i32> {
     let command = args.first().map(String::as_str).unwrap_or("list");
     match command {
         "list" => list(),
         "show" => show(required(args, 1, "usage: luvus machine show <id>")?),
-        "add" => add(args),
-        "rename" => rename(args),
-        "enable" => set_enabled(args, true),
-        "disable" => set_enabled(args, false),
-        "remove" => remove(args),
+        "add" => add(args, preparer, prompt),
+        "rename" => rename(args, preparer),
+        "enable" => set_enabled(args, true, preparer, prompt),
+        "disable" => set_enabled(args, false, preparer, prompt),
+        "remove" => remove(args, preparer),
         "status" => status(args),
         "sessions" => sessions(args),
         "open" => open(args),
@@ -47,7 +57,7 @@ fn list() -> Result<i32> {
 fn show(id: &str) -> Result<i32> {
     catalog::validate_id(id)?;
     let loaded = catalog::load()?;
-    let profile = find(&loaded.catalog, id)?;
+    let profile = ops::find(&loaded.catalog, id)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -59,213 +69,124 @@ fn show(id: &str) -> Result<i32> {
     Ok(0)
 }
 
-fn add(args: &[String]) -> Result<i32> {
+fn add(
+    args: &[String],
+    preparer: &mut impl ops::RemotePreparer,
+    prompt: &mut dyn FnMut(&MachineProfile, &anyhow::Error) -> Result<PromptDecision>,
+) -> Result<i32> {
     let usage = "usage: luvus machine add <id> --host <ssh-alias> [--label <label>] [--session <name>] [--remote-binary <absolute-path>] [--install] [--disabled] [--revision <n>]";
     let id = required(args, 1, usage)?.to_string();
-    catalog::validate_id(&id)?;
     let host = option(args, "--host")
         .ok_or_else(|| anyhow!(usage))?
         .to_string();
-    let mut profile = MachineProfile::new(id.clone(), host);
-    profile.automatic_provisioning = flag(args, "--install");
-    if profile.automatic_provisioning && option(args, "--remote-binary").is_some() {
-        return Err(anyhow!(
-            "--install cannot replace an explicitly configured remote binary"
-        ));
-    }
-    if let Some(label) = option(args, "--label") {
-        profile.label = label.to_string();
-    }
-    if let Some(session) = option(args, "--session") {
-        crate::session::validate_name(session).map_err(anyhow::Error::msg)?;
-        profile.preferred_session = Some(session.to_string());
-    }
-    if let Some(binary) = option(args, "--remote-binary") {
-        profile.remote_binary = Some(binary.to_string());
-        profile.automatic_provisioning = false;
-    }
-    profile.enabled = !flag(args, "--disabled");
-    if !profile.enabled {
-        profile.connection_policy = ConnectionPolicy::Manual;
-    }
-    profile.validate()?;
-    let expected = revision(args)?;
-    let current = catalog::preflight_mutation(expected)?;
-    if current.machines.iter().any(|machine| machine.id == id) {
-        return Err(anyhow!("machine `{id}` already exists"));
-    }
-    catalog::preflight_profile(&current, &profile)?;
-
-    let probe = if profile.enabled {
-        let result = prepare_foreground(&mut profile, flag(args, "--install"))?;
-        profile.remote_binary = Some(result.remote_binary.clone());
-        Some(result)
-    } else {
-        None
+    let approved = flag(args, "--install");
+    let request = AddRequest {
+        id: ProfileId::Explicit(id),
+        label: option(args, "--label").map(str::to_string),
+        destination: host,
+        preferred_session: option(args, "--session").map(str::to_string),
+        remote_binary: option(args, "--remote-binary").map(str::to_string),
+        enabled: !flag(args, "--disabled"),
+        automatic_provisioning: approved,
+        expected_revision: revision(args)?,
     };
-    let (_, catalog) = catalog::mutate(Some(current.revision), |catalog| {
-        if catalog.machines.iter().any(|machine| machine.id == id) {
-            return Err(anyhow!("machine `{id}` already exists"));
-        }
-        catalog.machines.push(profile.clone());
-        Ok(())
-    })
-    .map_err(
-        |error| match profile.remote_binary.as_deref().filter(|_| probe.is_some()) {
-            Some(binary) => catalog::prepared_commit_error(error, binary),
-            None => error,
-        },
-    )?;
-    if let Some(probe) = &probe {
-        probe.committed();
-    }
-    super::notify_catalog_changed(catalog.revision);
+    let policy = if approved {
+        ApprovalPolicy::Approved
+    } else {
+        ApprovalPolicy::Prompt(prompt)
+    };
+    let committed = match ops::add(request, policy, preparer)? {
+        MutationOutcome::Committed(committed) => committed,
+        MutationOutcome::ApprovalRequired(reason) => return Err(anyhow!(reason)),
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "revision": catalog.revision,
-            "machine": profile,
-            "probe": probe,
+            "revision": committed.revision,
+            "machine": committed.machine,
+            "probe": committed.probe,
         }))?
     );
     Ok(0)
 }
 
-fn rename(args: &[String]) -> Result<i32> {
+fn rename(args: &[String], preparer: &mut impl ops::RemotePreparer) -> Result<i32> {
     let usage = "usage: luvus machine rename <id> <label> [--revision <n>]";
     let id = required(args, 1, usage)?;
     let label = required(args, 2, usage)?;
-    catalog::validate_id(id)?;
-    catalog::validate_label(label)?;
-    let expected = revision(args)?;
-    let (_, catalog) = catalog::mutate(expected, |catalog| {
-        find_mut(catalog, id)?.label = label.to_string();
-        Ok(())
-    })?;
-    super::notify_catalog_changed(catalog.revision);
-    print_mutation(&catalog, id)
+    let committed = ops::rename(id, label, revision(args)?, preparer)?;
+    print_mutation(&committed)
 }
 
-fn set_enabled(args: &[String], enabled: bool) -> Result<i32> {
+fn set_enabled(
+    args: &[String],
+    enabled: bool,
+    preparer: &mut impl ops::RemotePreparer,
+    prompt: &mut dyn FnMut(&MachineProfile, &anyhow::Error) -> Result<PromptDecision>,
+) -> Result<i32> {
     let usage = if enabled {
         "usage: luvus machine enable <id> [--install] [--revision <n>]"
     } else {
         "usage: luvus machine disable <id> [--revision <n>]"
     };
     let id = required(args, 1, usage)?;
-    catalog::validate_id(id)?;
     let expected = revision(args)?;
-    let mut prepared = None;
-    let mut preparation = None;
-    let mut fence = expected;
-    if enabled {
-        let current = catalog::preflight_mutation(expected)?;
-        fence = Some(current.revision);
-        let mut profile = find(&current, id)?.clone();
-        profile.enabled = true;
-        catalog::preflight_profile(&current, &profile)?;
-        if flag(args, "--install") && profile.remote_binary.is_none() {
-            profile.automatic_provisioning = true;
-        }
-        let result = prepare_foreground(&mut profile, flag(args, "--install"))?;
-        prepared = Some((result.remote_binary.clone(), profile.automatic_provisioning));
-        preparation = Some(result);
-    }
-    let prepared_binary = prepared.as_ref().map(|(binary, _)| binary.clone());
-    let (_, catalog) = catalog::mutate(fence, |catalog| {
-        let profile = find_mut(catalog, id)?;
-        profile.enabled = enabled;
-        profile.connection_policy = if enabled {
-            ConnectionPolicy::PersistentWhileOpen
+    let committed = if enabled {
+        let policy = if flag(args, "--install") {
+            ApprovalPolicy::Approved
         } else {
-            ConnectionPolicy::Manual
+            ApprovalPolicy::Prompt(prompt)
         };
-        if let Some((binary, provisioning)) = prepared {
-            profile.remote_binary = Some(binary);
-            profile.automatic_provisioning = provisioning;
+        match ops::enable(id, expected, policy, preparer)? {
+            MutationOutcome::Committed(committed) => *committed,
+            MutationOutcome::ApprovalRequired(reason) => return Err(anyhow!(reason)),
         }
-        Ok(())
-    })
-    .map_err(|error| match prepared_binary.as_deref() {
-        Some(binary) => catalog::prepared_commit_error(error, binary),
-        None => error,
-    })?;
-    if let Some(probe) = preparation {
-        probe.committed();
-    }
-    super::notify_catalog_changed(catalog.revision);
-    print_mutation(&catalog, id)
+    } else {
+        ops::disable(id, expected, preparer)?
+    };
+    print_mutation(&committed)
 }
 
-fn prepare_foreground(
-    profile: &mut MachineProfile,
-    approved: bool,
-) -> Result<super::ssh::ProbeResult> {
-    let probe = match super::ssh::prepare(profile) {
-        Ok(probe) => Ok(probe),
-        // An unreachable host has nothing to install on; never offer to.
-        Err(initial) if initial.is::<super::ssh::TransportError>() => Err(initial),
-        Err(initial) if approved => super::ssh::provision_after(profile, true, initial),
-        Err(initial) => {
-            if (profile.remote_binary.is_some() && !profile.automatic_provisioning)
-                || !std::io::stdin().is_terminal()
-                || !std::io::stderr().is_terminal()
-            {
-                return Err(initial.context("no remote changes made; use machine add --install to permit managed installation"));
-            }
-            eprintln!("{initial:#}");
-            eprint!(
-                "{} ({} @ {})? [y/N] ",
-                crate::i18n::cli::machine_install_label(
-                    crate::i18n::cli::Context::configured().language()
-                ),
-                env!("CARGO_PKG_VERSION"),
-                profile.destination
-            );
-            std::io::stderr().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                return Err(anyhow!("machine setup cancelled; no remote changes made"));
-            }
-            profile.automatic_provisioning = true;
-            super::ssh::provision_after(profile, true, initial)
-        }
-    }?;
-    profile.remote_binary = Some(probe.remote_binary.clone());
-    super::verify_prepared_endpoint(profile, &probe)?;
-    Ok(probe)
-}
-
-fn remove(args: &[String]) -> Result<i32> {
+fn remove(args: &[String], preparer: &mut impl ops::RemotePreparer) -> Result<i32> {
     let usage = "usage: luvus machine remove <id> [--revision <n>]";
     let id = required(args, 1, usage)?;
-    catalog::validate_id(id)?;
-    let expected = revision(args)?;
-    let (removed, catalog) = catalog::mutate(expected, |catalog| {
-        let index = catalog
-            .machines
-            .iter()
-            .position(|machine| machine.id == id)
-            .ok_or_else(|| anyhow!("machine `{id}` was not found"))?;
-        Ok(catalog.machines.remove(index))
-    })?;
-    super::notify_catalog_changed(catalog.revision);
+    let committed = ops::remove(id, revision(args)?, preparer)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "revision": catalog.revision,
-            "removed": removed,
+            "revision": committed.revision,
+            "removed": committed.machine,
         }))?
     );
     Ok(0)
+}
+
+fn cli_prompt(profile: &MachineProfile, initial: &anyhow::Error) -> Result<PromptDecision> {
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(PromptDecision::Unavailable);
+    }
+    eprintln!("{initial:#}");
+    eprint!(
+        "{} ({} @ {})? [y/N] ",
+        crate::i18n::cli::machine_install_label(crate::i18n::cli::Context::configured().language()),
+        env!("CARGO_PKG_VERSION"),
+        profile.destination
+    );
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(PromptDecision::Approved)
+    } else {
+        Ok(PromptDecision::Cancelled)
+    }
 }
 
 fn status(args: &[String]) -> Result<i32> {
     let usage = "usage: luvus machine status <id>";
     let id = required(args, 1, usage)?;
     let loaded = catalog::load()?;
-    let profile = find(&loaded.catalog, id)?;
+    let profile = ops::find(&loaded.catalog, id)?;
     match super::inspect_profile(profile) {
         Ok((probe, endpoint)) => {
             println!(
@@ -298,7 +219,7 @@ fn sessions(args: &[String]) -> Result<i32> {
     let usage = "usage: luvus machine sessions <id>";
     let id = required(args, 1, usage)?;
     let loaded = catalog::load()?;
-    let profile = find(&loaded.catalog, id)?;
+    let profile = ops::find(&loaded.catalog, id)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&super::ssh::sessions(profile)?)?
@@ -314,7 +235,7 @@ fn open(args: &[String]) -> Result<i32> {
         crate::session::validate_name(session).map_err(anyhow::Error::msg)?;
     }
     let loaded = catalog::load()?;
-    let profile = find(&loaded.catalog, id)?;
+    let profile = ops::find(&loaded.catalog, id)?;
     if !profile.enabled {
         return Err(anyhow!("machine `{id}` is disabled"));
     }
@@ -322,31 +243,15 @@ fn open(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn print_mutation(catalog: &catalog::Catalog, id: &str) -> Result<i32> {
+fn print_mutation(committed: &ops::CommittedMachine) -> Result<i32> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "revision": catalog.revision,
-            "machine": find(catalog, id)?,
+            "revision": committed.revision,
+            "machine": committed.machine,
         }))?
     );
     Ok(0)
-}
-
-fn find<'a>(catalog: &'a catalog::Catalog, id: &str) -> Result<&'a MachineProfile> {
-    catalog
-        .machines
-        .iter()
-        .find(|machine| machine.id == id)
-        .ok_or_else(|| anyhow!("machine `{id}` was not found"))
-}
-
-fn find_mut<'a>(catalog: &'a mut catalog::Catalog, id: &str) -> Result<&'a mut MachineProfile> {
-    catalog
-        .machines
-        .iter_mut()
-        .find(|machine| machine.id == id)
-        .ok_or_else(|| anyhow!("machine `{id}` was not found"))
 }
 
 fn required<'a>(args: &'a [String], index: usize, usage: &'static str) -> Result<&'a str> {
@@ -367,19 +272,13 @@ fn flag(args: &[String], name: &str) -> bool {
 }
 
 fn revision(args: &[String]) -> Result<Option<u64>> {
-    let explicit = option(args, "--revision")
+    option(args, "--revision")
         .map(|value| {
             value
                 .parse::<u64>()
                 .map_err(|_| anyhow!("--revision must be an unsigned integer"))
         })
-        .transpose()?;
-    // Even interactive commands fence the snapshot they started from. An
-    // explicit revision still lets automation reject an older caller snapshot.
-    match explicit {
-        Some(revision) => Ok(Some(revision)),
-        None => Ok(Some(catalog::preflight_mutation(None)?.revision)),
-    }
+        .transpose()
 }
 
 fn machine_help() -> &'static str {
@@ -414,16 +313,31 @@ remains authoritative for aliases, keys, jump hosts, and host verification.
 
 #[cfg(test)]
 mod tests {
+    use super::super::ops::test_support::FakePreparer;
     use super::*;
 
     #[test]
     fn implicit_revision_rejects_a_concurrent_writer() {
         let _env = crate::persist::test_env("machine-cli-implicit-revision");
-        let first = revision(&[]).unwrap();
-        let second = revision(&[]).unwrap();
-        assert!(first.is_some());
-        catalog::mutate(first, |_| Ok(())).unwrap();
-        assert!(catalog::mutate(second, |_| Ok(())).is_err());
+        let mut fake = FakePreparer::with_ready("/opt/luvus");
+        fake.on_verify = Some(Box::new(|_, _| {
+            catalog::mutate(Some(0), |_| Ok(())).unwrap();
+        }));
+        let args = vec![
+            "add".into(),
+            "buildbox".into(),
+            "--host".into(),
+            "dev@buildbox".into(),
+        ];
+        let mut prompt = |_: &MachineProfile, _: &anyhow::Error| Ok(PromptDecision::Cancelled);
+        let error = run_with(
+            &args,
+            crate::i18n::cli::Context::for_language(crate::i18n::cli::Language::En),
+            &mut fake,
+            &mut prompt,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("revision conflict"));
     }
 
     #[test]

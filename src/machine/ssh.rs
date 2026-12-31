@@ -39,6 +39,13 @@ pub(super) struct ProbeResult {
 #[derive(Debug)]
 pub(super) struct TransportError(String);
 
+#[cfg(test)]
+impl TransportError {
+    pub(super) fn new(message: String) -> Self {
+        Self(message)
+    }
+}
+
 impl std::fmt::Display for TransportError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
@@ -67,16 +74,28 @@ pub(super) fn transport_failure(destination: &str, output: &Output) -> Option<an
     )
 }
 
-pub(super) enum ForegroundPreparation {
-    Ready(ProbeResult),
-    ApprovalRequired(String),
-}
-
 impl ProbeResult {
     pub(super) fn committed(&self) {
         if let Some(operation) = &self.recovery {
             let _ = super::recovery::finish(operation);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_ready(remote_binary: &str) -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            remote_binary: remote_binary.to_string(),
+            recovery: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_recovery(mut self, operation: String) -> Self {
+        self.recovery = Some(operation);
+        self
     }
 }
 
@@ -175,20 +194,6 @@ fn same_remote_binary(expected: &str, reported: &str) -> bool {
     }
 }
 
-/// Prepare an enabled machine, provisioning a compatible local build or the
-/// matching published release only with fresh permission for this operation.
-/// Saved profile metadata is never installation authority. Explicit paths stay
-/// pinned and background callers must pass false.
-pub(crate) fn prepare_or_provision(
-    profile: &MachineProfile,
-    approved: bool,
-) -> Result<ProbeResult> {
-    match prepare(profile) {
-        Ok(probe) => Ok(probe),
-        Err(initial) => provision_after(profile, approved, initial),
-    }
-}
-
 /// Provision after `prepare` already failed with `initial`, without probing
 /// the host again. A transport failure is returned as is: the host could not
 /// be reached, so there is nothing to install on.
@@ -214,33 +219,6 @@ pub(super) fn provision_after(
         .context("installation receipt retained; inspect `luvus machine list` before retrying")?;
     probe.recovery = Some(operation);
     Ok(probe)
-}
-
-/// Prepare an explicit foreground setup without assuming installation
-/// authority. A missing or incompatible managed binary becomes an approval
-/// request only after a separate read-only SSH target check succeeds.
-pub(super) fn prepare_for_foreground(
-    profile: &MachineProfile,
-    approved: bool,
-) -> Result<ForegroundPreparation> {
-    if approved {
-        return prepare_or_provision(profile, true).map(ForegroundPreparation::Ready);
-    }
-    match prepare(profile) {
-        Ok(probe) => Ok(ForegroundPreparation::Ready(probe)),
-        Err(initial) if profile.remote_binary.is_some() && !profile.automatic_provisioning => {
-            Err(initial)
-        }
-        Err(initial) if initial.is::<TransportError>() => Err(initial),
-        Err(initial) => match super::provision::verify_install_target(&profile.destination) {
-            Ok(()) => Ok(ForegroundPreparation::ApprovalRequired(format!(
-                "{initial:#}"
-            ))),
-            Err(target) => Err(initial.context(format!(
-                "SSH target cannot be prepared automatically: {target:#}"
-            ))),
-        },
-    }
 }
 
 fn provision_allowed(profile: &MachineProfile, approved: bool) -> bool {

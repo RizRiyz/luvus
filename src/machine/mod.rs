@@ -10,6 +10,7 @@ mod cli;
 pub(crate) mod command;
 pub(crate) mod link;
 mod mux;
+mod ops;
 mod provision;
 mod recovery;
 mod ssh;
@@ -75,167 +76,79 @@ pub(crate) fn add_profile(
     preferred_session: Option<String>,
     allow_install: bool,
 ) -> anyhow::Result<ProfileSetupOutcome> {
-    catalog::validate_label(label.trim())?;
-    catalog::validate_destination(destination.trim())?;
-    if let Some(session) = preferred_session.as_deref() {
-        crate::session::validate_name(session).map_err(anyhow::Error::msg)?;
-    }
-    let current = catalog::preflight_mutation(None)?;
-    let id = unique_profile_id(label.trim(), &current.machines);
-    let mut profile = catalog::MachineProfile::new(id.clone(), destination.trim().to_string());
-    profile.label = label.trim().to_string();
-    profile.preferred_session = preferred_session;
-    profile.automatic_provisioning = allow_install;
-    catalog::preflight_profile(&current, &profile)?;
-    let prepared = match ssh::prepare_for_foreground(&profile, allow_install)? {
-        ssh::ForegroundPreparation::Ready(prepared) => prepared,
-        ssh::ForegroundPreparation::ApprovalRequired(reason) => {
-            return Ok(ProfileSetupOutcome::ApprovalRequired(reason));
-        }
+    add_profile_with(
+        label,
+        destination,
+        preferred_session,
+        allow_install,
+        &mut ops::SshPreparer,
+    )
+}
+
+fn add_profile_with(
+    label: String,
+    destination: String,
+    preferred_session: Option<String>,
+    allow_install: bool,
+    preparer: &mut impl ops::RemotePreparer,
+) -> anyhow::Result<ProfileSetupOutcome> {
+    let policy = if allow_install {
+        ops::ApprovalPolicy::Approved
+    } else {
+        ops::ApprovalPolicy::RequestApproval
     };
-    profile.remote_binary = Some(prepared.remote_binary.clone());
-    verify_prepared_endpoint(&profile, &prepared)?;
-    let expected_revision = current.revision;
-    let (_, catalog) = catalog::mutate(Some(expected_revision), |catalog| {
-        if catalog.machines.iter().any(|machine| machine.id == id) {
-            return Err(anyhow::anyhow!("machine `{id}` already exists"));
-        }
-        catalog.machines.push(profile.clone());
-        Ok(())
-    })
-    .map_err(|error| {
-        catalog::prepared_commit_error(error, profile.remote_binary.as_deref().unwrap_or_default())
-    })?;
-    prepared.committed();
-    notify_catalog_changed(catalog.revision);
-    catalog
-        .machines
-        .into_iter()
-        .find(|machine| machine.id == id)
-        .map(ProfileSetupOutcome::Ready)
-        .ok_or_else(|| anyhow::anyhow!("created machine was not persisted"))
+    let request = ops::AddRequest {
+        id: ops::ProfileId::FromLabel,
+        label: Some(label.trim().to_string()),
+        destination: destination.trim().to_string(),
+        preferred_session,
+        remote_binary: None,
+        enabled: true,
+        automatic_provisioning: allow_install,
+        expected_revision: None,
+    };
+    map_outcome(ops::add(request, policy, preparer)?)
 }
 
 /// Enable an existing catalog entry from the saved list. Preparation stays
 /// off-loop and approval applies only to this explicit operation.
 pub(crate) fn enable_profile(id: &str, approved: bool) -> anyhow::Result<ProfileSetupOutcome> {
-    catalog::validate_id(id)?;
-    let current = catalog::preflight_mutation(None)?;
-    let mut profile = current
-        .machines
-        .iter()
-        .find(|profile| profile.id == id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("saved machine was removed"))?;
-    profile.enabled = true;
-    catalog::preflight_profile(&current, &profile)?;
-    let probe = match ssh::prepare_for_foreground(&profile, approved)? {
-        ssh::ForegroundPreparation::Ready(probe) => probe,
-        ssh::ForegroundPreparation::ApprovalRequired(reason) => {
-            return Ok(ProfileSetupOutcome::ApprovalRequired(reason));
-        }
+    enable_profile_with(id, approved, &mut ops::SshPreparer)
+}
+
+fn enable_profile_with(
+    id: &str,
+    approved: bool,
+    preparer: &mut impl ops::RemotePreparer,
+) -> anyhow::Result<ProfileSetupOutcome> {
+    let policy = if approved {
+        ops::ApprovalPolicy::Approved
+    } else {
+        ops::ApprovalPolicy::RequestApproval
     };
-    if profile.remote_binary.is_none() && approved {
-        profile.automatic_provisioning = true;
-    }
-    profile.remote_binary = Some(probe.remote_binary.clone());
-    verify_prepared_endpoint(&profile, &probe)?;
-    profile.enabled = true;
-    profile.connection_policy = catalog::ConnectionPolicy::PersistentWhileOpen;
-    let (_, saved) = catalog::mutate(Some(current.revision), |catalog| {
-        let saved = catalog
-            .machines
-            .iter_mut()
-            .find(|saved| saved.id == id)
-            .ok_or_else(|| anyhow::anyhow!("saved machine was removed"))?;
-        *saved = profile.clone();
-        Ok(())
-    })
-    .map_err(|error| {
-        catalog::prepared_commit_error(error, profile.remote_binary.as_deref().unwrap_or_default())
-    })?;
-    probe.committed();
-    notify_catalog_changed(saved.revision);
-    Ok(ProfileSetupOutcome::Ready(profile))
+    map_outcome(ops::enable(id, None, policy, preparer)?)
 }
 
 /// Remove one owner-local profile without contacting or mutating the remote
 /// server. The revision fence prevents a stale TUI action from overwriting a
 /// concurrent CLI or UHP catalog mutation.
 pub(crate) fn remove_profile(id: &str) -> anyhow::Result<()> {
-    catalog::validate_id(id)?;
-    let current = catalog::preflight_mutation(None)?;
-    let expected_revision = current.revision;
-    let (_, saved) = catalog::mutate(Some(expected_revision), |catalog| {
-        let index = catalog
-            .machines
-            .iter()
-            .position(|machine| machine.id == id)
-            .ok_or_else(|| anyhow::anyhow!("machine `{id}` was not found"))?;
-        catalog.machines.remove(index);
-        Ok(())
-    })?;
-    notify_catalog_changed(saved.revision);
+    ops::remove(id, None, &mut ops::SshPreparer)?;
     Ok(())
 }
 
-fn unique_profile_id(label: &str, existing: &[catalog::MachineProfile]) -> String {
-    const MAX_ID_BYTES: usize = 48;
-    let mut base = String::new();
-    let mut separator = false;
-    for byte in label.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            if separator && !base.is_empty() && base.len() < MAX_ID_BYTES {
-                base.push('-');
-            }
-            separator = false;
-            if base.len() < MAX_ID_BYTES {
-                base.push(byte.to_ascii_lowercase() as char);
-            }
-        } else {
-            separator = true;
+fn map_outcome(outcome: ops::MutationOutcome) -> anyhow::Result<ProfileSetupOutcome> {
+    Ok(match outcome {
+        ops::MutationOutcome::Committed(committed) => ProfileSetupOutcome::Ready(committed.machine),
+        ops::MutationOutcome::ApprovalRequired(reason) => {
+            ProfileSetupOutcome::ApprovalRequired(reason)
         }
-    }
-    while base.ends_with('-') {
-        base.pop();
-    }
-    if base.is_empty() {
-        base.push_str("machine");
-    }
-    if !existing.iter().any(|machine| machine.id == base) {
-        return base;
-    }
-    for suffix in 2u32.. {
-        let suffix = format!("-{suffix}");
-        let keep = MAX_ID_BYTES.saturating_sub(suffix.len());
-        let mut candidate = base.chars().take(keep).collect::<String>();
-        while candidate.ends_with('-') {
-            candidate.pop();
-        }
-        candidate.push_str(&suffix);
-        if !existing.iter().any(|machine| machine.id == candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("the numeric machine id suffix is unbounded")
+    })
 }
 
 #[cfg(test)]
 mod profile_tests {
     use super::*;
-
-    #[test]
-    fn profile_ids_are_stable_and_allow_duplicate_destinations() {
-        let existing = vec![
-            catalog::MachineProfile::new("build-server".into(), "root@host".into()),
-            catalog::MachineProfile::new("build-server-2".into(), "root@host".into()),
-        ];
-        assert_eq!(
-            unique_profile_id("Build Server", &existing),
-            "build-server-3"
-        );
-        assert_eq!(unique_profile_id("東京", &existing), "machine");
-    }
 
     #[test]
     fn remove_profile_removes_only_the_exact_saved_machine() {

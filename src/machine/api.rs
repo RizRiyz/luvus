@@ -3,7 +3,8 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use super::catalog::{self, ConnectionPolicy, MachineProfile};
+use super::catalog::{self, MachineProfile};
+use super::ops::{self, AddRequest, ApprovalPolicy, MutationOutcome, ProfileId};
 
 pub(crate) const READ_METHODS: &[&str] = &[
     "machine.list",
@@ -24,18 +25,46 @@ pub(crate) fn allowed(method: &str, control: bool) -> bool {
 }
 
 pub(crate) fn dispatch(method: &str, params: &Value) -> Result<Value> {
-    match method {
+    dispatch_with(method, params, &mut ops::SshPreparer)
+}
+
+pub(super) fn dispatch_with(
+    method: &str,
+    params: &Value,
+    preparer: &mut impl ops::RemotePreparer,
+) -> Result<Value> {
+    let result = match method {
         "machine.list" => list(params),
         "machine.get" => get(params),
         "machine.status" => status(params),
         "machine.sessions" => sessions(params),
-        "machine.add" => add(params),
-        "machine.rename" => rename(params),
-        "machine.enable" => set_enabled(params, true),
-        "machine.disable" => set_enabled(params, false),
-        "machine.remove" => remove(params),
+        "machine.add" => add(params, preparer),
+        "machine.rename" => rename(params, preparer),
+        "machine.enable" => set_enabled(params, true, preparer),
+        "machine.disable" => set_enabled(params, false, preparer),
+        "machine.remove" => remove(params, preparer),
         _ => Err(anyhow!("unknown machine method `{method}`")),
+    };
+    result.map_err(project_uhp_error)
+}
+
+/// Preserve the `machine catalog revision conflict:` outer prefix expected by
+/// `src/uhp/gateway.rs` while retaining `catalog::prepared_commit_error` and
+/// its recovery guidance in the error chain.
+fn project_uhp_error(error: anyhow::Error) -> anyhow::Error {
+    if !error
+        .to_string()
+        .starts_with("machine catalog revision conflict:")
+    {
+        if let Some(conflict) = error
+            .chain()
+            .map(ToString::to_string)
+            .find(|message| message.starts_with("machine catalog revision conflict:"))
+        {
+            return error.context(conflict);
+        }
     }
+    error
 }
 
 fn list(params: &Value) -> Result<Value> {
@@ -54,7 +83,7 @@ fn get(params: &Value) -> Result<Value> {
     catalog::validate_id(id)?;
     let loaded = catalog::load()?;
     Ok(json!({"type":"machine","revision":loaded.catalog.revision,
-        "machine":project(find(&loaded.catalog, id)?),"warnings":public_warnings(&loaded.warnings)}))
+        "machine":project(ops::find(&loaded.catalog, id)?),"warnings":public_warnings(&loaded.warnings)}))
 }
 
 fn public_warnings(warnings: &[String]) -> Vec<&'static str> {
@@ -80,7 +109,7 @@ fn status(params: &Value) -> Result<Value> {
     let id = string(params, "id")?;
     catalog::validate_id(id)?;
     let loaded = catalog::load()?;
-    match super::inspect_profile(find(&loaded.catalog, id)?) {
+    match super::inspect_profile(ops::find(&loaded.catalog, id)?) {
         Ok((probe, endpoint)) => Ok(json!({"type":"machine_status","machine":id,
             "state":"online","probe":project_probe(&probe),
             "session":endpoint.session,"workspaces":endpoint.workspace_count})),
@@ -95,10 +124,10 @@ fn sessions(params: &Value) -> Result<Value> {
     catalog::validate_id(id)?;
     let loaded = catalog::load()?;
     Ok(json!({"type":"machine_sessions","machine":id,
-        "sessions":super::ssh::sessions(find(&loaded.catalog, id)?)?}))
+        "sessions":super::ssh::sessions(ops::find(&loaded.catalog, id)?)?}))
 }
 
-fn add(params: &Value) -> Result<Value> {
+fn add(params: &Value, preparer: &mut impl ops::RemotePreparer) -> Result<Value> {
     reject_unknown(
         params,
         &[
@@ -111,120 +140,65 @@ fn add(params: &Value) -> Result<Value> {
             "if_revision",
         ],
     )?;
-    let id = string(params, "id")?.to_string();
-    let mut profile = MachineProfile::new(id.clone(), string(params, "host")?.to_string());
-    if let Some(label) = optional_string(params, "label")? {
-        profile.label = label.to_string();
-    }
-    if let Some(session) = optional_string(params, "preferred_session")? {
-        crate::session::validate_name(session).map_err(anyhow::Error::msg)?;
-        profile.preferred_session = Some(session.to_string());
-    }
-    if let Some(binary) = optional_string(params, "remote_binary")? {
-        profile.remote_binary = Some(binary.to_string());
-        profile.automatic_provisioning = false;
-    }
-    profile.enabled = optional_bool(params, "enabled")?.unwrap_or(true);
-    profile.connection_policy = if profile.enabled {
-        ConnectionPolicy::PersistentWhileOpen
-    } else {
-        ConnectionPolicy::Manual
+    let request = AddRequest {
+        id: ProfileId::Explicit(string(params, "id")?.to_string()),
+        label: optional_string(params, "label")?.map(str::to_string),
+        destination: string(params, "host")?.to_string(),
+        preferred_session: optional_string(params, "preferred_session")?.map(str::to_string),
+        remote_binary: optional_string(params, "remote_binary")?.map(str::to_string),
+        enabled: optional_bool(params, "enabled")?.unwrap_or(true),
+        automatic_provisioning: false,
+        expected_revision: Some(required_revision(params)?),
     };
-    profile.validate()?;
-    let expected = required_revision(params)?;
-    let current = catalog::preflight_mutation(Some(expected))?;
-    if current.machines.iter().any(|machine| machine.id == id) {
-        return Err(anyhow!("machine `{id}` already exists"));
-    }
-    catalog::preflight_profile(&current, &profile)?;
-    let probe = if profile.enabled {
-        let probe = super::ssh::prepare_or_provision(&profile, false)?;
-        profile.remote_binary = Some(probe.remote_binary.clone());
-        super::verify_prepared_endpoint(&profile, &probe)?;
-        Some(probe)
-    } else {
-        None
+    let committed = match ops::add(request, ApprovalPolicy::Deny, preparer)? {
+        MutationOutcome::Committed(committed) => committed,
+        MutationOutcome::ApprovalRequired(reason) => return Err(anyhow!(reason)),
     };
-    let (_, saved) = catalog::mutate(Some(expected), |catalog| {
-        if catalog.machines.iter().any(|machine| machine.id == id) {
-            return Err(anyhow!("machine `{id}` already exists"));
-        }
-        catalog.machines.push(profile.clone());
-        Ok(())
-    })?;
-    super::notify_catalog_changed(saved.revision);
-    Ok(json!({"type":"machine","revision":saved.revision,
-        "machine":project(&profile),"probe":probe.as_ref().map(project_probe)}))
+    Ok(json!({"type":"machine","revision":committed.revision,
+        "machine":project(&committed.machine),
+        "probe":committed.probe.as_ref().map(project_probe)}))
 }
 
-fn rename(params: &Value) -> Result<Value> {
+fn rename(params: &Value, preparer: &mut impl ops::RemotePreparer) -> Result<Value> {
     reject_unknown(params, &["id", "label", "if_revision"])?;
     let id = string(params, "id")?;
     let label = string(params, "label")?;
-    catalog::validate_id(id)?;
-    catalog::validate_label(label)?;
-    let (_, saved) = catalog::mutate(Some(required_revision(params)?), |catalog| {
-        find_mut(catalog, id)?.label = label.to_string();
-        Ok(())
-    })?;
-    super::notify_catalog_changed(saved.revision);
-    mutation_result(&saved, id)
+    let committed = ops::rename(id, label, Some(required_revision(params)?), preparer)?;
+    Ok(mutation_result(&committed))
 }
 
-fn set_enabled(params: &Value, enabled: bool) -> Result<Value> {
+fn set_enabled(
+    params: &Value,
+    enabled: bool,
+    preparer: &mut impl ops::RemotePreparer,
+) -> Result<Value> {
     reject_unknown(params, &["id", "if_revision"])?;
     let id = string(params, "id")?;
-    catalog::validate_id(id)?;
     let expected = required_revision(params)?;
-    let prepared = if enabled {
-        let current = catalog::preflight_mutation(Some(expected))?;
-        let mut profile = find(&current, id)?.clone();
-        profile.enabled = true;
-        catalog::preflight_profile(&current, &profile)?;
-        let probe = super::ssh::prepare_or_provision(&profile, false)?;
-        profile.remote_binary = Some(probe.remote_binary.clone());
-        super::verify_prepared_endpoint(&profile, &probe)?;
-        Some(probe.remote_binary)
-    } else {
-        None
-    };
-    let (_, saved) = catalog::mutate(Some(expected), |catalog| {
-        let profile = find_mut(catalog, id)?;
-        profile.enabled = enabled;
-        profile.connection_policy = if enabled {
-            ConnectionPolicy::PersistentWhileOpen
-        } else {
-            ConnectionPolicy::Manual
-        };
-        if let Some(binary) = prepared {
-            profile.remote_binary = Some(binary);
+    let committed = if enabled {
+        match ops::enable(id, Some(expected), ApprovalPolicy::Deny, preparer)? {
+            MutationOutcome::Committed(committed) => *committed,
+            MutationOutcome::ApprovalRequired(reason) => return Err(anyhow!(reason)),
         }
-        Ok(())
-    })?;
-    super::notify_catalog_changed(saved.revision);
-    mutation_result(&saved, id)
+    } else {
+        ops::disable(id, Some(expected), preparer)?
+    };
+    Ok(mutation_result(&committed))
 }
 
-fn remove(params: &Value) -> Result<Value> {
+fn remove(params: &Value, preparer: &mut impl ops::RemotePreparer) -> Result<Value> {
     reject_unknown(params, &["id", "if_revision"])?;
     let id = string(params, "id")?;
-    catalog::validate_id(id)?;
-    let (removed, saved) = catalog::mutate(Some(required_revision(params)?), |catalog| {
-        let index = catalog
-            .machines
-            .iter()
-            .position(|machine| machine.id == id)
-            .ok_or_else(|| anyhow!("machine `{id}` was not found"))?;
-        Ok(catalog.machines.remove(index))
-    })?;
-    super::notify_catalog_changed(saved.revision);
-    Ok(json!({"type":"machine_removed","revision":saved.revision,
-        "machine":project(&removed)}))
+    let committed = ops::remove(id, Some(required_revision(params)?), preparer)?;
+    Ok(
+        json!({"type":"machine_removed","revision":committed.revision,
+        "machine":project(&committed.machine)}),
+    )
 }
 
-fn mutation_result(catalog: &catalog::Catalog, id: &str) -> Result<Value> {
-    Ok(json!({"type":"machine","revision":catalog.revision,
-        "machine":project(find(catalog, id)?)}))
+fn mutation_result(committed: &ops::CommittedMachine) -> Value {
+    json!({"type":"machine","revision":committed.revision,
+        "machine":project(&committed.machine)})
 }
 
 fn project(profile: &MachineProfile) -> Value {
@@ -246,22 +220,6 @@ fn project_probe(probe: &super::ssh::ProbeResult) -> Value {
         "os":probe.os,
         "arch":probe.arch,
     })
-}
-
-fn find<'a>(catalog: &'a catalog::Catalog, id: &str) -> Result<&'a MachineProfile> {
-    catalog
-        .machines
-        .iter()
-        .find(|machine| machine.id == id)
-        .ok_or_else(|| anyhow!("machine `{id}` was not found"))
-}
-
-fn find_mut<'a>(catalog: &'a mut catalog::Catalog, id: &str) -> Result<&'a mut MachineProfile> {
-    catalog
-        .machines
-        .iter_mut()
-        .find(|machine| machine.id == id)
-        .ok_or_else(|| anyhow!("machine `{id}` was not found"))
 }
 
 fn string<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
