@@ -543,9 +543,7 @@ fn project_access_capabilities_with_machines(
         .map(|method| method.as_str().filter(|method| !method.is_empty()))
         .collect();
     let advertised = advertised.ok_or_else(|| anyhow!("invalid owner method catalog"))?;
-    let mut allowed: Vec<_> = crate::api::capabilities::METHODS
-        .iter()
-        .copied()
+    let mut allowed: Vec<_> = crate::api::capabilities::session_methods()
         .filter(|method| advertised.contains(method) && allowed_method(mode, method))
         .collect();
     if machine_access {
@@ -577,8 +575,12 @@ fn project_access_capabilities_with_machines(
         {
             contracts.extend(machine_methods.iter().map(|method| {
                 let read = crate::machine::api::READ_METHODS.contains(method);
-                json!({"method":method,"access":if read {"read"} else {"write"},
-                    "scope":if read {"read"} else {"machine"},"idempotent":read})
+                crate::api::capabilities::contract_json(
+                    method,
+                    read,
+                    if read { "read" } else { "machine" },
+                    read,
+                )
             }));
         }
     }
@@ -636,32 +638,9 @@ fn allowed_method(mode: AccessMode, method: &str) -> bool {
 }
 
 fn allowed_method_with_machines(mode: AccessMode, method: &str, machines: bool) -> bool {
-    if machines && crate::machine::api::allowed(method, mode == AccessMode::Control) {
-        return true;
-    }
-    let safe_read = crate::api::capabilities::is_read_only(method)
-        && !method.starts_with("uhp.token.")
-        && !crate::api::capabilities::reveals_secrets(method);
-    safe_read
-        || (mode == AccessMode::Control
-            && matches!(
-                method,
-                "workspace.focus"
-                    | "tab.focus"
-                    | "pane.focus"
-                    | "pane.rename"
-                    | "agent.prompt"
-                    | "agent.keys"
-                    | "automation.create"
-                    | "automation.update"
-                    | "automation.enable"
-                    | "automation.disable"
-                    | "automation.rebind"
-                    | "automation.delete"
-                    | "automation.run"
-                    | "task.retry"
-                    | "terminal.backend.control"
-            ))
+    let control = mode == AccessMode::Control;
+    (machines && crate::machine::api::allowed(method, control))
+        || crate::api::capabilities::gateway_allows(method, control)
 }
 
 struct TerminalForwarder {
@@ -768,7 +747,10 @@ fn stream_terminal(
         && !authority_expired(shared)
     {
         match input.read_frame(Duration::from_millis(250)) {
-            Ok(Some(frame)) if control && valid_terminal_control_frame(&frame) => {
+            Ok(Some(frame))
+                if control
+                    && crate::api::protocol::TerminalControlFrame::parse_str(&frame).is_ok() =>
+            {
                 if !terminal_rate.allow(Instant::now(), MAX_TERMINAL_ACTIONS_PER_MINUTE) {
                     let id = serde_json::from_str::<Value>(&frame)?["id"].clone();
                     let response = json!({"id":id,"error":{
@@ -803,121 +785,6 @@ fn unix_expired(expires_at: u64) -> bool {
 
 fn authority_expired(shared: &Shared) -> bool {
     shared.authority_expires_unix.is_some_and(unix_expired)
-}
-
-fn valid_terminal_control_frame(frame: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(frame) else {
-        return false;
-    };
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    if !object
-        .keys()
-        .all(|key| matches!(key.as_str(), "id" | "action" | "params"))
-    {
-        return false;
-    }
-    let valid_id = value.get("id").and_then(Value::as_str).is_some_and(|id| {
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-    });
-    let Some(params) = value.get("params").and_then(Value::as_object) else {
-        return false;
-    };
-    valid_id
-        && match value.get("action").and_then(Value::as_str) {
-            Some("type_literal" | "paste_text" | "submit_text") => {
-                params.len() == 1
-                    && params
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| {
-                            !text.is_empty()
-                                && text.len() <= crate::terminal::backend::MAX_INPUT_BYTES
-                        })
-            }
-            Some("paste_image") => {
-                params.len() == 1
-                    && params
-                        .get("png_base64")
-                        .and_then(Value::as_str)
-                        .is_some_and(|encoded| {
-                            !encoded.is_empty()
-                                && encoded.len() <= crate::clipboard_image::MAX_WEB_PNG_BASE64_BYTES
-                                && encoded.len().is_multiple_of(4)
-                        })
-            }
-            Some("upload_start") => {
-                params.len() == 2
-                    && params
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| {
-                            !name.is_empty()
-                                && name.len() <= 255
-                                && !name.chars().any(char::is_control)
-                        })
-                    && params
-                        .get("size")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|size| {
-                            size > 0 && size <= crate::terminal::upload::MAX_UPLOAD_BYTES as u64
-                        })
-            }
-            Some("upload_chunk") => {
-                params.len() == 3
-                    && params
-                        .get("upload_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(crate::terminal::backend::valid_id)
-                    && params
-                        .get("offset")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|offset| {
-                            offset <= crate::terminal::upload::MAX_UPLOAD_BYTES as u64
-                        })
-                    && params
-                        .get("data_base64")
-                        .and_then(Value::as_str)
-                        .is_some_and(|encoded| {
-                            !encoded.is_empty()
-                                && encoded.len() <= crate::terminal::upload::MAX_CHUNK_BASE64_BYTES
-                                && encoded.len().is_multiple_of(4)
-                        })
-            }
-            Some("upload_finish" | "upload_cancel") => {
-                params.len() == 1
-                    && params
-                        .get("upload_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(crate::terminal::backend::valid_id)
-            }
-            Some("set_viewport") => {
-                params.len() == 2
-                    && crate::terminal::backend::viewport_dimension(
-                        params.get("cols"),
-                        crate::terminal::backend::MAX_VIEWPORT_COLS,
-                    )
-                    .is_some()
-                    && crate::terminal::backend::viewport_dimension(
-                        params.get("rows"),
-                        crate::terminal::backend::MAX_VIEWPORT_ROWS,
-                    )
-                    .is_some()
-            }
-            Some("send_key") => {
-                params.len() == 1
-                    && params
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|key| crate::terminal::backend::control_key(key).is_some())
-            }
-            _ => false,
-        }
 }
 
 fn stream_events(
@@ -1297,73 +1164,6 @@ mod tests {
         assert!(!allowed_method(
             AccessMode::Control,
             "terminal.backend.type_literal"
-        ));
-    }
-
-    #[test]
-    fn terminal_control_frames_are_strict_and_bounded() {
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"input-1","action":"submit_text","params":{"text":"echo ok"}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"paste-1","action":"paste_text","params":{"text":"first\nsecond"}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"image-1","action":"paste_image","params":{"png_base64":"aGVsbA=="}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"upload-1","action":"upload_start","params":{"name":"notes.txt","size":5}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"upload-2","action":"upload_chunk","params":{"upload_id":"11111111111111111111111111111111","offset":0,"data_base64":"aGVsbG8="}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"upload-3","action":"upload_finish","params":{"upload_id":"11111111111111111111111111111111"}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"key-1","action":"send_key","params":{"key":"ctrl-c"}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"key-2","action":"send_key","params":{"key":"ctrl-k"}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"key-3","action":"send_key","params":{"key":"alt-d"}}"#
-        ));
-        for key in [
-            "ctrl-a",
-            "ctrl-z",
-            "shift-enter",
-            "ctrl-shift-left",
-            "ctrl-space",
-        ] {
-            assert!(valid_terminal_control_frame(
-                &serde_json::json!({"id":"key","action":"send_key","params":{"key":key}})
-                    .to_string()
-            ));
-        }
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"key-4","action":"send_key","params":{"key":"ctrl-r"}}"#
-        ));
-        assert!(valid_terminal_control_frame(
-            r#"{"id":"size-1","action":"set_viewport","params":{"cols":40,"rows":18}}"#
-        ));
-        assert!(!valid_terminal_control_frame(
-            r#"{"id":"size-2","action":"set_viewport","params":{"cols":1,"rows":18}}"#
-        ));
-        assert!(!valid_terminal_control_frame(
-            r#"{"id":"size-3","action":"set_viewport","params":{"cols":40,"rows":18,"pane_id":"7"}}"#
-        ));
-        assert!(!valid_terminal_control_frame(
-            r#"{"id":"size-4","action":"set_viewport","params":{"cols":"40","rows":18}}"#
-        ));
-        assert!(!valid_terminal_control_frame(
-            r#"{"id":"run-1","action":"pane.run","params":{"text":"id"}}"#
-        ));
-        assert!(!valid_terminal_control_frame(
-            r#"{"id":"key-1","action":"send_key","params":{"key":"raw-bytes"}}"#
-        ));
-        assert!(!valid_terminal_control_frame(
-            r#"{"id":"input-1","action":"submit_text","params":{"text":"ok","extra":true}}"#
         ));
     }
 
@@ -2061,9 +1861,7 @@ mod tests {
                 access.is_object(),
                 "Access capabilities must expose effective permissions"
             );
-            let expected: Vec<_> = crate::api::capabilities::METHODS
-                .iter()
-                .copied()
+            let expected: Vec<_> = crate::api::capabilities::session_methods()
                 .filter(|method| allowed_method(mode, method))
                 .collect();
             assert_eq!(access["allowed_methods"], json!(expected));

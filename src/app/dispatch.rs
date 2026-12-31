@@ -54,53 +54,12 @@ impl App {
         // `workspaces`. Normal close paths immediately create a neutral home
         // terminal, but restore or shell startup can still fail. Methods that
         // recover or inspect that exceptional state must get through.
-        // Only methods that are safe with no node: they either take an explicit
-        // path or touch no node at all. Notably absent is `workspace.new`, which
-        // derives its folder from the focused pane and would fall back to the
-        // *server's* cwd — the very thing §3.3 removed.
-        const WITHOUT_NODE: &[&str] = &[
-            "ping",
-            "uhp.capabilities",
-            "session.snapshot",
-            "search.capabilities",
-            "server.stop",
-            "server.reload_config",
-            "server.agent_manifests",
-            "server.reload_agent_manifests",
-            "__machine.catalog_changed",
-            "config.get",
-            "config.patch",
-            "workspace.open",
-            "node.open",
-            "workspace.list",
-            "node.list",
-            "worktree.open",
-            "tab.new",
-            "pane.split",
-            "ui.bar.list",
-            "ui.bar.push",
-            "ui.bar.move",
-            "ui.bar.remove",
-            "ui.agent_title.push",
-            "ui.agent_title.clear",
-            "ui.notification.push",
-            "ui.notification.clear",
-            "theme.list",
-            "theme.use",
-            "theme.path",
-            "automation.create",
-            "automation.list",
-            "automation.get",
-            "automation.update",
-            "automation.enable",
-            "automation.disable",
-            "automation.delete",
-            "automation.run",
-            "automation.history",
-            "automation.preview",
-            "automation.health",
-        ];
-        if self.workspaces.is_empty() && !WITHOUT_NODE.contains(&req.method.as_str()) {
+        // Only methods marked `allows_without_workspace` in `api::capabilities`
+        // (plus the internal machine-catalog notification) bypass this guard.
+        if self.workspaces.is_empty()
+            && req.method != "__machine.catalog_changed"
+            && !crate::api::capabilities::allows_without_workspace(&req.method)
+        {
             return json!({ "id": req.id, "error": { "code": "no_session", "message": "no active session" } }).to_string();
         }
         let read_only = crate::api::capabilities::is_read_only(&req.method);

@@ -633,6 +633,88 @@ fn terminal_control_frames_reuse_strict_uhp_actions() {
 }
 
 #[test]
+fn control_action_errors_preserve_owner_local_codes_and_dispatch_evidence() {
+    let target = observe_target();
+    let mut uploads = crate::terminal::upload::UploadState::new();
+    let (event_tx, event_rx) = mpsc::channel();
+    let oversized = "x".repeat(crate::terminal::backend::MAX_INPUT_BYTES + 1);
+
+    for action in ["type_literal", "paste_text", "submit_text"] {
+        let frame = json!({
+            "id": format!("oversized-{action}"),
+            "action": action,
+            "params": {"text": oversized},
+        })
+        .to_string();
+        let response: Value = serde_json::from_str(&control_action_response(
+            frame.as_bytes(),
+            &target,
+            &event_tx,
+            &mut uploads,
+        ))
+        .unwrap();
+        assert_eq!(response["id"], format!("oversized-{action}"));
+        assert_eq!(response["error"]["code"], "input_too_large", "{action}");
+        assert_eq!(response["error"]["dispatch"], "rejected", "{action}");
+    }
+
+    for (id, params) in [
+        ("bad-key", json!({"key": "raw-bytes"})),
+        ("missing-key", json!({})),
+    ] {
+        let frame = json!({
+            "id": id,
+            "action": "send_key",
+            "params": params,
+        })
+        .to_string();
+        let response: Value = serde_json::from_str(&control_action_response(
+            frame.as_bytes(),
+            &target,
+            &event_tx,
+            &mut uploads,
+        ))
+        .unwrap();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], "invalid_params", "{id}");
+        assert_eq!(response["error"]["dispatch"], "rejected", "{id}");
+    }
+
+    for (id, size) in [
+        ("upload-zero", 0_usize),
+        (
+            "upload-oversized",
+            crate::terminal::upload::MAX_UPLOAD_BYTES + 1,
+        ),
+    ] {
+        let frame = json!({
+            "id": id,
+            "action": "upload_start",
+            "params": {"name": "notes.txt", "size": size},
+        })
+        .to_string();
+        let response: Value = serde_json::from_str(&control_action_response(
+            frame.as_bytes(),
+            &target,
+            &event_tx,
+            &mut uploads,
+        ))
+        .unwrap();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], "upload_failed", "{id}");
+        assert!(
+            response["error"].get("dispatch").is_none(),
+            "upload_start is not a PTY mutation: {response}"
+        );
+    }
+
+    assert!(
+        event_rx.try_recv().is_err(),
+        "rejected control frames must not reach the app loop"
+    );
+}
+
+#[test]
 /// Preserve initial/change frames, exact filtering, deduplication and exit.
 fn observe_stream_sends_initial_and_change_driven_frames() {
     let _env = crate::persist::test_env("terminal-observe-stream");

@@ -16,6 +16,9 @@ use std::thread;
 
 use serde_json::{json, Value};
 
+use crate::api::protocol::{
+    reject_duplicate_keys, RequestId, TerminalControlAction, TerminalControlFrame,
+};
 use crate::event::AppEvent;
 use crate::ipc::transport::{self, Conn};
 
@@ -77,7 +80,6 @@ const EVENT_FORWARDER_STACK_BYTES: usize = 128 * 1024;
 const INITIAL_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(not(windows))]
 const INITIAL_FRAME_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-const MAX_REQUEST_ID_BYTES: usize = 128;
 
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static REJECTED_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -104,14 +106,6 @@ const AUTH_SCOPES: &[&str] = &[
     "admin",
     "all",
 ];
-
-fn valid_request_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_REQUEST_ID_BYTES
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
 
 fn valid_auth_token(token: &str) -> bool {
     !token.is_empty()
@@ -959,101 +953,6 @@ fn write_event_frame(writer: &mut impl Write, event: &str) -> io::Result<()> {
     writer.flush()
 }
 
-/// Reject duplicate JSON object keys before deserializing into `Value`, which
-/// would otherwise silently keep the last value and make validation ambiguous.
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), serde_json::Error> {
-    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-    use std::collections::HashSet;
-    use std::fmt;
-
-    struct Unique;
-    impl<'de> Deserialize<'de> for Unique {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            deserializer.deserialize_any(UniqueVisitor)
-        }
-    }
-    struct UniqueVisitor;
-    impl<'de> Visitor<'de> for UniqueVisitor {
-        type Value = Unique;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("valid JSON without duplicate object keys")
-        }
-        fn visit_map<A>(self, mut map: A) -> Result<Unique, A::Error>
-        where
-            A: MapAccess<'de>,
-        {
-            let mut keys = HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if !keys.insert(key.clone()) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate object key: {key}"
-                    )));
-                }
-                map.next_value::<Unique>()?;
-            }
-            Ok(Unique)
-        }
-        fn visit_seq<A>(self, mut sequence: A) -> Result<Unique, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            while sequence.next_element::<Unique>()?.is_some() {}
-            Ok(Unique)
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_string<E>(self, _: String) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_none<E>(self) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_unit<E>(self) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_some<D>(self, deserializer: D) -> Result<Unique, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            Unique::deserialize(deserializer)
-        }
-        fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Unique, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            Unique::deserialize(deserializer)
-        }
-        fn visit_bytes<E>(self, _: &[u8]) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-        fn visit_byte_buf<E>(self, _: Vec<u8>) -> Result<Unique, E> {
-            Ok(Unique)
-        }
-    }
-
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    Unique::deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(())
-}
-
 pub fn new_bus() -> EventBus {
     EventBus(Arc::new(Mutex::new(EventBusState {
         sequence: 0,
@@ -1321,225 +1220,133 @@ fn control_action_response(
     event_tx: &Sender<AppEvent>,
     uploads: &mut crate::terminal::upload::UploadState,
 ) -> String {
-    if reject_duplicate_keys(frame).is_err() {
-        return json!({"id":"0","error":{"code":"invalid_request","message":"bad json"}})
-            .to_string();
-    }
-    let value: Value = match serde_json::from_slice(frame) {
-        Ok(value) => value,
-        Err(_) => {
-            return json!({"id":"0","error":{"code":"invalid_request","message":"bad json"}})
-                .to_string()
-        }
+    let parsed = match TerminalControlFrame::parse_bytes(frame) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.to_response_json().to_string(),
     };
-    let raw_id = value.get("id").and_then(Value::as_str);
-    let id = raw_id.filter(|id| valid_request_id(id)).unwrap_or("0");
-    let valid_envelope = value.as_object().is_some_and(|object| {
-        object
-            .keys()
-            .all(|key| matches!(key.as_str(), "id" | "action" | "params"))
-            && raw_id.is_some_and(valid_request_id)
-            && value.get("action").is_some_and(Value::is_string)
-            && value.get("params").is_some_and(Value::is_object)
-    });
-    if !valid_envelope {
-        return json!({"id":id,"error":{"code":"invalid_request",
-            "message":"invalid terminal control frame"}})
-        .to_string();
-    }
-    let action = value["action"].as_str().unwrap_or_default();
-    let mut params = value["params"].as_object().cloned().unwrap_or_default();
-    if action == "upload_start" {
-        if params.len() != 2 || !params.contains_key("name") || !params.contains_key("size") {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"upload_start requires only name and size"}})
-            .to_string();
+    let id = parsed.id.as_str();
+    let mut staged_image: Option<PathBuf> = None;
+    let mut staged_upload: Option<PathBuf> = None;
+    let mut params = serde_json::Map::new();
+    let method = match parsed.action {
+        TerminalControlAction::UploadStart { name, size } => {
+            return match uploads.start(&name, size) {
+                Ok(upload_id) => json!({"id":id,"result":{
+                    "type":"terminal_upload",
+                    "upload_id":upload_id,
+                    "max_chunk_bytes":crate::terminal::upload::MAX_CHUNK_BYTES,
+                }})
+                .to_string(),
+                Err(_) => json!({"id":id,"error":{"code":"upload_failed",
+                    "message":"terminal upload could not be started"}})
+                .to_string(),
+            };
         }
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"upload name must be a string"}})
-            .to_string();
-        };
-        let Some(size) = params
-            .get("size")
-            .and_then(Value::as_u64)
-            .and_then(|size| usize::try_from(size).ok())
-        else {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"upload size must be an integer"}})
-            .to_string();
-        };
-        return match uploads.start(name, size) {
-            Ok(upload_id) => json!({"id":id,"result":{
-                "type":"terminal_upload",
-                "upload_id":upload_id,
-                "max_chunk_bytes":crate::terminal::upload::MAX_CHUNK_BYTES,
-            }})
-            .to_string(),
-            Err(_) => json!({"id":id,"error":{"code":"upload_failed",
-                "message":"terminal upload could not be started"}})
-            .to_string(),
-        };
-    }
-    if action == "upload_chunk" {
-        if params.len() != 3
-            || !params.contains_key("upload_id")
-            || !params.contains_key("offset")
-            || !params.contains_key("data_base64")
-        {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"upload_chunk requires only upload_id, offset, and data_base64"}})
-            .to_string();
+        TerminalControlAction::UploadChunk {
+            upload_id,
+            offset,
+            data_base64,
+        } => {
+            return match uploads.append(&upload_id, offset, &data_base64) {
+                Ok(received) => json!({"id":id,"result":{
+                    "type":"terminal_upload_chunk","received":received,
+                }})
+                .to_string(),
+                Err(_) => json!({"id":id,"error":{"code":"invalid_params",
+                    "message":"terminal upload chunk was rejected"}})
+                .to_string(),
+            };
         }
-        let upload_id = params
-            .get("upload_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let offset = params
-            .get("offset")
-            .and_then(Value::as_u64)
-            .and_then(|offset| usize::try_from(offset).ok());
-        let encoded = params
-            .get("data_base64")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        return match offset.and_then(|offset| uploads.append(upload_id, offset, encoded).ok()) {
-            Some(received) => json!({"id":id,"result":{
-                "type":"terminal_upload_chunk","received":received,
-            }})
-            .to_string(),
-            None => json!({"id":id,"error":{"code":"invalid_params",
-                "message":"terminal upload chunk was rejected"}})
-            .to_string(),
-        };
-    }
-    if action == "upload_cancel" {
-        let upload_id = params
-            .get("upload_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if params.len() != 1 || upload_id.is_empty() || !uploads.cancel(upload_id) {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"terminal upload is not active"}})
-            .to_string();
-        }
-        return json!({"id":id,"result":{"type":"terminal_upload_cancelled"}}).to_string();
-    }
-    if action == "set_viewport" {
-        // Geometry is a stream-only action: only the terminal's single control
-        // lease may ask for it, and the app loop decides whether it applies.
-        let cols = crate::terminal::backend::viewport_dimension(
-            params.get("cols"),
-            crate::terminal::backend::MAX_VIEWPORT_COLS,
-        );
-        let rows = crate::terminal::backend::viewport_dimension(
-            params.get("rows"),
-            crate::terminal::backend::MAX_VIEWPORT_ROWS,
-        );
-        if params.len() != 2 || cols.is_none() || rows.is_none() {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"set_viewport requires only bounded cols and rows"}})
-            .to_string();
-        }
-        params.insert(
-            "server_generation".into(),
-            Value::String(target.server_generation.clone()),
-        );
-        params.insert(
-            "terminal_id".into(),
-            Value::String(target.terminal_id.clone()),
-        );
-        params.insert("pane_id".into(), Value::String(target.pane_id.clone()));
-        let (reply, receiver) = mpsc::channel();
-        if event_tx
-            .send(AppEvent::BackendViewport {
-                params: Value::Object(params),
-                reply,
-            })
-            .is_err()
-        {
-            return json!({"id":id,"error":{"code":"unavailable","message":"app loop unavailable"}})
-                .to_string();
-        }
-        return match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(Ok(result)) => json!({"id":id,"result":result}).to_string(),
-            Ok(Err(error)) => error.envelope(id),
-            Err(_) => {
-                json!({"id":id,"error":{"code":"timeout","message":"control action timed out"}})
-                    .to_string()
-            }
-        };
-    }
-    let staged_upload = if action == "upload_finish" {
-        let upload_id = params
-            .get("upload_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if params.len() != 1 || upload_id.is_empty() {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"upload_finish requires only upload_id"}})
-            .to_string();
-        }
-        let path = match uploads.finish(upload_id) {
-            Ok(path) => path,
-            Err(_) => {
-                return json!({"id":id,"error":{"code":"upload_failed",
-                    "message":"terminal upload could not be completed"}})
-                .to_string()
-            }
-        };
-        params.clear();
-        params.insert(
-            "text".into(),
-            Value::String(path.to_string_lossy().into_owned()),
-        );
-        Some(path)
-    } else {
-        None
-    };
-    let (method, allowed): (&str, &[&str]) = match action {
-        "type_literal" => ("terminal.backend.type_literal", &["text"]),
-        "paste_text" => ("terminal.backend.paste_text", &["text"]),
-        "paste_image" => ("terminal.backend.paste_text", &["png_base64"]),
-        "upload_finish" => ("terminal.backend.paste_text", &["text"]),
-        "submit_text" => ("terminal.backend.submit_text", &["text"]),
-        "send_key" => ("terminal.backend.send_key", &["key"]),
-        _ => {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"unknown terminal control action"}})
-            .to_string()
-        }
-    };
-    if params.keys().any(|key| !allowed.contains(&key.as_str())) {
-        if let Some(path) = staged_upload.as_deref() {
-            crate::terminal::upload::discard_completed(path);
-        }
-        return json!({"id":id,"error":{"code":"invalid_params",
-            "message":"control action contains an unknown parameter"}})
-        .to_string();
-    }
-    let staged_image = if action == "paste_image" {
-        let Some(encoded) = params.get("png_base64").and_then(Value::as_str) else {
-            return json!({"id":id,"error":{"code":"invalid_params",
-                "message":"png_base64 must be a bounded PNG encoding"}})
-            .to_string();
-        };
-        let path = match crate::clipboard_image::stage_web_png(encoded) {
-            Ok(path) => path,
-            Err(_) => {
+        TerminalControlAction::UploadCancel { upload_id } => {
+            if !uploads.cancel(&upload_id) {
                 return json!({"id":id,"error":{"code":"invalid_params",
-                    "message":"png_base64 must be a valid bounded PNG"}})
-                .to_string()
+                    "message":"terminal upload is not active"}})
+                .to_string();
             }
-        };
-        params.clear();
-        params.insert(
-            "text".into(),
-            Value::String(path.to_string_lossy().into_owned()),
-        );
-        Some(path)
-    } else {
-        None
+            return json!({"id":id,"result":{"type":"terminal_upload_cancelled"}}).to_string();
+        }
+        TerminalControlAction::SetViewport { cols, rows } => {
+            // Geometry is a stream-only action: only the terminal's single control
+            // lease may ask for it, and the app loop decides whether it applies.
+            params.insert("cols".into(), json!(cols));
+            params.insert("rows".into(), json!(rows));
+            params.insert(
+                "server_generation".into(),
+                Value::String(target.server_generation.clone()),
+            );
+            params.insert(
+                "terminal_id".into(),
+                Value::String(target.terminal_id.clone()),
+            );
+            params.insert("pane_id".into(), Value::String(target.pane_id.clone()));
+            let (reply, receiver) = mpsc::channel();
+            if event_tx
+                .send(AppEvent::BackendViewport {
+                    params: Value::Object(params),
+                    reply,
+                })
+                .is_err()
+            {
+                return json!({"id":id,"error":{"code":"unavailable","message":"app loop unavailable"}})
+                    .to_string();
+            }
+            return match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(result)) => json!({"id":id,"result":result}).to_string(),
+                Ok(Err(error)) => error.envelope(id),
+                Err(_) => {
+                    json!({"id":id,"error":{"code":"timeout","message":"control action timed out"}})
+                        .to_string()
+                }
+            };
+        }
+        TerminalControlAction::UploadFinish { upload_id } => {
+            let path = match uploads.finish(&upload_id) {
+                Ok(path) => path,
+                Err(_) => {
+                    return json!({"id":id,"error":{"code":"upload_failed",
+                        "message":"terminal upload could not be completed"}})
+                    .to_string()
+                }
+            };
+            params.insert(
+                "text".into(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+            staged_upload = Some(path);
+            "terminal.backend.paste_text"
+        }
+        TerminalControlAction::PasteImage { png_base64 } => {
+            let path = match crate::clipboard_image::stage_web_png(&png_base64) {
+                Ok(path) => path,
+                Err(_) => {
+                    return json!({"id":id,"error":{"code":"invalid_params",
+                        "message":"png_base64 must be a valid bounded PNG"}})
+                    .to_string()
+                }
+            };
+            params.insert(
+                "text".into(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+            staged_image = Some(path);
+            "terminal.backend.paste_text"
+        }
+        TerminalControlAction::TypeLiteral { text } => {
+            params.insert("text".into(), Value::String(text));
+            "terminal.backend.type_literal"
+        }
+        TerminalControlAction::PasteText { text } => {
+            params.insert("text".into(), Value::String(text));
+            "terminal.backend.paste_text"
+        }
+        TerminalControlAction::SubmitText { text } => {
+            params.insert("text".into(), Value::String(text));
+            "terminal.backend.submit_text"
+        }
+        TerminalControlAction::SendKey { key } => {
+            params.insert("key".into(), Value::String(key));
+            "terminal.backend.send_key"
+        }
     };
     params.insert(
         "server_generation".into(),
@@ -1950,23 +1757,15 @@ fn handle_conn(
         }
     };
     let raw_id = val.get("id");
-    let id = raw_id
-        .and_then(Value::as_str)
-        .filter(|id| valid_request_id(id))
-        .unwrap_or("0")
-        .to_string();
+    let valid_id = raw_id.and_then(Value::as_str).and_then(RequestId::parse);
+    let id = valid_id.as_ref().map_or("0", RequestId::as_str).to_string();
     let method = val
         .get("method")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    begin_request_log(
-        raw_id
-            .and_then(Value::as_str)
-            .filter(|raw_id| valid_request_id(raw_id)),
-        &method,
-    );
-    if !raw_id.and_then(Value::as_str).is_some_and(valid_request_id) {
+    begin_request_log(valid_id.as_ref().map(RequestId::as_str), &method);
+    if valid_id.is_none() {
         let response = json!({"id":id,"error":{"code":"invalid_request",
             "message":"id must contain 1 to 128 ASCII letters, digits, '.', '_', ':', or '-'"}})
         .to_string();
@@ -1984,52 +1783,7 @@ fn handle_conn(
             return;
         }
     };
-    let versioned_runtime = matches!(
-        method.as_str(),
-        "session.snapshot"
-            | "pane.processes"
-            | "agent.explain"
-            | "agent.report"
-            | "agent.release"
-            | "agent.start"
-            | "agent.prompt"
-            | "agent.wait"
-            | "events.subscribe"
-    );
-    let versioned_uhp = matches!(
-        method.as_str(),
-        "uhp.capabilities"
-            | "uhp.stats"
-            | "uhp.token.create"
-            | "uhp.token.list"
-            | "uhp.token.revoke"
-            | "events.wait"
-            | "workspace.get"
-            | "workspace.move"
-            | "workspace.move_block"
-            | "workspace.report_metadata"
-            | "tab.get"
-            | "pane.get"
-            | "pane.current"
-            | "pane.layout"
-            | "pane.neighbor"
-            | "pane.edges"
-            | "pane.swap"
-            | "pane.focus_direction"
-            | "pane.resize"
-            | "pane.zoom"
-            | "pane.rename"
-            | "layout.export"
-            | "layout.apply"
-            | "layout.set_split_ratio"
-            | "config.get"
-            | "config.patch"
-            | "server.reload_config"
-            | "server.agent_manifests"
-            | "server.reload_agent_manifests"
-    );
-    let versioned_api =
-        method.starts_with("terminal.backend.") || versioned_runtime || versioned_uhp;
+    let versioned_api = crate::api::capabilities::is_versioned_envelope(&method);
     let params = match val.get("params") {
         None | Some(Value::Null) if versioned_api => json!({}),
         None => Value::Null,
