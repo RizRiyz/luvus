@@ -1752,6 +1752,30 @@ fn opencode_composer_requires_live_cursor_and_complete_box() {
 }
 
 #[test]
+fn opencode_live_composer_ready_tracks_cursor_visibility_escape_sequences() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut engine = AlacrittyEngine::new(40, 20, tx, 1024 * 1024);
+
+    // Draw a complete OpenCode composer box at 0-based rows 9..=13 (1-based 10..=14)
+    // and place the cursor inside it at 0-based (10, 7) (1-based row 11, col 8).
+    let mut frame = String::new();
+    for row in 10..=13 {
+        frame.push_str(&format!("\x1b[{row};5H┃"));
+    }
+    frame.push_str(&format!("\x1b[14;5H╹{}", "▀".repeat(35)));
+    frame.push_str("\x1b[11;8H");
+    engine.advance(frame.as_bytes());
+    assert_eq!(live_composer_ready("opencode", &engine, false), Some(true));
+
+    // DECSET/DECRST ?25 must flow through AlacrittyLiveGrid::cursor_shown.
+    engine.advance(b"\x1b[?25l");
+    assert_eq!(live_composer_ready("opencode", &engine, false), Some(false));
+
+    engine.advance(b"\x1b[?25h");
+    assert_eq!(live_composer_ready("opencode", &engine, false), Some(true));
+}
+
+#[test]
 fn opencode_composer_rejects_a_short_border() {
     let mut grid = SyntheticGrid::new(40, 20);
     for row in 9..=12 {
