@@ -21,6 +21,17 @@ its nearest existing parent is writable.
 Each line is one JSON record. `server.log` and `client.log` rotate at 3 MiB and
 keep one archived file, which caps both streams at 12 MiB per session.
 
+## Find a freeze
+
+When one pass of the server's main loop takes a second or longer, the server
+writes a `server.stall` warning with its `duration_ms`. Frames, keystrokes, and
+API replies all wait for that pass, so these records line up with moments when
+Luvus felt frozen:
+
+```sh
+grep '"server.stall"' ~/.luvus/logs/server.log
+```
+
 ## Choose a level
 
 Logging uses the `info` level by default. Set `LUVUS_LOG` before starting the

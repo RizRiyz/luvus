@@ -491,7 +491,25 @@ pub(super) fn run(
     let mut terminal = ratatui::init();
     crate::install_tui_panic_hook();
     let mut host_cursor = super::client::AppliedHostCursor::default();
-    let result = run_inner(reader, writer, profiles, &mut terminal, &mut host_cursor);
+    let mut handoff = LocalHandoff::default();
+    let result = run_inner(
+        reader,
+        writer,
+        profiles,
+        &mut terminal,
+        &mut host_cursor,
+        &mut handoff,
+    )
+    .or_else(|error| {
+        local_connection_lost(error, handoff.shutdown.as_deref(), handoff.events.as_ref())
+    });
+    let LocalHandoff {
+        input_reader,
+        events,
+        ..
+    } = handoff;
+    // Readers still sending must fail instead of waiting on a full queue.
+    drop(events);
     let _ = execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
@@ -508,19 +526,121 @@ pub(super) fn run(
             Ok(())
         }
         super::client::ClientExit::ServerStopped => {
-            let context = crate::i18n::cli::Context::configured();
-            let session = crate::session::display_name();
-            let rows = [
-                (context.text("status"), context.text("stopped")),
-                (context.text("session"), session.as_str()),
-            ];
-            crate::cli::print_status_card("Luvus session", &rows);
+            super::client::print_session_stopped(&crate::session::display_name());
             Ok(())
+        }
+        super::client::ClientExit::ServerGone { announced } => {
+            if !release_console_input(input_reader) {
+                // Never let a second client read the console alongside this one.
+                super::client::print_reconnect_failed();
+                return Ok(());
+            }
+            super::client::reattach_after_server_loss(announced)
         }
         super::client::ClientExit::SwitchSession(name) => {
             super::client::switch_session_process(&name)
         }
     }
+}
+
+/// What the session loop hands back for deciding how to reconnect after it ends.
+#[derive(Default)]
+struct LocalHandoff {
+    /// The console reader thread, stopped before a Windows replacement starts.
+    input_reader: Option<std::thread::JoinHandle<()>>,
+    /// The event queue, still holding a shutdown notice a failed write beat.
+    events: Option<mpsc::Receiver<ShellEvent>>,
+    /// The local server's shutdown notice, kept even while a remote machine
+    /// was on screen and the notice itself was not acted on.
+    shutdown: Option<String>,
+}
+
+/// The owner-local connection's generation. It never changes in one client.
+const LOCAL_GENERATION: u64 = 0;
+/// How long a failed local write waits for the reader to deliver the reason
+/// the server gave for closing. That data is already buffered by then.
+const SHUTDOWN_NOTICE_WAIT: Duration = Duration::from_millis(500);
+
+/// A write to the local server fails when the server went away, sometimes
+/// before its reader reports the closed connection. Treat it the same way.
+/// `seen_shutdown` is a notice the loop already read, for example while a
+/// remote machine was on screen; otherwise the queue is read briefly for one.
+fn local_connection_lost(
+    error: anyhow::Error,
+    seen_shutdown: Option<&str>,
+    events: Option<&mpsc::Receiver<ShellEvent>>,
+) -> Result<super::client::ClientExit> {
+    if error.downcast_ref::<LocalSendFailed>().is_none() {
+        return Err(error);
+    }
+    Ok(match (seen_shutdown, events) {
+        (Some(reason), _) => local_shutdown_exit(reason),
+        (None, Some(events)) => {
+            local_exit_after_send_failure(events, LOCAL_GENERATION, SHUTDOWN_NOTICE_WAIT)
+        }
+        (None, None) => super::client::ClientExit::ServerGone { announced: false },
+    })
+}
+
+/// Reads briefly for the shutdown notice the server sent before closing, so a
+/// restart still gets the longer wait and a deliberate stop does not wait.
+fn local_exit_after_send_failure(
+    events: &mpsc::Receiver<ShellEvent>,
+    generation: u64,
+    wait: Duration,
+) -> super::client::ClientExit {
+    let deadline = Instant::now() + wait;
+    loop {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ShellEvent::Local(from, ServerMessage::ServerShutdown { reason }))
+                if from == generation =>
+            {
+                return local_shutdown_exit(&reason);
+            }
+            Ok(ShellEvent::LocalClosed(from)) if from == generation => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    super::client::ClientExit::ServerGone { announced: false }
+}
+
+/// What the owner-local server's shutdown notice means for this client.
+fn local_shutdown_exit(reason: &str) -> super::client::ClientExit {
+    if protocol::shutdown_may_restart(reason) {
+        super::client::ClientExit::ServerGone {
+            announced: reason == protocol::SHUTDOWN_RESTARTING,
+        }
+    } else {
+        super::client::ClientExit::ServerStopped
+    }
+}
+
+/// The replacement client must be the only reader of the console. On Unix it
+/// takes over this process, which ends this reader with it.
+#[cfg(not(windows))]
+fn release_console_input(_reader: Option<std::thread::JoinHandle<()>>) -> bool {
+    true
+}
+
+/// On Windows the replacement runs beside this process, so stop this reader
+/// first. Returns `false` if it did not stop.
+#[cfg(windows)]
+fn release_console_input(reader: Option<std::thread::JoinHandle<()>>) -> bool {
+    const STOP_WAIT: Duration = Duration::from_secs(1);
+    let Some(reader) = reader else {
+        return true;
+    };
+    crate::terminal::host_input::stop_input_loop();
+    let deadline = Instant::now() + STOP_WAIT;
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = reader.join();
+    true
 }
 
 fn validate_local_welcome(reader: &mut impl std::io::Read) -> Result<()> {
@@ -622,12 +742,13 @@ fn run_inner(
     profiles: Vec<MachineProfile>,
     terminal: &mut DefaultTerminal,
     host_cursor: &mut super::client::AppliedHostCursor,
+    handoff: &mut LocalHandoff,
 ) -> Result<super::client::ClientExit> {
     let truecolor = protocol::truecolor_supported();
     let host_terminal_shares_local_filesystem =
         super::client::host_terminal_shares_local_filesystem();
     let size = terminal.size()?;
-    let local_generation = 0u64;
+    let local_generation = LOCAL_GENERATION;
     let LocalNegotiation {
         events_tx,
         events_rx,
@@ -641,6 +762,9 @@ fn run_inner(
         crate::terminal::theme_probe::probe_kitty_graphics,
         crate::terminal::theme_probe::probe_host_cell_size,
     )?;
+    // The caller keeps the queue, so after a failed write it can still read
+    // the shutdown notice the server sent first.
+    let events_rx = &*handoff.events.insert(events_rx);
 
     let mut machines = profiles
         .into_iter()
@@ -677,14 +801,15 @@ fn run_inner(
     #[cfg(not(windows))]
     let partial = local_reader_partial(&probe);
     #[cfg(windows)]
-    start_input_reader(probe.pending, events_tx.clone(), host_colors.clone())?;
+    let reader = start_input_reader(probe.pending, events_tx.clone(), host_colors.clone())?;
     #[cfg(not(windows))]
-    start_input_reader(
+    let reader = start_input_reader(
         probe.pending,
         partial,
         events_tx.clone(),
         host_colors.clone(),
     )?;
+    handoff.input_reader = Some(reader);
 
     let mut candidate: Option<SurfaceCandidate> = None;
     let mut pending_endpoint: Option<Endpoint> = None;
@@ -1064,7 +1189,9 @@ fn run_inner(
                     continue;
                 }
                 if active == Endpoint::Local {
-                    exit = super::client::ClientExit::ServerStopped;
+                    // No deliberate stop arrived first, so the server may come
+                    // back, for example after another client restarted it.
+                    exit = super::client::ClientExit::ServerGone { announced: false };
                     break;
                 }
                 dock.warning = Some("local session is offline".into());
@@ -1073,6 +1200,9 @@ fn run_inner(
             ShellEvent::Local(generation, message) => {
                 if generation != local_generation {
                     continue;
+                }
+                if let ServerMessage::ServerShutdown { reason } = &message {
+                    handoff.shutdown = Some(reason.clone());
                 }
                 let paints_initial_local_frame = matches!(
                     &message,
@@ -1302,8 +1432,8 @@ fn start_input_reader(
     #[cfg(not(windows))] partial: crate::terminal::theme_probe::ColorAccumulator,
     events: Sender<ShellEvent>,
     host_colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
-) -> Result<()> {
-    std::thread::Builder::new()
+) -> Result<std::thread::JoinHandle<()>> {
+    let reader = std::thread::Builder::new()
         .name("client-input".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -1343,7 +1473,7 @@ fn start_input_reader(
                 });
             }
         })?;
-    Ok(())
+    Ok(reader)
 }
 
 fn start_due_links(
@@ -2391,8 +2521,8 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
         ServerMessage::Detach if endpoint == *active => {
             return Ok(Some(super::client::ClientExit::Detached));
         }
-        ServerMessage::ServerShutdown { .. } if endpoint == *active => match endpoint {
-            Endpoint::Local => return Ok(Some(super::client::ClientExit::ServerStopped)),
+        ServerMessage::ServerShutdown { reason } if endpoint == *active => match endpoint {
+            Endpoint::Local => return Ok(Some(local_shutdown_exit(&reason))),
             Endpoint::Remote { .. } => {
                 // One remote session ending must not tear down the owner-local
                 // TUI or sibling machine connections. Prepare the local
@@ -5671,8 +5801,23 @@ fn send_local(
     message: &ClientMessage,
 ) -> Result<()> {
     let mut writer = writer.lock().unwrap_or_else(|error| error.into_inner());
-    protocol::write_message(&mut *writer, message)?;
-    Ok(())
+    protocol::write_message(&mut *writer, message).map_err(|error| LocalSendFailed(error).into())
+}
+
+/// Writing to the owner-local server failed: its connection is gone.
+#[derive(Debug)]
+struct LocalSendFailed(std::io::Error);
+
+impl std::fmt::Display for LocalSendFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "local server connection lost: {}", self.0)
+    }
+}
+
+impl std::error::Error for LocalSendFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 fn stop_link(endpoint: &mut SessionRuntime) {

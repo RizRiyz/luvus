@@ -142,6 +142,28 @@ pub fn run(sock: &Path) -> Result<()> {
             return Err(anyhow!("cannot connect to luvus server"));
         }
     };
+    attach_local(stream)
+}
+
+/// Attach after the server restarted. Connects only to a server that is
+/// already running: if none is, the session is reported as stopped, because
+/// starting one here could undo a deliberate `luvus server stop`.
+pub fn reattach(sock: &Path) -> Result<()> {
+    let _logging = crate::logging::init(crate::logging::Role::Client);
+    crate::logging::event(
+        crate::logging::EventKind::ClientStart,
+        &[crate::logging::Field::Role(crate::logging::Role::Client)],
+    );
+    match transport::connect(sock) {
+        Ok(stream) => attach_local(stream),
+        Err(_) => {
+            print_session_stopped(&crate::session::display_name());
+            Ok(())
+        }
+    }
+}
+
+fn attach_local(stream: transport::Conn) -> Result<()> {
     crate::logging::event(crate::logging::EventKind::ClientConnect, &[]);
     // `Conn` is a cloneable duplex handle: one clone reads, the other writes.
     // A damaged optional machine catalog must not make local panes inaccessible.
@@ -231,13 +253,12 @@ where
             Ok(())
         }
         ClientExit::ServerStopped => {
-            let context = crate::i18n::cli::Context::configured();
-            let session = selected;
-            let rows = [
-                (context.text("status"), context.text("stopped")),
-                (context.text("session"), session.as_str()),
-            ];
-            crate::cli::print_status_card("Luvus session", &rows);
+            print_session_stopped(&selected);
+            Ok(())
+        }
+        // This path serves SSH attachment, which does not reconnect by itself.
+        ClientExit::ServerGone { .. } => {
+            print_session_restarting(&selected);
             Ok(())
         }
         ClientExit::SwitchSession(name) => switch_session_process(&name),
@@ -248,6 +269,11 @@ pub(super) enum ClientExit {
     Done,
     Detached,
     ServerStopped,
+    /// The server went away without a deliberate stop. `announced` means it
+    /// said it is restarting, so the client waits longer for the replacement.
+    ServerGone {
+        announced: bool,
+    },
     SwitchSession(String),
 }
 
@@ -565,7 +591,13 @@ where
                 break ClientExit::SwitchSession(name);
             }
             Ok(ServerMessage::Detach) => break ClientExit::Detached,
-            Ok(ServerMessage::ServerShutdown { .. }) => break ClientExit::ServerStopped,
+            Ok(ServerMessage::ServerShutdown { reason }) => {
+                break if reason == protocol::SHUTDOWN_RESTARTING {
+                    ClientExit::ServerGone { announced: true }
+                } else {
+                    ClientExit::ServerStopped
+                };
+            }
             Ok(_) => {}
             Err(_) => {
                 crate::logging::event(
@@ -921,6 +953,151 @@ fn switched_args(raw: &[String], name: &str) -> Vec<String> {
         break;
     }
     out
+}
+
+pub(super) fn print_session_stopped(session: &str) {
+    let context = crate::i18n::cli::Context::configured();
+    let rows = [
+        (context.text("status"), context.text("stopped")),
+        (context.text("session"), session),
+    ];
+    crate::cli::print_status_card("Luvus session", &rows);
+}
+
+/// Automatic reconnection could not run. The server may already be back.
+pub(super) fn print_reconnect_failed() {
+    let context = crate::i18n::cli::Context::configured();
+    eprintln!(
+        "luvus: {}",
+        context.text("Could not reconnect automatically. Run the same command again to reattach.")
+    );
+}
+
+/// A remote server said it is restarting. Attaching again reaches the new one.
+fn print_session_restarting(session: &str) {
+    let context = crate::i18n::cli::Context::configured();
+    let rows = [
+        (context.text("status"), context.text("restarting")),
+        (context.text("session"), session),
+    ];
+    crate::cli::print_status_card("Luvus session", &rows);
+    println!(
+        "{}",
+        context.text("Run the same command again to reconnect.")
+    );
+}
+
+/// How long a terminal waits for the replacement after the server said it is
+/// restarting. Restoring a large session can take a while.
+const ANNOUNCED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a terminal waits after its connection dropped without notice.
+const UNANNOUNCED_LOSS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const REATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs after the TUI is torn down. Waits for a server to answer for this
+/// session, then attaches to it. It never starts a server: if none comes back,
+/// it reports the session as stopped.
+pub(super) fn reattach_after_server_loss(announced: bool) -> Result<()> {
+    let session = crate::session::display_name();
+    let context = crate::i18n::cli::Context::configured();
+    let (wait, notice) = if announced {
+        (
+            ANNOUNCED_RESTART_WAIT,
+            "The server for session {session} is restarting. Reconnecting… (Ctrl+C to quit)",
+        )
+    } else {
+        (
+            UNANNOUNCED_LOSS_WAIT,
+            "The server for session {session} went away. Reconnecting… (Ctrl+C to quit)",
+        )
+    };
+    eprintln!(
+        "luvus: {}",
+        context.render(notice, &[("session", session.as_str())])
+    );
+    let answered = wait_for_server(wait, REATTACH_POLL, || {
+        crate::server_version_with_timeout(std::time::Duration::from_secs(1)).is_ok()
+    });
+    if answered {
+        return relaunch_attached();
+    }
+    print_session_stopped(&session);
+    Ok(())
+}
+
+fn wait_for_server(
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+    mut answers: impl FnMut() -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let attempt = std::time::Instant::now();
+        if answers() {
+            return true;
+        }
+        if attempt >= deadline {
+            return false;
+        }
+        thread::sleep(poll.saturating_sub(attempt.elapsed()));
+    }
+}
+
+/// Replaces this client with a fresh one that attaches to the running server.
+/// The fresh client does not repeat the original command: that could select a
+/// pane by a number the restart gave to another pane, or start a server.
+fn relaunch_attached() -> Result<()> {
+    let mut command = std::process::Command::new(rerun_executable(std::env::current_exe()?));
+    command.args(reattach_args(
+        crate::session::active_name(),
+        crate::session::explicit_session_requested(),
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        // The caller already stopped this process's console reader. Wait so
+        // the calling shell does not read the console alongside the new one.
+        let status = command.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+/// Arguments for the private attach-only route, keeping the selected session.
+fn reattach_args(active: Option<String>, explicit_default: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(3);
+    if let Some(name) = active {
+        args.extend(["--session".to_string(), name]);
+    } else if explicit_default {
+        // An explicit default must not fall back to an inherited pane socket.
+        args.extend([
+            "--session".to_string(),
+            crate::session::DEFAULT_SESSION_NAME.to_string(),
+        ]);
+    }
+    args.push(REATTACH_ROUTE.to_string());
+    args
+}
+
+/// Private route that attaches to an existing server only. See `reattach`.
+pub(crate) const REATTACH_ROUTE: &str = "__reattach";
+
+/// After an upgrade replaced the binary, Linux reports the running one as
+/// "<path> (deleted)". The new binary at the original path is the one to run.
+fn rerun_executable(current: std::path::PathBuf) -> std::path::PathBuf {
+    if current.exists() {
+        return current;
+    }
+    match current
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+    {
+        Some(original) => std::path::PathBuf::from(original),
+        None => current,
+    }
 }
 
 fn input_loop(
@@ -3116,5 +3293,57 @@ mod paint_tests {
     #[test]
     fn grok_prompt_caret_stays_put() {
         assert_eq!(super::ime_position(Some((4, 20)), 80, 24), Some((4, 20)));
+    }
+}
+
+#[cfg(test)]
+mod reattach_tests {
+    use super::{reattach_args, rerun_executable, wait_for_server, REATTACH_ROUTE};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reattach_waits_until_a_server_answers() {
+        let mut probes = 0;
+        let answered = wait_for_server(Duration::from_secs(5), Duration::from_millis(1), || {
+            probes += 1;
+            probes == 3
+        });
+        assert!(answered);
+        assert_eq!(probes, 3);
+    }
+
+    #[test]
+    fn reattach_gives_up_when_no_server_returns() {
+        let started = Instant::now();
+        let answered = wait_for_server(Duration::from_millis(30), Duration::from_millis(5), || {
+            false
+        });
+        assert!(!answered);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reattach_only_attaches_and_keeps_the_session() {
+        // Never the original command: no pane number, no folder, no server start.
+        assert_eq!(reattach_args(None, false), [REATTACH_ROUTE]);
+        assert_eq!(
+            reattach_args(Some("work".into()), false),
+            ["--session", "work", REATTACH_ROUTE]
+        );
+        assert_eq!(
+            reattach_args(None, true),
+            ["--session", "default", REATTACH_ROUTE]
+        );
+    }
+
+    #[test]
+    fn rerun_uses_the_upgraded_binary_at_the_original_path() {
+        let missing = std::env::temp_dir().join("luvus-reattach-missing-binary");
+        let deleted = std::path::PathBuf::from(format!("{} (deleted)", missing.display()));
+        assert_eq!(rerun_executable(deleted), missing);
+        let present = std::env::current_exe().expect("test binary path");
+        assert_eq!(rerun_executable(present.clone()), present);
+        assert_eq!(rerun_executable(missing.clone()), missing);
     }
 }

@@ -264,9 +264,16 @@ pub fn active_terminal_streams() -> usize {
 pub fn uhp_stats() -> Value {
     let completed = REQUESTS_COMPLETED.load(Ordering::Relaxed);
     let latency = REQUEST_LATENCY_NS.load(Ordering::Relaxed);
+    let main_loop = crate::ipc::main_loop::state();
     json!({
         "type":"uhp_stats",
         "uptime_ms":SERVER_STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0),
+        // Answered on this API thread, so it stays readable while the main
+        // loop is behind. Clients use it to avoid restarting a slow server.
+        "main_loop":{
+            "state":main_loop.name(),
+            "busy_ms":u64::try_from(main_loop.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
         "connections":{
             "active":active_connections(),
             "capacity":max_active_connections(),

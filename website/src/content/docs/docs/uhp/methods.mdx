@@ -526,7 +526,11 @@ boundary.
 
 `uhp.stats` exposes bounded operational counters: active/capacity/accepted/
 rejected connections, initial-frame timeouts, completed requests, byte totals,
-mean request latency, uptime, replay limits, and active terminal streams. Luvus permits at most 80 active
+mean request latency, uptime, replay limits, and active terminal streams. Its
+`main_loop` object reports `state` (`waiting`, `busy`, or `starting`) and
+`busy_ms`, how long the current pass has run. The API thread answers it
+without the main loop, so it stays readable while a loaded server is slow to
+answer `ping`. Luvus permits at most 80 active
 API connections, waits at most five seconds for the initial frame, and applies
 owner checks before dispatch. These limits prevent silent clients from growing
 threads or memory without bound.
@@ -1390,3 +1394,7 @@ subscribe-first snapshot reconciliation.
 - `ping` returns the server version, binary-client protocol version, and selected
   session name, useful for health checks, upgrade detection, and routing
   verification.
+- `server.stop` accepts an optional `restart` boolean. Pass `true` only when you
+  start the replacement server yourself: attached local terminals then wait for
+  it and reattach instead of exiting. Terminals attached over SSH report the
+  restart and exit, so their users attach again.

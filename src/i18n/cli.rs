@@ -3124,6 +3124,20 @@ static TEXT: &[Translation] = &[
         "재시작됨"),
     tr!("stopped", "detenida", "parada", "arrêtée", "gestoppt", "berhenti", "已停止", "停止済み",
         "중지됨"),
+    tr!("restarting", "reiniciándose", "reiniciando", "en redémarrage", "wird neu gestartet", "sedang dimulai ulang", "正在重启", "再起動中",
+        "다시 시작하는 중"),
+    tr!("Could not reconnect automatically. Run the same command again to reattach.", "No se pudo reconectar automáticamente. Vuelve a ejecutar el mismo comando para conectarte de nuevo.", "Não foi possível reconectar automaticamente. Execute o mesmo comando novamente para se conectar de novo.", "Impossible de se reconnecter automatiquement. Relancez la même commande pour vous rattacher.", "Automatisches Wiederverbinden war nicht möglich. Führen Sie denselben Befehl erneut aus, um sich wieder anzuhängen.", "Tidak dapat terhubung kembali secara otomatis. Jalankan perintah yang sama lagi untuk terhubung kembali.", "无法自动重新连接。请再次运行同一命令以重新连接。", "自動で再接続できませんでした。同じコマンドをもう一度実行して再接続してください。",
+        "자동으로 다시 연결하지 못했습니다. 같은 명령을 다시 실행해 다시 연결하세요."),
+    tr!("Run the same command again to reconnect.", "Vuelve a ejecutar el mismo comando para reconectarte.", "Execute o mesmo comando novamente para reconectar.", "Relancez la même commande pour vous reconnecter.", "Führen Sie denselben Befehl erneut aus, um sich wieder zu verbinden.", "Jalankan perintah yang sama lagi untuk terhubung kembali.", "再次运行同一命令即可重新连接。", "同じコマンドをもう一度実行すると再接続します。",
+        "같은 명령을 다시 실행하면 다시 연결됩니다."),
+    tr!("The server is slow to answer. Waiting for it…", "El servidor tarda en responder. Esperándolo…", "O servidor está demorando para responder. Aguardando…", "Le serveur met du temps à répondre. En attente…", "Der Server antwortet langsam. Warte darauf…", "Server lambat merespons. Menunggu…", "服务器响应缓慢，正在等待…", "サーバーの応答が遅れています。待機しています…",
+        "서버 응답이 느립니다. 기다리는 중…"),
+    tr!("The Luvus server is busy and did not answer within {seconds}s. It was left running with your panes. Try again, or run `luvus server restart`.", "El servidor de Luvus está ocupado y no respondió en {seconds} s. Sigue en ejecución con tus paneles. Inténtalo de nuevo o ejecuta `luvus server restart`.", "O servidor do Luvus está ocupado e não respondeu em {seconds} s. Ele continua em execução com seus painéis. Tente novamente ou execute `luvus server restart`.", "Le serveur Luvus est occupé et n’a pas répondu en {seconds} s. Il reste en marche avec vos volets. Réessayez ou exécutez `luvus server restart`.", "Der Luvus-Server ist ausgelastet und hat nicht innerhalb von {seconds} s geantwortet. Er läuft mit Ihren Bereichen weiter. Versuchen Sie es erneut oder führen Sie `luvus server restart` aus.", "Server Luvus sedang sibuk dan tidak menjawab dalam {seconds} detik. Server tetap berjalan bersama panel Anda. Coba lagi, atau jalankan `luvus server restart`.", "Luvus 服务器正忙，{seconds} 秒内未响应。它仍在运行，你的窗格都还在。请重试，或运行 `luvus server restart`。", "Luvus サーバーがビジー状態で、{seconds} 秒以内に応答しませんでした。ペインを保ったまま実行を続けています。もう一度試すか、`luvus server restart` を実行してください。",
+        "Luvus 서버가 바빠서 {seconds}초 안에 응답하지 않았습니다. 패널을 그대로 둔 채 계속 실행 중입니다. 다시 시도하거나 `luvus server restart`를 실행하세요."),
+    tr!("The server for session {session} is restarting. Reconnecting… (Ctrl+C to quit)", "El servidor de la sesión {session} se está reiniciando. Reconectando… (Ctrl+C para salir)", "O servidor da sessão {session} está reiniciando. Reconectando… (Ctrl+C para sair)", "Le serveur de la session {session} redémarre. Reconnexion… (Ctrl+C pour quitter)", "Der Server der Sitzung {session} wird neu gestartet. Verbinde erneut… (Strg+C zum Beenden)", "Server untuk sesi {session} sedang dimulai ulang. Menghubungkan kembali… (Ctrl+C untuk keluar)", "会话 {session} 的服务器正在重启。正在重新连接…（按 Ctrl+C 退出）", "セッション {session} のサーバーを再起動しています。再接続しています…（Ctrl+C で終了）",
+        "세션 {session}의 서버가 다시 시작하는 중입니다. 다시 연결하는 중… (Ctrl+C로 종료)"),
+    tr!("The server for session {session} went away. Reconnecting… (Ctrl+C to quit)", "El servidor de la sesión {session} dejó de responder. Reconectando… (Ctrl+C para salir)", "O servidor da sessão {session} desconectou. Reconectando… (Ctrl+C para sair)", "Le serveur de la session {session} s’est interrompu. Reconnexion… (Ctrl+C pour quitter)", "Der Server der Sitzung {session} ist weg. Verbinde erneut… (Strg+C zum Beenden)", "Server untuk sesi {session} terputus. Menghubungkan kembali… (Ctrl+C untuk keluar)", "会话 {session} 的服务器已断开。正在重新连接…（按 Ctrl+C 退出）", "セッション {session} のサーバーとの接続が切れました。再接続しています…（Ctrl+C で終了）",
+        "세션 {session}의 서버 연결이 끊어졌습니다. 다시 연결하는 중… (Ctrl+C로 종료)"),
     tr!("stopped session", "sesión detenida", "sessão parada", "session arrêtée", "Sitzung gestoppt", "sesi dihentikan", "已停止会话", "セッションを停止しました",
         "세션 중지됨"),
     tr!("deleted session", "sesión eliminada", "sessão excluída", "session supprimée", "Sitzung gelöscht", "sesi dihapus", "已删除会话", "セッションを削除しました",
@@ -3607,6 +3621,48 @@ mod tests {
             ),
             "claude 用の Luvus 連携を削除しました。エージェント自体は変更されていません。"
         );
+    }
+
+    #[test]
+    fn server_recovery_messages_are_translated_with_their_values() {
+        let english = Context::for_language(Language::En);
+        let session = [("session", "work")];
+        assert_eq!(
+            english.render(
+                "The server for session {session} is restarting. Reconnecting… (Ctrl+C to quit)",
+                &session,
+            ),
+            "The server for session work is restarting. Reconnecting… (Ctrl+C to quit)"
+        );
+        for language in [Language::Es, Language::Zh, Language::Ja, Language::Ko] {
+            let context = Context::for_language(language);
+            for message in [
+                "The server for session {session} is restarting. Reconnecting… (Ctrl+C to quit)",
+                "The server for session {session} went away. Reconnecting… (Ctrl+C to quit)",
+            ] {
+                let rendered = context.render(message, &session);
+                assert_ne!(rendered, english.render(message, &session));
+                assert!(rendered.contains("work"), "{rendered}");
+            }
+            let busy = context.render(
+                "The Luvus server is busy and did not answer within {seconds}s. It was left running with your panes. Try again, or run `luvus server restart`.",
+                &[("seconds", "30")],
+            );
+            assert!(
+                busy.contains("30") && busy.contains("`luvus server restart`"),
+                "{busy}"
+            );
+            assert_ne!(
+                context.text("The server is slow to answer. Waiting for it…"),
+                "The server is slow to answer. Waiting for it…"
+            );
+            assert_ne!(
+                context.text(
+                    "Could not reconnect automatically. Run the same command again to reattach."
+                ),
+                "Could not reconnect automatically. Run the same command again to reattach."
+            );
+        }
     }
 
     #[test]

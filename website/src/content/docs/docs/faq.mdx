@@ -57,6 +57,17 @@ agent. Identity now comes from the running process instead. If you still see it,
 please [open an issue](https://github.com/RizRiyz/luvus/issues) with what the
 pane was running.
 
+## Luvus says the server is slow to answer
+
+On a heavily loaded machine the server can take several seconds to answer.
+Restarting it would end every agent in every pane, so `luvus` waits up to 30
+seconds instead. If the server is still working after that, `luvus` leaves it
+running and asks you to try again; `luvus server restart` is the explicit way
+to restart it. A server that is frozen, or that stays silent for the whole
+wait, is restarted. Local terminals still attached to it reconnect to the
+replacement on their own. A terminal attached over SSH reports that the server
+is restarting; run the same command again to reconnect.
+
 ## Where can I find runtime diagnostics?
 
 Luvus keeps private structured diagnostics in the selected session directory at
