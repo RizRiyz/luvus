@@ -12,7 +12,13 @@ pub(super) type TabHits = (
     Option<Rect>,
 );
 
-pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) -> TabHits {
+pub(super) fn draw_tabbar(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    t: &Theme,
+) -> TabHits {
     // Tab bar background = pane background (the sidebar is the lighter one).
     f.render_widget(Block::new().style(Style::new().bg(t.mantle)), area);
 
@@ -22,7 +28,7 @@ pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
     // The left sidebar's `«` collapse lives in its header; when it's hidden but
     // still has docks to restore, surface a `»` (expand) at the tab-bar's left
     // edge. (The right sidebar reopens via ⌃Space B or Settings.)
-    app.switcher_button_rect = None;
+    geom.switcher_button_rect = None;
     let left_hidden = !app.sidebars.left.visible && !app.sidebars.left.docks.is_empty();
     let tog_w = if !left_hidden {
         0
@@ -37,7 +43,7 @@ pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
             Style::new().fg(t.accent).bg(t.surface0).bold()
         };
         f.render_widget(Paragraph::new(Span::styled(" » ", style)), r);
-        app.sidebar_toggle_rect = Some(r);
+        geom.sidebar_toggle_rect = Some(r);
         3u16
     };
 
@@ -57,7 +63,7 @@ pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
             Style::new().fg(t.accent).bg(t.surface0).bold()
         };
         f.render_widget(Paragraph::new(Span::styled(" « ", style)), r);
-        app.right_sidebar_toggle_rect = Some(r);
+        geom.right_sidebar_toggle_rect = Some(r);
         3u16
     };
 
@@ -96,9 +102,9 @@ pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
         );
         (hits, overflow, width)
     };
-    app.bar.hits.extend(bar_hits);
+    geom.bar_hits.extend(bar_hits);
     if let Some(overflow) = bar_overflow {
-        app.bar.overflow_hits.push(overflow);
+        geom.bar_overflow_hits.push(overflow);
     }
 
     let ws = app.ws();
@@ -337,7 +343,8 @@ mod width_tests {
     }
 
     fn rect_of(app: &App, i: usize) -> Rect {
-        app.tab_rects
+        app.active_frame
+            .tab_rects
             .iter()
             .find(|(n, _)| *n == i)
             .map(|(_, r)| *r)
@@ -451,11 +458,11 @@ mod width_tests {
             app.workspaces[0].active_tab = active;
             term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
             assert!(
-                app.tab_rects.iter().any(|(i, _)| *i == active),
+                app.active_frame.tab_rects.iter().any(|(i, _)| *i == active),
                 "tab {active} is on screen"
             );
             // Nothing spills past the bar.
-            for (_, r) in &app.tab_rects {
+            for (_, r) in &app.active_frame.tab_rects {
                 assert!(r.right() <= 100, "tab drawn inside the bar: {r:?}");
             }
         }
@@ -483,7 +490,8 @@ mod width_tests {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
         let theme = app.theme.clone();
-        let (tabs, _, _, _) = super::draw_tabbar(&mut target, area, &mut app, &theme);
+        let mut geom = crate::ui::FrameGeometry::default();
+        let (tabs, _, _, _) = super::draw_tabbar(&mut target, area, &app, &mut geom, &theme);
 
         let rendered: String = (20..120)
             .map(|x| buffer.cell((x, 0)).map_or(" ", |cell| cell.symbol()))
@@ -532,7 +540,7 @@ mod width_tests {
         let mut term = Terminal::new(TestBackend::new(180, 40)).unwrap();
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let left = app.tab_prev_rect.expect("left overflow arrow");
+        let left = app.active_frame.tab_prev_rect.expect("left overflow arrow");
         assert!(app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: left.x,
@@ -546,7 +554,10 @@ mod width_tests {
 
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let right = app.tab_next_rect.expect("right overflow arrow");
+        let right = app
+            .active_frame
+            .tab_next_rect
+            .expect("right overflow arrow");
         assert!(app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: right.x,
@@ -600,6 +611,7 @@ mod close_button_tests {
 
             let active = app.ws().active_tab;
             let close = app
+                .active_frame
                 .tab_close_rects
                 .iter()
                 .find(|(i, _)| *i == active)

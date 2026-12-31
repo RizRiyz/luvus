@@ -660,6 +660,7 @@ fn short_start_picker_scrolls_to_every_supported_agent() {
     assert!(rendered.contains(&format!("{}/{}", last + 1, last + 1)));
     assert!(rendered.contains("shell only"));
     assert!(app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::StartChoice(index) if *index == last)));
@@ -2508,6 +2509,7 @@ fn automation_form_shows_detected_timezone_beside_start() {
     assert!(rendered.contains(task_agent_choices()[0]));
     assert!(rendered.contains("switch type"));
     let schedule = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| {
@@ -2519,6 +2521,7 @@ fn automation_form_shows_detected_timezone_beside_start() {
         })
         .unwrap();
     let prompt = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| {
@@ -2582,6 +2585,7 @@ fn automation_view_is_keyboard_and_mouse_addressable() {
     assert!(rendered.contains("daily 00:00"));
     assert!(!rendered.contains("daily 00:00 UTC"));
     assert!(app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::Automation(id) if id == "a1")));
@@ -2602,6 +2606,7 @@ fn automation_view_is_keyboard_and_mouse_addressable() {
     assert!(detail.contains("Review changes"));
     app.handle_orch_detail_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     let scheduled = app
+        .active_frame
         .automation_rects
         .iter()
         .find(|(id, _)| id == "a1")
@@ -2620,10 +2625,12 @@ fn automation_view_is_keyboard_and_mouse_addressable() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     assert!(!app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::DetailClose)));
     let modal = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| matches!(hit, crate::app::OrchHit::DetailModal).then_some(*rect))
@@ -2820,10 +2827,12 @@ fn board_render_exposes_only_visible_stable_controls() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     assert!(app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::NewTask)));
     assert!(app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::Task(id) if id == "t1")));
@@ -2832,19 +2841,21 @@ fn board_render_exposes_only_visible_stable_controls() {
     terminal
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
-    assert!(app.orch_hits.iter().any(|(hit, _)| matches!(
+    assert!(app.active_frame.orch_hits.iter().any(|(hit, _)| matches!(
         hit,
         crate::app::OrchHit::FormField(crate::app::OrchFormField::Title)
     )));
-    assert!(app.orch_hits.iter().any(|(hit, _)| matches!(
+    assert!(app.active_frame.orch_hits.iter().any(|(hit, _)| matches!(
         hit,
         crate::app::OrchHit::FormKind(crate::app::OrchFormKind::Task)
     )));
     assert!(app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::FormCreate)));
     assert!(!app
+        .active_frame
         .orch_hits
         .iter()
         .any(|(hit, _)| matches!(hit, crate::app::OrchHit::Task(_))));
@@ -2878,7 +2889,7 @@ fn empty_wide_board_uses_the_detail_column_for_the_flow() {
     assert!(rendered.contains("pass"));
     assert!(rendered.contains("◆ MERGED"));
 
-    assert!(app.orch_hits.iter().any(|(hit, _)| matches!(
+    assert!(app.active_frame.orch_hits.iter().any(|(hit, _)| matches!(
         hit,
         crate::app::OrchHit::FlowMode(TaskWorkerMode::Workspace)
     )));

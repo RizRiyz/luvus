@@ -1065,15 +1065,24 @@ fn unowned_repeats_continue_scroll_copy_and_resize_navigation_only() {
 
     app.copy_mode = None;
     app.run_cmd(crate::app::keys::Cmd::SplitRight);
-    app.last_pane_area = Rect::new(0, 0, 80, 24);
+    app.active_frame.pane_area = Rect::new(0, 0, 80, 24);
     app.mode = Mode::Resize;
     let focus = app.layout().focus;
-    let before = app.layout().pane_rect(app.last_pane_area, focus).unwrap();
+    let before = app
+        .layout()
+        .pane_rect(app.active_frame.pane_area, focus)
+        .unwrap();
     assert!(app.handle_event(key(KeyCode::Left, KeyEventKind::Press)));
-    let after_press = app.layout().pane_rect(app.last_pane_area, focus).unwrap();
+    let after_press = app
+        .layout()
+        .pane_rect(app.active_frame.pane_area, focus)
+        .unwrap();
     assert_ne!(after_press, before);
     assert!(app.handle_event(key(KeyCode::Left, KeyEventKind::Repeat)));
-    let after_repeat = app.layout().pane_rect(app.last_pane_area, focus).unwrap();
+    let after_repeat = app
+        .layout()
+        .pane_rect(app.active_frame.pane_area, focus)
+        .unwrap();
     assert_ne!(after_repeat, after_press);
     assert!(!app.handle_event(key(KeyCode::Enter, KeyEventKind::Repeat)));
     assert_eq!(
@@ -1631,7 +1640,7 @@ fn pane_search_word_highlight_does_not_use_global_flash() {
     // Shell output must not reach the fixture's terminal grid.
     shell_engine.lock().unwrap().advance(b"shell prompt needle");
     add_scrollback(&app, pane, &["hello Needle world"]);
-    app.pane_content_rects = vec![(pane, ratatui::layout::Rect::new(0, 0, 80, 24))];
+    app.active_frame.pane_content_rects = vec![(pane, ratatui::layout::Rect::new(0, 0, 80, 24))];
     app.scroll_pane = Some(pane);
     app.handle_event(AppEvent::Key(plain('/')));
     for character in "needle".chars() {

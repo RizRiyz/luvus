@@ -5,7 +5,6 @@ pub struct SessionMenu {
     pub name: String,
     pub anchor: (u16, u16),
     pub actions: Vec<SessionMenuItem>,
-    pub items: Vec<(SessionMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
 }
@@ -18,6 +17,11 @@ pub enum SessionMenuItem {
 }
 
 impl App {
+    pub(crate) fn close_session_menu(&mut self) {
+        self.session_menu = None;
+        self.active_frame.clear_session_menu();
+    }
+
     pub fn open_session_menu(
         &mut self,
         name: String,
@@ -26,6 +30,7 @@ impl App {
         running: bool,
         current: bool,
     ) {
+        self.active_frame.clear_session_menu();
         if current || self.pending_named_session_actions.contains_key(&name) {
             self.session_menu = None;
             return;
@@ -43,7 +48,6 @@ impl App {
             name,
             anchor: (col, row),
             actions,
-            items: Vec::new(),
             selected: None,
         });
     }
@@ -58,20 +62,23 @@ impl App {
         if let Some((name, running, current)) = candidate {
             self.open_session_menu(name, col, row, running, current);
         } else {
-            self.session_menu = None;
+            self.close_session_menu();
         }
     }
 
     pub fn session_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.session_menu.as_ref().and_then(|m| {
-            m.items
-                .iter()
-                .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-                .map(|(it, _)| *it)
-        });
+        if self.session_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .session_menu_items
+            .iter()
+            .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            .map(|(it, _)| *it);
         match hit {
             Some(it) => self.session_menu_action(it),
-            None => self.session_menu = None,
+            None => self.close_session_menu(),
         }
     }
 
@@ -79,6 +86,7 @@ impl App {
         let Some(menu) = self.session_menu.take() else {
             return;
         };
+        self.active_frame.clear_session_menu();
         match item {
             SessionMenuItem::Start => self.prepare_named_session(menu.name, false),
             SessionMenuItem::Stop => self.stop_named_session(menu.name),
@@ -91,7 +99,7 @@ impl App {
             return;
         };
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.session_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_session_menu(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
                 if actions.is_empty() {
                     return;

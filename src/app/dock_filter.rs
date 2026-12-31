@@ -190,6 +190,24 @@ fn run_status_tag(status: crate::automation::RunStatus) -> u8 {
 }
 
 impl App {
+    pub(crate) fn filtered_workspace_rows_ro(&self) -> Vec<(usize, bool)> {
+        if !self.workspace_query.active() {
+            return self.workspace_display_order();
+        }
+        let stamp = self.workspace_match_stamp();
+        let query = self.workspace_query.text();
+        if let Some(rows) = self.workspace_row_cache.get(stamp, query) {
+            return rows.to_vec();
+        }
+        let order = self.workspace_display_order();
+        let fuzzy = self.workspace_query.fuzzy();
+        project_workspace_order(&order, |index| {
+            self.workspaces
+                .get(index)
+                .is_some_and(|workspace| workspace_matches(&fuzzy, workspace))
+        })
+    }
+
     pub(crate) fn filtered_workspace_rows(&mut self) -> Vec<(usize, bool)> {
         if !self.workspace_query.active() {
             return self.workspace_display_order();
@@ -207,6 +225,27 @@ impl App {
                 .is_some_and(|workspace| workspace_matches(&fuzzy, workspace))
         });
         self.workspace_row_cache.store(stamp, query, rows.clone());
+        rows
+    }
+
+    pub(crate) fn filtered_agent_targets_ro(&self) -> Vec<AgentDockTarget> {
+        let stamp = self.agent_match_stamp();
+        let query = self.workspace_query_key();
+        if let Some(rows) = self.agent_row_cache.get(stamp, &query) {
+            return rows.to_vec();
+        }
+        let mut rows = if self.agent_query.active() {
+            self.agent_rows(true)
+        } else {
+            self.agent_dock_targets()
+        };
+        if self.agent_query.active() {
+            let fuzzy = self.agent_query.fuzzy();
+            rows.retain(|target| match target {
+                AgentDockTarget::Elsewhere(_) => true,
+                other => self.agent_target_matches(&fuzzy, other),
+            });
+        }
         rows
     }
 
@@ -243,25 +282,38 @@ impl App {
         }
     }
 
-    pub(crate) fn align_workspace_cursor(&mut self, rows: &[(usize, bool)]) {
-        if let Some(id) = self.workspace_selected_id.clone() {
+    /// Compute the aligned workspace cursor and whether a tracked selection
+    /// left the projection (and should be cleared on interactive commit).
+    pub(crate) fn resolved_workspace_cursor(&self, rows: &[(usize, bool)]) -> (usize, bool) {
+        if let Some(id) = self.workspace_selected_id.as_deref() {
             if let Some(position) = rows.iter().position(|(index, _)| {
                 self.workspaces
                     .get(*index)
                     .is_some_and(|workspace| workspace.id == id)
             }) {
-                self.workspace_cursor = position;
-                return;
+                return (position, false);
             }
+            let cursor = if rows.is_empty() {
+                0
+            } else {
+                self.workspace_cursor.min(rows.len() - 1)
+            };
+            return (cursor, true);
+        }
+        if rows.is_empty() {
+            return (0, false);
+        }
+        (self.workspace_cursor.min(rows.len() - 1), false)
+    }
+
+    pub(crate) fn align_workspace_cursor(&mut self, rows: &[(usize, bool)]) {
+        let (cursor, clear_selection) = self.resolved_workspace_cursor(rows);
+        self.workspace_cursor = cursor;
+        if clear_selection {
             // The selected workspace left the projection. Do not adopt the row
             // that slid into its slot; Enter/a stay inert until a move reselects.
             self.workspace_selected_id = None;
         }
-        if rows.is_empty() {
-            self.workspace_cursor = 0;
-            return;
-        }
-        self.workspace_cursor = self.workspace_cursor.min(rows.len() - 1);
     }
 
     pub(crate) fn workspace_row_selected(&self, index: usize) -> bool {
@@ -279,22 +331,39 @@ impl App {
             .map(|workspace| workspace.id.clone());
     }
 
-    pub(crate) fn align_agent_cursor(&mut self, rows: &[AgentDockTarget]) {
-        if let Some(selected) = self.agent_selected.clone() {
+    pub(crate) fn clear_workspace_selection(&mut self) {
+        self.workspace_selected_id = None;
+    }
+
+    /// Compute the aligned agent cursor and whether a tracked selection left
+    /// the projection (and should be cleared on interactive commit).
+    pub(crate) fn resolved_agent_cursor(&self, rows: &[AgentDockTarget]) -> (usize, bool) {
+        if let Some(selected) = self.agent_selected.as_ref() {
             if let Some(position) = rows
                 .iter()
-                .position(|target| self.target_matches_select(target, &selected))
+                .position(|target| self.target_matches_select(target, selected))
             {
-                self.agent_cursor = position;
-                return;
+                return (position, false);
             }
-            self.agent_selected = None;
+            let cursor = if rows.is_empty() {
+                0
+            } else {
+                self.agent_cursor.min(rows.len() - 1)
+            };
+            return (cursor, true);
         }
         if rows.is_empty() {
-            self.agent_cursor = 0;
-            return;
+            return (0, false);
         }
-        self.agent_cursor = self.agent_cursor.min(rows.len() - 1);
+        (self.agent_cursor.min(rows.len() - 1), false)
+    }
+
+    pub(crate) fn align_agent_cursor(&mut self, rows: &[AgentDockTarget]) {
+        let (cursor, clear_selection) = self.resolved_agent_cursor(rows);
+        self.agent_cursor = cursor;
+        if clear_selection {
+            self.agent_selected = None;
+        }
     }
 
     pub(crate) fn agent_row_selected(&self, target: &AgentDockTarget) -> bool {
@@ -307,6 +376,10 @@ impl App {
         self.agent_selected = rows
             .get(self.agent_cursor)
             .and_then(|target| self.agent_select_of(target));
+    }
+
+    pub(crate) fn clear_agent_selection(&mut self) {
+        self.agent_selected = None;
     }
 
     pub(crate) fn locate_workspace_search(&mut self, forward: bool, inclusive: bool) {

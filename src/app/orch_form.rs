@@ -544,7 +544,6 @@ pub(crate) const ORCH_INLINE_DETAIL_MIN_HEIGHT: u16 = 12;
 pub struct OrchMenu {
     pub task: String,
     pub anchor: (u16, u16),
-    pub items: Vec<(OrchMenuItem, Rect)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

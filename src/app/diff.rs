@@ -592,6 +592,11 @@ impl App {
         }
     }
 
+    pub(crate) fn close_diff_menu(&mut self) {
+        self.diff_menu = None;
+        self.active_frame.clear_diff_menu();
+    }
+
     pub fn open_diff_menu(&mut self, row: usize, col: u16, screen_row: u16) {
         if !self.diff_snapshot_matches_active_workspace() {
             self.refresh_diff_status(true);
@@ -609,10 +614,10 @@ impl App {
         }) else {
             return;
         };
+        self.active_frame.clear_diff_menu();
         self.diff_menu = Some(DiffMenu {
             key,
             anchor: (col, screen_row),
-            items: Vec::new(),
             selected: None,
         });
     }
@@ -620,11 +625,15 @@ impl App {
     fn open_diff_menu_for_keyboard(&mut self) {
         let row = self.diff.cursor;
         let anchor = self
+            .active_frame
             .diff_row_rects
             .iter()
             .find(|(index, _)| *index == row)
             .map(|(_, rect)| (rect.right().saturating_sub(1), rect.y))
-            .unwrap_or((self.files_area.x, self.files_area.y.saturating_add(1)));
+            .unwrap_or((
+                self.active_frame.files_area.x,
+                self.active_frame.files_area.y.saturating_add(1),
+            ));
         self.open_diff_menu(row, anchor.0, anchor.1);
         if let Some(menu) = self.diff_menu.as_mut() {
             menu.selected = Some(0);
@@ -632,17 +641,20 @@ impl App {
     }
 
     pub fn diff_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.diff_menu.as_ref().and_then(|menu| {
-            menu.items
-                .iter()
-                .find(|(_, rect)| {
-                    col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
-                })
-                .map(|(item, _)| *item)
-        });
+        if self.diff_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .diff_menu_items
+            .iter()
+            .find(|(_, rect)| {
+                col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
+            })
+            .map(|(item, _)| *item);
         match hit {
             Some(item) => self.diff_menu_action(item),
-            None => self.diff_menu = None,
+            None => self.close_diff_menu(),
         }
     }
 
@@ -650,6 +662,7 @@ impl App {
         let Some(menu) = self.diff_menu.take() else {
             return;
         };
+        self.active_frame.clear_diff_menu();
         match item {
             DiffMenuItem::OpenPreview => {
                 self.files_focused = false;
@@ -676,7 +689,7 @@ impl App {
         }
         let items = DiffMenu::ITEMS;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.diff_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_diff_menu(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
                 let current = self.diff_menu.as_ref().and_then(|menu| menu.selected);
                 let next = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
@@ -926,7 +939,7 @@ impl App {
     }
 
     pub(crate) fn diff_hit_is_current(&self, row: usize) -> bool {
-        let Some(expected) = self.diff_hit_keys.get(&row) else {
+        let Some(expected) = self.active_frame.diff_hit_keys.get(&row) else {
             return false;
         };
         let Some(DiffListRow::File(index)) = self.diff.rows.get(row) else {
@@ -1578,6 +1591,7 @@ impl App {
             return None;
         };
         let width = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
@@ -1695,6 +1709,7 @@ impl App {
             return;
         };
         let content = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(p, _)| *p == pane)
@@ -1845,6 +1860,7 @@ impl App {
         self.diff_note_drag = None;
         self.focus_pane_global(id);
         let viewport = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
@@ -2130,6 +2146,7 @@ impl App {
         rows.sort_unstable();
         rows.dedup();
         let pane_width = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
@@ -2161,12 +2178,14 @@ impl App {
             .selected_diff_source(id)
             .map(|(side, line, _)| (side, line));
         let viewport = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
             .map(|(_, rect)| rect.height.saturating_sub(2) as usize)
             .unwrap_or(20);
         let pane_width = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pane, _)| *pane == id)
@@ -2499,6 +2518,7 @@ impl App {
                 // keep the scroll chosen above.
                 if single_step
                     && !self
+                        .active_frame
                         .diff_source_rects
                         .iter()
                         .any(|(pane, row, _, _)| *pane == id && *row == view.selected)

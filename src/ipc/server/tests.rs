@@ -960,14 +960,17 @@ fn kitty_renderer_occlusion_is_local_restores_and_survives_replay() {
     for rx in &receivers {
         rx.recv().unwrap();
     }
-    let active_hit_geometry = app.pane_content_rects.clone();
-    let menu = app.pane_menu.as_ref().unwrap();
-    assert!(!menu.tab_rects.is_empty(), "real submenu was drawn");
-    let cover: Vec<_> = menu
-        .items
+    let active_hit_geometry = app.active_frame.pane_content_rects.clone();
+    assert!(
+        !app.active_frame.pane_menu_tab_rects.is_empty(),
+        "real submenu was drawn"
+    );
+    let cover: Vec<_> = app
+        .active_frame
+        .pane_menu_items
         .iter()
         .map(|(_, r)| *r)
-        .chain(menu.tab_rects.iter().map(|(_, r)| *r))
+        .chain(app.active_frame.pane_menu_tab_rects.iter().map(|(_, r)| *r))
         .filter(|r| !r.is_empty())
         .collect();
     assert!(clients[&1].graphics.placement_rects().len() > baseline.len());
@@ -1002,8 +1005,8 @@ fn kitty_renderer_occlusion_is_local_restores_and_survives_replay() {
     let runtime = app.runtime_cells.get();
     let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 90, 30));
     let mut target = ui::RenderTarget::new(&mut buf, Rect::new(0, 0, 90, 30));
-    let projection = ui::render_projection(&mut target, &mut app);
-    assert_eq!(app.pane_content_rects, active_hit_geometry);
+    let projection = ui::render_projection(&mut target, &app);
+    assert_eq!(app.active_frame.pane_content_rects, active_hit_geometry);
     assert_eq!(app.runtime_cells.get(), runtime);
     assert_eq!(projection.pane_content, clients[&2].retained_pane_content);
     let local_occlusion = target.graphics_occlusion();
@@ -2377,7 +2380,7 @@ fn passive_retained_frames_match_full_projection_at_each_client_size() {
     for rx in &receivers {
         rx.recv_timeout(Duration::from_secs(1)).unwrap();
     }
-    let geometry = app.pane_content_rects.clone();
+    let geometry = app.active_frame.pane_content_rects.clone();
     let pty_size = app.panes[&pane].size();
 
     for bytes in [
@@ -2413,14 +2416,14 @@ fn passive_retained_frames_match_full_projection_at_each_client_size() {
             let area = Rect::new(0, 0, client.size.0, client.size.1);
             let mut expected = Buffer::empty(area);
             let mut target = crate::ui::RenderTarget::new(&mut expected, area);
-            crate::ui::render_projection(&mut target, &mut app);
+            crate::ui::render_projection(&mut target, &app);
             let cursor = (target.cursor(), target.cursor_visible());
             assert_eq!(client.render_buf, expected, "client size {:?}", client.size);
             let frame = client.last_frame.as_ref().unwrap();
             assert_eq!((frame.cursor, frame.cursor_visible), cursor);
             assert!(client.retained_ready);
         }
-        assert_eq!(app.pane_content_rects, geometry);
+        assert_eq!(app.active_frame.pane_content_rects, geometry);
         assert_eq!(app.panes[&pane].size(), pty_size);
         assert_eq!(app.layout().focus, pane);
     }
@@ -2744,10 +2747,14 @@ fn different_client_sizes_receive_independent_frames_and_active_geometry() {
     assert_eq!(clients[&1].last_frame.as_ref().unwrap().width, 120);
     assert_eq!(clients[&2].last_frame.as_ref().unwrap().width, 40);
     assert_eq!(interactive_size, (120, 40));
-    assert!(!app.compact, "secondary compact projection must not leak");
+    assert!(
+        !app.active_frame.compact,
+        "secondary compact projection must not leak"
+    );
 
     let focus = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find_map(|(id, rect)| (*id == focus).then_some(*rect))
@@ -2856,6 +2863,84 @@ fn background_resize_is_local_and_interaction_promotes_its_view() {
     ));
     assert_eq!(foreground, Some(2));
     assert_eq!(interactive_size, (46, 16));
-    assert!(app.compact, "the newly active narrow client owns its view");
+    assert!(
+        app.active_frame.compact,
+        "the newly active narrow client owns its view"
+    );
     assert_eq!(received_frame_size(&small_rx), (46, 16));
+}
+
+#[test]
+fn passive_render_client_preserves_active_bar_hits_and_overflow_after_state_change() {
+    let _env = crate::persist::test_env("passive-render-client-bar-isolation");
+    let (app_tx, _app_rx) = mpsc::channel();
+    let mut app = App::new(140, 40, app_tx).expect("app starts");
+    app.server_mode = true;
+
+    let mut seg = crate::bar::BarSegment::text("status", crate::bar::BarTone::Accent);
+    seg.action = Some("open".into());
+    let widget = crate::bar::BarWidget::new(
+        crate::bar::BarWidgetKey::new("module", "status"),
+        crate::bar::BarRegion::BottomRight,
+        vec![seg],
+        Vec::new(),
+        50,
+    )
+    .expect("valid bar widget");
+    app.bar.push_widget(widget).expect("push bar widget");
+
+    let (mut active, active_rx) = display_client(140, 40, 2);
+    let (mut passive, passive_rx) = display_client(80, 24, 1);
+    let damage = HashMap::new();
+
+    // Active render populates bar hits and synchronizes bar_generation.
+    super::render_client(&mut app, &mut active, true, false, false, &damage);
+    let _ = active_rx.try_recv().expect("active frame");
+    active.sender.frame_pending.store(false, Ordering::Release);
+    app.bar.overflow = Some(crate::bar::OverflowPopup {
+        region: crate::bar::BarRegion::BottomRight,
+        keys: vec!["module:hidden".into()],
+        rect: ratatui::layout::Rect::new(80, 20, 24, 6),
+    });
+    super::render_client(&mut app, &mut active, true, false, false, &damage);
+    let _ = active_rx.try_recv().expect("active frame with overflow");
+
+    let active_gen = app.bar.geometry_generation;
+    let active_hits = app.active_frame.bar_hits_for(active_gen).to_vec();
+    let active_overflow = app.bar.overflow.clone().expect("overflow popup open");
+    assert!(
+        !active_hits.is_empty(),
+        "active client published clickable bar hits"
+    );
+
+    // Mutate state that changes both CORE_RUNTIME (pane count) and CORE_AGENTS
+    // before rendering a passive client while the active client has not redrawn.
+    app.dispatch("pane.split", &serde_json::json!({"direction":"right"}))
+        .expect("split pane");
+    let focus = app.layout().focus;
+    if let Some(status) = app.status.get_mut(&focus) {
+        status.agent = "claude".into();
+        status.state = crate::ui::theme::State::Working;
+    }
+
+    super::render_client(&mut app, &mut passive, false, false, false, &damage);
+    let _ = passive_rx.try_recv().expect("passive frame");
+
+    assert_eq!(
+        app.bar.geometry_generation, active_gen,
+        "passive render must not invalidate active bar geometry generation"
+    );
+    assert_eq!(
+        app.active_frame.bar_hits_for(app.bar.geometry_generation),
+        active_hits.as_slice(),
+        "active bar hits must remain valid after passive render_client"
+    );
+    assert_eq!(
+        app.bar
+            .overflow
+            .as_ref()
+            .map(|open| (open.region, open.rect)),
+        Some((active_overflow.region, active_overflow.rect)),
+        "passive render must not close or move the active bar overflow popup"
+    );
 }

@@ -429,8 +429,7 @@ pub struct BarState {
     pub declarations: BTreeMap<String, BarDeclaration>,
     pub widgets: BTreeMap<String, BarWidget>,
     pub notifications: VecDeque<BarNotification>,
-    pub hits: Vec<BarHit>,
-    pub overflow_hits: Vec<OverflowHit>,
+    pub geometry_generation: u64,
     pub overflow: Option<OverflowPopup>,
     push_windows: HashMap<String, (Instant, u16)>,
     next_notification: u64,
@@ -442,8 +441,7 @@ impl Default for BarState {
             declarations: BTreeMap::new(),
             widgets: BTreeMap::new(),
             notifications: VecDeque::new(),
-            hits: Vec::new(),
-            overflow_hits: Vec::new(),
+            geometry_generation: 0,
             overflow: None,
             push_windows: HashMap::new(),
             next_notification: 1,
@@ -500,8 +498,7 @@ impl BarState {
     }
 
     pub fn clear_geometry(&mut self) {
-        self.hits.clear();
-        self.overflow_hits.clear();
+        self.geometry_generation = self.geometry_generation.wrapping_add(1);
         self.overflow = None;
     }
 
@@ -521,6 +518,10 @@ impl BarState {
     }
 
     pub fn push_widget(&mut self, widget: BarWidget) -> Result<bool, String> {
+        self.insert_widget(widget, true)
+    }
+
+    fn insert_widget(&mut self, widget: BarWidget, clear_geometry: bool) -> Result<bool, String> {
         let key = widget.key.canonical();
         if self.widgets.len() >= MAX_WIDGETS && !self.widgets.contains_key(&key) {
             return Err(format!("bar has reached its {MAX_WIDGETS}-widget limit"));
@@ -539,14 +540,20 @@ impl BarState {
         let changed = self.widgets.get(&key) != Some(&widget);
         if changed {
             self.widgets.insert(key, widget);
-            self.clear_geometry();
+            if clear_geometry {
+                self.clear_geometry();
+            }
         }
         Ok(changed)
     }
 
     pub fn remove_widget(&mut self, key: &str) -> bool {
+        self.remove_widget_inner(key, true)
+    }
+
+    fn remove_widget_inner(&mut self, key: &str, clear_geometry: bool) -> bool {
         let removed = self.widgets.remove(key).is_some();
-        if removed {
+        if removed && clear_geometry {
             self.clear_geometry();
         }
         removed
@@ -746,9 +753,20 @@ impl crate::app::App {
     /// Refresh the two built-ins from already-cached application state. This is
     /// pure in-process composition: no IO, manifest lookup, or subprocess work.
     pub fn refresh_core_bar_widgets(&mut self) {
+        self.refresh_core_bar_widgets_inner(true);
+    }
+
+    /// Refresh the two built-ins ahead of a passive client projection without
+    /// invalidating the active client's bar geometry generation or closing its
+    /// open overflow popup.
+    pub(crate) fn refresh_core_bar_widgets_passive(&mut self) {
+        self.refresh_core_bar_widgets_inner(false);
+    }
+
+    fn refresh_core_bar_widgets_inner(&mut self, clear_geometry: bool) {
         if self.workspaces.is_empty() {
-            self.bar.remove_widget(CORE_RUNTIME);
-            self.bar.remove_widget(CORE_AGENTS);
+            self.bar.remove_widget_inner(CORE_RUNTIME, clear_geometry);
+            self.bar.remove_widget_inner(CORE_AGENTS, clear_geometry);
             return;
         }
         let panes = self.layout().len();
@@ -787,7 +805,7 @@ impl crate::app::App {
             100,
         )
         .expect("core runtime widget is bounded");
-        let _ = self.bar.push_widget(runtime);
+        let _ = self.bar.insert_widget(runtime, clear_geometry);
 
         let states = ["blocked", "working", "done", "idle"];
         let mut segments = Vec::new();
@@ -819,7 +837,7 @@ impl crate::app::App {
             });
         }
         if segments.is_empty() {
-            self.bar.remove_widget(CORE_AGENTS);
+            self.bar.remove_widget_inner(CORE_AGENTS, clear_geometry);
         } else {
             let widget = BarWidget::new(
                 BarWidgetKey::new("core", "agent-summary"),
@@ -829,7 +847,7 @@ impl crate::app::App {
                 110,
             )
             .expect("core agent summary is bounded");
-            let _ = self.bar.push_widget(widget);
+            let _ = self.bar.insert_widget(widget, clear_geometry);
         }
     }
 
@@ -844,14 +862,16 @@ impl crate::app::App {
             column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
         };
         if let Some(open) = self.bar.overflow.as_ref() {
-            if !hit_rect(open.rect) {
+            let rect = self.active_frame.bar_overflow_rect.unwrap_or(open.rect);
+            if !hit_rect(rect) {
                 self.bar.overflow = None;
             }
             return true;
         }
+        let generation = self.bar.geometry_generation;
         if let Some(hit) = self
-            .bar
-            .overflow_hits
+            .active_frame
+            .bar_overflow_hits_for(generation)
             .iter()
             .find(|hit| hit_rect(hit.rect))
             .cloned()
@@ -863,7 +883,13 @@ impl crate::app::App {
             });
             return true;
         }
-        let Some(hit) = self.bar.hits.iter().find(|hit| hit_rect(hit.rect)).cloned() else {
+        let Some(hit) = self
+            .active_frame
+            .bar_hits_for(generation)
+            .iter()
+            .find(|hit| hit_rect(hit.rect))
+            .cloned()
+        else {
             return false;
         };
         if hit.key.owner == "core" || hit.key.owner == UNOWNED_NOTIFICATION_OWNER {

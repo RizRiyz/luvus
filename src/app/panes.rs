@@ -244,7 +244,7 @@ impl App {
     /// only trust reported cell geometry once one has; before that the square
     /// logical area keeps the historical left/right default.
     pub(super) fn has_painted_area(&self) -> bool {
-        self.last_pane_area.width > 1 && self.last_pane_area.height > 1
+        self.active_frame.pane_area.width > 1 && self.active_frame.pane_area.height > 1
     }
 
     /// Geometry used when choosing an automatic split. Prefer the last rendered
@@ -252,7 +252,7 @@ impl App {
     /// used by headless topology queries.
     pub(super) fn split_area(&self) -> Rect {
         if self.has_painted_area() {
-            self.last_pane_area
+            self.active_frame.pane_area
         } else {
             crate::api::topology::logical_area()
         }

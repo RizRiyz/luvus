@@ -416,16 +416,21 @@ impl App {
     /// Route a click while the modal is open (close / switch tab / hit a control).
     pub fn handle_settings_click(&mut self, c: u16, r: u16) {
         let hit = |rect: Rect| c >= rect.x && c < rect.right() && r >= rect.y && r < rect.bottom();
-        if self.settings_close_rect.is_some_and(hit) {
+        if self.active_frame.settings_close_rect.is_some_and(hit) {
             self.close_settings();
             return;
         }
         // A click outside the modal dismisses it.
-        if self.settings_modal_rect.is_some_and(|m| !hit(m)) {
+        if self
+            .active_frame
+            .settings_modal_rect
+            .is_some_and(|m| !hit(m))
+        {
             self.close_settings();
             return;
         }
         if let Some((tab, _)) = self
+            .active_frame
             .settings_tab_rects
             .iter()
             .find(|(_, rect)| hit(*rect))
@@ -442,6 +447,7 @@ impl App {
             .is_some_and(|ui| ui.tab == SettingsTab::Theme)
         {
             if let Some(id) = self
+                .active_frame
                 .settings_theme_remove_rects
                 .iter()
                 .find(|(_, rect)| hit(*rect))
@@ -453,6 +459,7 @@ impl App {
         }
         // A click on a slider arrow steps that control in its direction.
         if let Some((i, delta, _)) = self
+            .active_frame
             .settings_arrow_rects
             .iter()
             .find(|(_, _, rect)| hit(*rect))
@@ -467,6 +474,7 @@ impl App {
         // A click on a control row selects it, and activates it unless it's a
         // slider (those only change via their ‹ › arrows).
         if let Some((i, _)) = self
+            .active_frame
             .settings_ctl_rects
             .iter()
             .find(|(_, rect)| hit(*rect))
@@ -981,7 +989,8 @@ impl App {
 
         // Retire the rendered action immediately and record the in-flight worker
         // so subsequent repaints cannot recreate an actionable remove hitbox.
-        self.settings_theme_remove_rects
+        self.active_frame
+            .settings_theme_remove_rects
             .retain(|(theme_id, _)| theme_id != id);
         self.pending_theme_uninstalls
             .insert(id.to_string(), restore);
@@ -1035,7 +1044,8 @@ impl App {
         match result {
             Ok(registry) => {
                 self.replace_theme_registry(registry);
-                self.settings_theme_remove_rects
+                self.active_frame
+                    .settings_theme_remove_rects
                     .retain(|(theme_id, _)| theme_id != &id);
                 self.clamp_settings_cursor();
                 self.show_toast(self.catalog.settings.theme_removed.replace("{id}", &id));
@@ -2263,6 +2273,7 @@ accent = "{accent}"
 
         let rows = app.layout_rows();
         let (_, _, button) = app
+            .active_frame
             .settings_arrow_rects
             .iter()
             .find(|(index, delta, _)| {
@@ -2914,6 +2925,7 @@ accent = "{accent}"
                 .position(|r| *r == row)
                 .unwrap_or_else(|| panic!("{row:?} is on the General tab"));
             let rect = app
+                .active_frame
                 .settings_ctl_rects
                 .iter()
                 .find(|(index, _)| *index == i)
@@ -2956,6 +2968,7 @@ accent = "{accent}"
             .position(|r| *r == GeneralRow::FileClick)
             .expect("the click-behavior row");
         let (_, _, arrow) = app
+            .active_frame
             .settings_arrow_rects
             .iter()
             .find(|(index, delta, _)| *index == i && *delta == 1)
@@ -2993,6 +3006,7 @@ accent = "{accent}"
             .position(|row| matches!(row, LayoutRow::Scrollback))
             .expect("the Layout tab has a scrollback row");
         let rect = app
+            .active_frame
             .settings_ctl_rects
             .iter()
             .find(|(index, _)| *index == i)
@@ -3032,6 +3046,7 @@ accent = "{accent}"
                 .position(|r| *r == row)
                 .unwrap_or_else(|| panic!("{row:?} is on the General tab"));
             let rect = app
+                .active_frame
                 .settings_ctl_rects
                 .iter()
                 .find(|(index, _)| *index == i)
@@ -3086,6 +3101,7 @@ accent = "{accent}"
 
         for row in [1usize, 2] {
             let rect = app
+                .active_frame
                 .settings_ctl_rects
                 .iter()
                 .find(|(index, _)| *index == row)
@@ -3111,6 +3127,7 @@ accent = "{accent}"
         }
 
         let (_, _, arrow) = app
+            .active_frame
             .settings_arrow_rects
             .iter()
             .find(|(index, delta, _)| *index == 1 && *delta == 1)
@@ -3137,6 +3154,7 @@ accent = "{accent}"
 
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let toggle = app
+            .active_frame
             .settings_ctl_rects
             .iter()
             .find(|(index, _)| *index == 0)
@@ -3238,7 +3256,8 @@ accent = "{accent}"
             .unwrap();
 
         assert_eq!(
-            app.settings_theme_remove_rects
+            app.active_frame
+                .settings_theme_remove_rects
                 .iter()
                 .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>(),
@@ -3260,6 +3279,7 @@ accent = "{accent}"
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         let remove = app
+            .active_frame
             .settings_theme_remove_rects
             .iter()
             .find(|(id, _)| id == "custom-remove")
@@ -3273,7 +3293,8 @@ accent = "{accent}"
         );
         assert!(installed.path.exists(), "filesystem removal stays off-loop");
         assert!(
-            app.settings_theme_remove_rects
+            app.active_frame
+                .settings_theme_remove_rects
                 .iter()
                 .all(|(id, _)| id != "custom-remove"),
             "the action is retired before the worker completes"
@@ -3282,7 +3303,8 @@ accent = "{accent}"
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         assert!(
-            app.settings_theme_remove_rects
+            app.active_frame
+                .settings_theme_remove_rects
                 .iter()
                 .all(|(id, _)| id != "custom-remove"),
             "a repaint cannot recreate an action while removal is pending"
@@ -3300,6 +3322,7 @@ accent = "{accent}"
         assert!(!installed.path.exists());
         assert!(app.theme_registry.get("custom-remove").is_none());
         assert!(app
+            .active_frame
             .settings_theme_remove_rects
             .iter()
             .all(|(id, _)| id != "custom-remove"));

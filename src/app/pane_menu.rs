@@ -10,8 +10,6 @@ pub struct PaneMenu {
     /// Keyboard opens center the popup on `anchor`. A pointer menu uses it as
     /// the top-left, clamped with the rest of the popup.
     pub center_on_anchor: bool,
-    /// Each visible item + its clickable rect, filled in by the renderer.
-    pub items: Vec<(PaneMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
     /// Keyboard-selected row in the move-to-tab submenu.
@@ -25,8 +23,6 @@ pub struct PaneMenu {
     /// "Move to tab" row or the submenu itself, so the border gap doesn't flicker
     /// it off). Driven by the renderer from `App.hover`.
     pub move_open: bool,
-    /// Submenu row rects (target + rect), filled by the renderer for hit-testing.
-    pub tab_rects: Vec<(MoveTarget, Rect)>,
     /// What was under the right-click, if anything (docs/58). Snapshotted with the
     /// rest of the menu because the pane keeps printing while it is open, so
     /// re-reading the grid on click could open a different target than the one the
@@ -257,6 +253,11 @@ impl App {
         }
     }
 
+    pub(crate) fn close_pane_menu(&mut self) {
+        self.pane_menu = None;
+        self.active_frame.clear_pane_menu();
+    }
+
     /// Open the pane context menu (split / close) for `pane`, anchored at the
     /// click. No-op on a dashboard tab (no real panes to act on).
     pub fn open_pane_menu(&mut self, pane: PaneId, col: u16, row: u16) {
@@ -279,17 +280,16 @@ impl App {
                     .map(|kind| (editor.path.clone(), kind))
             }),
         };
+        self.active_frame.clear_pane_menu();
         self.pane_menu = Some(PaneMenu {
             pane,
             anchor: (col, row),
             center_on_anchor: false,
-            items: Vec::new(),
             selected: None,
             move_selected: None,
             module_actions: self.module_menu_actions("pane"),
             move_targets,
             move_open: false,
-            tab_rects: Vec::new(),
             can_fork,
             can_transpose,
             link,
@@ -433,25 +433,30 @@ impl App {
     /// A click inside the open pane menu: a submenu tab (move the pane), the
     /// "Move to tab" row (open the submenu), another item (run it), else dismiss.
     pub fn pane_menu_click(&mut self, col: u16, row: u16) {
+        if self.pane_menu.is_none() {
+            return;
+        }
         let in_rect = |r: &Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
         // A submenu tab row → move the pane there.
-        let tab_hit = self.pane_menu.as_ref().and_then(|m| {
-            m.tab_rects
-                .iter()
-                .find(|(_, r)| in_rect(r))
-                .map(|(tg, _)| tg.clone())
-        });
+        let tab_hit = self
+            .active_frame
+            .pane_menu_tab_rects
+            .iter()
+            .find(|(_, r)| in_rect(r))
+            .map(|(tg, _)| tg.clone());
         if let Some(tg) = tab_hit {
             if let Some(pane) = self.pane_menu.as_ref().map(|m| m.pane) {
-                self.pane_menu = None;
+                self.close_pane_menu();
                 let _ = self.move_pane_to_tab(pane, tg);
             }
             return;
         }
         let hit = self
-            .pane_menu
-            .as_ref()
-            .and_then(|m| m.items.iter().find(|(_, r)| in_rect(r)).map(|(it, _)| *it));
+            .active_frame
+            .pane_menu_items
+            .iter()
+            .find(|(_, r)| in_rect(r))
+            .map(|(it, _)| *it);
         match hit {
             // Open the submenu; the tabs list appears to the side.
             Some(PaneMenuItem::MoveToTab) => {
@@ -461,7 +466,7 @@ impl App {
             }
             Some(PaneMenuItem::Divider) => {} // non-interactive; keep the menu open
             Some(it) => self.pane_menu_action(it),
-            None => self.pane_menu = None, // click outside dismisses
+            None => self.close_pane_menu(), // click outside dismisses
         }
     }
 
@@ -477,7 +482,7 @@ impl App {
         }) else {
             return;
         };
-        self.pane_menu = None;
+        self.close_pane_menu();
         // Transpose resolves the stable menu target globally and preserves focus,
         // including after a background request has moved or closed that pane.
         if item == PaneMenuItem::Transpose {
@@ -530,10 +535,9 @@ impl App {
     pub fn open_focused_pane_menu(&mut self) {
         let pane = self.layout().focus;
         let anchor = self
-            .pane_rects
-            .iter()
-            .find(|(id, _)| *id == pane)
-            .map(|(_, rect)| {
+            .active_frame
+            .pane_rect(pane)
+            .map(|rect| {
                 (
                     rect.x.saturating_add(rect.width / 2),
                     rect.y.saturating_add(rect.height / 2),
@@ -560,11 +564,12 @@ impl App {
 
     /// The Move to Tab row was drawn and then scrolled out of the popup.
     pub(super) fn move_to_tab_row_is_undrawn(&self) -> bool {
-        self.pane_menu.as_ref().is_some_and(|menu| {
-            menu.items
+        self.pane_menu.is_some()
+            && self
+                .active_frame
+                .pane_menu_items
                 .iter()
                 .any(|(item, rect)| *item == PaneMenuItem::MoveToTab && rect.height == 0)
-        })
     }
 
     /// Keyboard navigation for the pane menu, matching the AGENTS and FILES menus.
@@ -586,6 +591,7 @@ impl App {
                     menu.move_open = false;
                     menu.move_selected = None;
                 }
+                self.active_frame.clear_pane_menu_move();
             } else {
                 self.handle_pane_move_menu_key(key);
                 return;
@@ -598,7 +604,7 @@ impl App {
             .filter_map(|(index, item)| (*item != PaneMenuItem::Divider).then_some(index))
             .collect();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.pane_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_pane_menu(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
                 if selectable.is_empty() {
                     return;
@@ -625,7 +631,8 @@ impl App {
                         items.get(index).copied()
                     } else if key.code == KeyCode::Enter {
                         let (col, row) = self.hover?;
-                        menu.items
+                        self.active_frame
+                            .pane_menu_items
                             .iter()
                             .find(|(item, rect)| {
                                 *item != PaneMenuItem::Divider
@@ -661,7 +668,7 @@ impl App {
             .map(|menu| menu.move_targets.len())
             .unwrap_or(0);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.pane_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_pane_menu(),
             KeyCode::Left | KeyCode::Char('h') => {
                 // Select the parent row. A mouse-opened menu has no selection,
                 // and the pointer may still be over Move to Tab; without a
@@ -676,6 +683,7 @@ impl App {
                     menu.move_selected = None;
                     menu.selected = parent;
                 }
+                self.active_frame.clear_pane_menu_move();
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') if len > 0 => {
                 let current = self.pane_menu.as_ref().and_then(|menu| menu.move_selected);
@@ -698,7 +706,8 @@ impl App {
                             .map(|(target, _)| target.clone())
                     } else {
                         let (col, row) = self.hover?;
-                        menu.tab_rects
+                        self.active_frame
+                            .pane_menu_tab_rects
                             .iter()
                             .find(|(_, rect)| {
                                 col >= rect.x
@@ -711,7 +720,7 @@ impl App {
                 });
                 if let Some(target) = choice {
                     let pane = self.pane_menu.as_ref().map(|menu| menu.pane);
-                    self.pane_menu = None;
+                    self.close_pane_menu();
                     if let Some(pane) = pane {
                         let _ = self.move_pane_to_tab(pane, target);
                     }

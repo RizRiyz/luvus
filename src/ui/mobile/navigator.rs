@@ -11,16 +11,23 @@ use super::layout::navigator_layout;
 
 const ITEM_HEIGHT: usize = 2;
 
-pub(crate) fn render_navigator(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+pub(crate) fn render_navigator(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    feedback: &mut crate::ui::frame_geometry::ViewportFeedback,
+    t: &Theme,
+) {
     let geometry = navigator_layout(area);
     // The navigator is a replacement surface, not a translucent overlay. A
     // styled Block changes colors but deliberately preserves cell symbols,
     // which would leave terminal/Git text visible through every unused cell.
     f.clear_overlay(area);
     f.render_widget(Block::new().style(Style::new().bg(t.base)), area);
-    app.switcher_rects.clear();
-    app.switcher_scope_rects.clear();
-    app.switcher_close_rect = Some(geometry.close_button);
+    geom.switcher_rects.clear();
+    geom.switcher_scope_rects.clear();
+    geom.switcher_close_rect = Some(geometry.close_button);
 
     f.render_widget(
         Paragraph::new(Span::styled(
@@ -69,7 +76,7 @@ pub(crate) fn render_navigator(f: &mut RenderTarget, area: Rect, app: &mut App, 
                 Style::new().fg(t.subtext0)
             };
             f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
-            app.switcher_scope_rects.push((scope, rect));
+            geom.switcher_scope_rects.push((scope, rect));
             x = x.saturating_add(width + 1);
         }
     }
@@ -89,7 +96,7 @@ pub(crate) fn render_navigator(f: &mut RenderTarget, area: Rect, app: &mut App, 
         f.render_widget(Paragraph::new(query), geometry.query);
     }
 
-    let rows = app.switcher_rows();
+    let rows = app.switcher_rows_for(geom.compact);
     let viewport = geometry.viewport.height as usize;
     let mut document = Vec::with_capacity(rows.len());
     let mut document_y = 0usize;
@@ -113,14 +120,14 @@ pub(crate) fn render_navigator(f: &mut RenderTarget, area: Rect, app: &mut App, 
     }
     let max_scroll = document_y.saturating_sub(viewport);
     if let Some((top, height)) = cursor_span {
-        if top < app.switcher_scroll {
-            app.switcher_scroll = top;
-        } else if top + height > app.switcher_scroll + viewport {
-            app.switcher_scroll = top + height - viewport;
+        if top < feedback.switcher_scroll {
+            feedback.switcher_scroll = top;
+        } else if top + height > feedback.switcher_scroll + viewport {
+            feedback.switcher_scroll = top + height - viewport;
         }
     }
-    app.switcher_scroll = app.switcher_scroll.min(max_scroll);
-    let scroll = app.switcher_scroll;
+    feedback.switcher_scroll = feedback.switcher_scroll.min(max_scroll);
+    let scroll = feedback.switcher_scroll;
 
     let hover = app.hover;
     let mut current_item = 0usize;
@@ -164,7 +171,7 @@ pub(crate) fn render_navigator(f: &mut RenderTarget, area: Rect, app: &mut App, 
                 if let Some(target) = target {
                     // Partially visible entries are deliberately not clickable.
                     if visible_height as usize == *height {
-                        app.switcher_rects.push((*target, rect));
+                        geom.switcher_rects.push((*target, rect));
                     }
                     current_item += 1;
                 }

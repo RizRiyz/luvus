@@ -1396,6 +1396,7 @@ mod tests {
         assert!(screen.contains("go to"));
 
         let modal = app
+            .active_frame
             .picker_rects
             .iter()
             .find_map(|(hit, rect)| (*hit == PickerHit::Modal).then_some(*rect))
@@ -1409,6 +1410,7 @@ mod tests {
         assert!(app.picker.is_some(), "clicking modal chrome keeps it open");
 
         let go_to = app
+            .active_frame
             .picker_rects
             .iter()
             .find_map(|(hit, rect)| (*hit == PickerHit::Hint(KeyCode::Char('g'))).then_some(*rect))
@@ -1889,6 +1891,7 @@ mod tests {
         assert!(screen.contains("go to"));
 
         let tab = app
+            .active_frame
             .picker_rects
             .iter()
             .find_map(|(hit, rect)| (*hit == PickerHit::Hint(KeyCode::Tab)).then_some(*rect))

@@ -36,9 +36,14 @@ impl App {
         fn hit(rc: Rect, c: u16, r: u16) -> bool {
             c >= rc.x && c < rc.right() && r >= rc.y && r < rc.bottom()
         }
-        self.pane_close_rect.is_some_and(|rc| hit(rc, c, r))
-            || self.pane_zoom_rect.is_some_and(|rc| hit(rc, c, r))
-            || self.pane_title_rects.iter().any(|(_, rc)| hit(*rc, c, r))
+        self.active_frame
+            .pane_close_rect
+            .is_some_and(|rc| hit(rc, c, r))
+            || self
+                .active_frame
+                .pane_zoom_rect
+                .is_some_and(|rc| hit(rc, c, r))
+            || self.active_frame.pane_title_at(c, r).is_some()
     }
 
     pub fn begin_resize(&mut self, c: u16, r: u16) -> bool {
@@ -61,7 +66,7 @@ impl App {
         if self.pane_content_at(c, r).is_some() {
             return false;
         }
-        let area = self.last_pane_area;
+        let area = self.active_frame.pane_area;
         match self.layout().divider_at(area, c, r, RESIZE_GRAB_TOL) {
             Some(d) => {
                 self.resize_drag = Some(ResizeDrag {
@@ -81,15 +86,14 @@ impl App {
             return false;
         }
         let over_mouse_app = self
-            .pane_rects
-            .iter()
-            .find(|(_, rect)| c >= rect.x && c < rect.right() && r >= rect.y && r < rect.bottom())
-            .and_then(|(id, _)| self.panes.get(id))
+            .active_frame
+            .pane_at(c, r)
+            .and_then(|id| self.panes.get(&id))
             .is_some_and(|p| p.mouse_mode().report);
         if over_mouse_app {
             return false;
         }
-        let area = self.last_pane_area;
+        let area = self.active_frame.pane_area;
         match self.layout().nearest_divider(area, c, r) {
             Some(d) => {
                 self.resize_drag = Some(ResizeDrag {
@@ -109,7 +113,7 @@ impl App {
         };
         let path = drag.path.clone();
         let axis = drag.axis;
-        let area = self.last_pane_area;
+        let area = self.active_frame.pane_area;
         if let Some(rect) = self.layout().node_rect(area, &path) {
             let ratio = match axis {
                 Axis::Col => c.saturating_sub(rect.x) as f32 / rect.width.max(1) as f32,
@@ -136,7 +140,7 @@ impl App {
             {
                 None
             } else {
-                let area = self.last_pane_area;
+                let area = self.active_frame.pane_area;
                 self.layout().divider_at(area, c, r, RESIZE_GRAB_TOL)
             };
     }
@@ -151,19 +155,10 @@ impl App {
         // resize target. The tab and status rows own their cells; in particular,
         // an overflowing tab strip places its left navigation arrow directly on
         // the left seam column.
-        if r < self.last_pane_area.y || r >= self.last_pane_area.bottom() {
+        if r < self.active_frame.pane_area.y || r >= self.active_frame.pane_area.bottom() {
             return None;
         }
-        for (seam, side) in [(self.left_seam, Side::Left), (self.right_seam, Side::Right)] {
-            let Some(seam) = seam else { continue };
-            if r < seam.y || r >= seam.bottom() {
-                continue;
-            }
-            if c == seam.x {
-                return Some(side);
-            }
-        }
-        None
+        self.active_frame.sidebar_seam_at(c, r)
     }
 
     /// Start dragging a sidebar's edge to resize it (docs/29). Returns whether a
@@ -176,16 +171,7 @@ impl App {
     /// swallow clicks meant for a file or an agent. The target is still a
     /// full-width row, so it stays easy to hit.
     pub fn dock_divider_at(&self, c: u16, r: u16) -> Option<(Side, usize)> {
-        self.dock_dividers
-            .iter()
-            .find(|(side, _, dy)| {
-                let within = match side {
-                    Side::Left => self.left_seam.is_some_and(|s| c <= s.x),
-                    Side::Right => self.right_seam.is_some_and(|s| c >= s.x),
-                };
-                within && r == *dy
-            })
-            .map(|(side, index, _)| (*side, *index))
+        self.active_frame.dock_divider_at(c, r)
     }
 
     pub fn begin_dock_resize(&mut self, c: u16, r: u16) -> bool {
@@ -213,6 +199,7 @@ impl App {
         // drag works from what the user can see rather than from weights that
         // may have been normalised differently.
         let dividers: Vec<u16> = self
+            .active_frame
             .dock_dividers
             .iter()
             .filter(|(s, _, _)| *s == side)
@@ -249,6 +236,7 @@ impl App {
     /// The rendered height of each dock on `side`, derived from the dividers.
     pub(super) fn dock_heights(&self, side: Side) -> Vec<u16> {
         let dividers: Vec<u16> = self
+            .active_frame
             .dock_dividers
             .iter()
             .filter(|(s, _, _)| *s == side)
@@ -256,8 +244,8 @@ impl App {
             .collect();
         let n = self.sidebars.get(side).docks.len();
         let seam = match side {
-            Side::Left => self.left_seam,
-            Side::Right => self.right_seam,
+            Side::Left => self.active_frame.left_seam,
+            Side::Right => self.active_frame.right_seam,
         };
         let Some(seam) = seam else {
             return Vec::new();
@@ -295,14 +283,16 @@ impl App {
         let Some(side) = self.sidebar_resize else {
             return;
         };
-        let main = self.last_main_area;
+        let main = self.active_frame.main_area;
         // The other sidebar's current rendered width, derived from its seam, so
         // the drag can never push the panes below the 24-column content floor.
         let other = match side {
             Side::Left => self
+                .active_frame
                 .right_seam
                 .map_or(0, |s| main.right().saturating_sub(s.x)),
             Side::Right => self
+                .active_frame
                 .left_seam
                 .map_or(0, |s| s.x.saturating_sub(main.x).saturating_add(1)),
         };

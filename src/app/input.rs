@@ -1592,10 +1592,10 @@ impl App {
             let on = |rect: Option<Rect>| {
                 rect.is_some_and(|x| c >= x.x && c < x.right() && r >= x.y && r < x.bottom())
             };
-            if on(self.modal_commit_rect) {
+            if on(self.active_frame.modal_commit_rect) {
                 return Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
-            if on(self.modal_cancel_rect) {
+            if on(self.active_frame.modal_cancel_rect) {
                 return Some(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
         }
@@ -1885,7 +1885,7 @@ impl App {
                 return true;
             }
             if let Some(commander) = self.commander.as_mut() {
-                let inside = self.commander_area.is_some_and(|rect| {
+                let inside = self.active_frame.commander_area.is_some_and(|rect| {
                     m.column >= rect.x
                         && m.column < rect.right()
                         && m.row >= rect.y
@@ -1955,31 +1955,36 @@ impl App {
     /// that consume `App.hover`.
     fn rendered_hover_rect(&self, at: Option<(u16, u16)>) -> Option<Rect> {
         let (c, r) = at?;
-        let hit = |rect: Rect| c >= rect.x && c < rect.right() && r >= rect.y && r < rect.bottom();
+        let frame = &self.active_frame;
+        let hit = |rect: Rect| crate::ui::FrameGeometry::rect_contains(rect, c, r);
         let first = |rects: &[Rect]| rects.iter().copied().find(|rect| hit(*rect));
 
         if self.session_delete_confirm.is_some() {
-            return [self.modal_commit_rect, self.modal_cancel_rect]
+            return [frame.modal_commit_rect, frame.modal_cancel_rect]
                 .into_iter()
                 .flatten()
                 .find(|rect| hit(*rect));
         }
         if self.named_session_menu.is_some() {
             if self.session_menu.is_some() {
-                if let Some(menu) = &self.session_menu {
-                    if let Some(rect) = menu.items.iter().map(|(_, r)| *r).find(|r| hit(*r)) {
-                        return Some(rect);
-                    }
+                if let Some(rect) = frame
+                    .session_menu_items
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .find(|r| hit(*r))
+                {
+                    return Some(rect);
                 }
                 // Hover stays inside the Stop menu while it is open — do not
                 // highlight the session list behind it when moving the mouse.
-                return self.named_session_close_rect.filter(|rect| hit(*rect));
+                return frame.named_session_close_rect.filter(|rect| hit(*rect));
             }
-            return self
+            return frame
                 .named_session_close_rect
                 .filter(|rect| hit(*rect))
                 .or_else(|| {
-                    self.named_session_row_rects
+                    frame
+                        .named_session_row_rects
                         .iter()
                         .map(|(_, rect)| *rect)
                         .find(|rect| hit(*rect))
@@ -1987,89 +1992,90 @@ impl App {
         }
 
         if self.changelog_open {
-            return self
+            return frame
                 .changelog_check_rect
                 .filter(|rect| hit(*rect))
                 .or_else(|| {
-                    self.changelog_copy_rects
+                    frame
+                        .changelog_copy_rects
                         .iter()
                         .map(|(rect, _)| *rect)
                         .find(|rect| hit(*rect))
                 });
         }
-        if let Some(menu) = &self.tab_menu {
-            return menu
-                .items
+        if self.tab_menu.is_some() {
+            return frame
+                .tab_menu_items
                 .iter()
                 .map(|(_, rect)| *rect)
-                .chain(menu.swap_rects.iter().map(|(_, rect)| *rect))
+                .chain(frame.tab_menu_swap_rects.iter().map(|(_, rect)| *rect))
                 .find(|rect| hit(*rect));
         }
-        if let Some(menu) = &self.pane_menu {
-            return menu
-                .items
+        if self.pane_menu.is_some() {
+            return frame
+                .pane_menu_items
                 .iter()
                 .map(|(_, rect)| *rect)
-                .chain(menu.tab_rects.iter().map(|(_, rect)| *rect))
+                .chain(frame.pane_menu_tab_rects.iter().map(|(_, rect)| *rect))
                 .find(|rect| hit(*rect));
         }
-        if let Some(menu) = &self.agent_menu {
-            return menu
-                .items
-                .iter()
-                .map(|(_, rect)| *rect)
-                .find(|rect| hit(*rect));
-        }
-        if let Some(menu) = &self.ws_menu {
-            return menu
-                .items
-                .iter()
-                .map(|(_, rect)| *rect)
-                .chain(menu.quick_rects.iter().map(|(_, rect)| *rect))
-                .find(|rect| hit(*rect));
-        }
-        if let Some(menu) = &self.file_menu {
-            return menu
-                .items
+        if self.agent_menu.is_some() {
+            return frame
+                .agent_menu_items
                 .iter()
                 .map(|(_, rect)| *rect)
                 .find(|rect| hit(*rect));
         }
-        if let Some(menu) = &self.diff_menu {
-            return menu
-                .items
+        if self.ws_menu.is_some() {
+            return frame
+                .ws_menu_items
+                .iter()
+                .map(|(_, rect)| *rect)
+                .chain(frame.ws_menu_quick_rects.iter().map(|(_, rect)| *rect))
+                .find(|rect| hit(*rect));
+        }
+        if self.file_menu.is_some() {
+            return frame
+                .file_menu_items
                 .iter()
                 .map(|(_, rect)| *rect)
                 .find(|rect| hit(*rect));
         }
-        if let Some(menu) = &self.orch_menu {
-            return menu
-                .items
+        if self.diff_menu.is_some() {
+            return frame
+                .diff_menu_items
+                .iter()
+                .map(|(_, rect)| *rect)
+                .find(|rect| hit(*rect));
+        }
+        if self.orch_menu.is_some() {
+            return frame
+                .orch_menu_items
                 .iter()
                 .map(|(_, rect)| *rect)
                 .find(|rect| hit(*rect));
         }
         if self.orch_form.is_some() || self.orch_start.is_some() || self.orch_detail.is_some() {
-            return self
+            return frame
                 .orch_hits
                 .iter()
                 .map(|(_, rect)| *rect)
                 .find(|rect| hit(*rect));
         }
-        if let Some(menu) = &self.dock_menu {
-            return first(&menu.rects);
+        if self.dock_menu.is_some() {
+            return first(&frame.dock_menu_rects);
         }
         // The open-worktree list hovers per row, not just on its footer buttons:
         // without the row rects here, crossing from one row to the next would not
         // count as a changed frame and the highlight would never repaint.
         if self.worktree_open.is_some() {
-            return self
+            return frame
                 .worktree_open_rects
                 .iter()
                 .filter(|(target, _)| matches!(*target, PickerHit::Row(_)))
                 .map(|(_, rect)| *rect)
                 .chain(
-                    [self.modal_commit_rect, self.modal_cancel_rect]
+                    [frame.modal_commit_rect, frame.modal_cancel_rect]
                         .into_iter()
                         .flatten(),
                 )
@@ -2083,51 +2089,58 @@ impl App {
             || self.ws_rename.is_some()
             || self.pane_rename.is_some();
         if modal_owns_mouse {
-            return [self.modal_commit_rect, self.modal_cancel_rect]
+            return [frame.modal_commit_rect, frame.modal_cancel_rect]
                 .into_iter()
                 .flatten()
                 .find(|rect| hit(*rect));
         }
 
         if self.switcher {
-            return self
+            return frame
                 .switcher_rects
                 .iter()
                 .map(|(_, rect)| *rect)
-                .chain(self.switcher_scope_rects.iter().map(|(_, rect)| *rect))
-                .chain(self.switcher_close_rect)
+                .chain(frame.switcher_scope_rects.iter().map(|(_, rect)| *rect))
+                .chain(frame.switcher_close_rect)
                 .find(|rect| hit(*rect));
         }
 
         if let Some(popup) = self.bar.overflow.as_ref() {
-            return hit(popup.rect).then_some(popup.rect);
+            let rect = frame.bar_overflow_rect.unwrap_or(popup.rect);
+            return hit(rect).then_some(rect);
         }
-        if let Some(rect) = self
-            .bar
-            .hits
+        let generation = self.bar.geometry_generation;
+        if let Some(rect) = frame
+            .bar_hits_for(generation)
             .iter()
             .map(|hit| hit.rect)
-            .chain(self.bar.overflow_hits.iter().map(|hit| hit.rect))
+            .chain(
+                frame
+                    .bar_overflow_hits_for(generation)
+                    .iter()
+                    .map(|hit| hit.rect),
+            )
             .find(|rect| hit(*rect))
         {
             return Some(rect);
         }
 
-        self.file_tree_rects
+        frame
+            .file_tree_rects
             .iter()
             .map(|(_, rect)| *rect)
-            .chain(self.files_mode_rects.iter().map(|(_, rect)| *rect))
-            .chain(self.diff_row_rects.iter().map(|(_, rect)| *rect))
+            .chain(frame.files_mode_rects.iter().map(|(_, rect)| *rect))
+            .chain(frame.diff_row_rects.iter().map(|(_, rect)| *rect))
             .chain(
                 [
-                    self.named_session_button_rect,
-                    self.switcher_button_rect,
-                    self.mobile_pane_prev_rect,
-                    self.mobile_pane_next_rect,
-                    self.sidebar_toggle_rect,
-                    self.right_sidebar_toggle_rect,
-                    self.version_rect,
-                    self.settings_icon_rect,
+                    frame.named_session_button_rect,
+                    frame.switcher_button_rect,
+                    frame.mobile_pane_prev_rect,
+                    frame.mobile_pane_next_rect,
+                    frame.sidebar_toggle_rect,
+                    frame.right_sidebar_toggle_rect,
+                    frame.version_rect,
+                    frame.settings_icon_rect,
                 ]
                 .into_iter()
                 .flatten(),
@@ -2140,21 +2153,11 @@ impl App {
         column: u16,
         row: u16,
     ) -> Option<(PaneId, usize, crate::diff::DiffSide)> {
-        self.diff_source_rects
-            .iter()
-            .find(|(_, _, _, rect)| {
-                column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
-            })
-            .map(|(pane, source_row, side, _)| (*pane, *source_row, *side))
+        self.active_frame.diff_source_at(column, row)
     }
 
     fn diff_note_hit_at(&self, column: u16, row: u16) -> Option<(PaneId, String)> {
-        self.diff_note_rects
-            .iter()
-            .find(|(_, _, rect)| {
-                column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
-            })
-            .map(|(pane, note_id, _)| (*pane, note_id.clone()))
+        self.active_frame.diff_note_at(column, row)
     }
 
     fn apply_mouse(&mut self, m: ratatui::crossterm::event::MouseEvent) {
@@ -2182,16 +2185,17 @@ impl App {
             }
         }
         if let MouseEventKind::Down(_) = m.kind {
-            self.menu_scroll.press(m.column, m.row);
+            self.menu_scroll.press(&self.active_frame, m.column, m.row);
         }
         // The shortcut reference scrolls with the wheel; a click dismisses it.
         if self.help_open {
+            let max = self.active_frame.help_scroll_max;
             match m.kind {
                 MouseEventKind::ScrollUp => {
-                    self.help_scroll = self.help_scroll.min(self.help_scroll_max).saturating_sub(2)
+                    self.help_scroll = self.help_scroll.min(max).saturating_sub(2)
                 }
                 MouseEventKind::ScrollDown => {
-                    self.help_scroll = self.help_scroll.saturating_add(2).min(self.help_scroll_max)
+                    self.help_scroll = self.help_scroll.saturating_add(2).min(max)
                 }
                 MouseEventKind::Down(MouseButton::Left) => self.help_open = false,
                 _ => {}
@@ -2211,7 +2215,10 @@ impl App {
                     MouseEventKind::Down(MouseButton::Left) => {
                         // If this press scrolls the session popup, keep the
                         // context menu under the cursor like other menus.
-                        if self.menu_scroll.wheel(m.column, m.row, 0) {
+                        if self
+                            .menu_scroll
+                            .wheel(&self.active_frame, m.column, m.row, 0)
+                        {
                             // no-op: just update hover for menu_scroll internal state
                         }
                         self.session_menu_click(m.column, m.row);
@@ -2219,6 +2226,7 @@ impl App {
                     MouseEventKind::Down(MouseButton::Right) => {
                         // Re-anchor: right-clicking another row moves the menu, like Agents.
                         if let Some(idx) = self
+                            .active_frame
                             .named_session_row_rects
                             .iter()
                             .find(|(_, r)| {
@@ -2230,19 +2238,19 @@ impl App {
                             .map(|(i, _)| *i)
                         {
                             self.open_session_menu_for_row(idx, m.column, m.row);
-                        } else if !self.session_menu.as_ref().is_some_and(|menu| {
-                            menu.items.iter().any(|(_, r)| {
-                                m.column >= r.x
-                                    && m.column < r.right()
-                                    && m.row >= r.y
-                                    && m.row < r.bottom()
-                            })
+                        } else if !self.active_frame.session_menu_items.iter().any(|(_, r)| {
+                            m.column >= r.x
+                                && m.column < r.right()
+                                && m.row >= r.y
+                                && m.row < r.bottom()
                         }) {
-                            self.session_menu = None;
+                            self.close_session_menu();
                         }
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let _ = self.menu_scroll.wheel(m.column, m.row, 0);
+                        let _ = self
+                            .menu_scroll
+                            .wheel(&self.active_frame, m.column, m.row, 0);
                     }
                     _ => {}
                 }
@@ -2255,6 +2263,7 @@ impl App {
                 MouseEventKind::Down(MouseButton::Right) => {
                     // Right-click exposes the action valid for this row's state.
                     if let Some(idx) = self
+                        .active_frame
                         .named_session_row_rects
                         .iter()
                         .find(|(_, r)| {
@@ -2292,19 +2301,20 @@ impl App {
                             && m.column >= r.x
                             && m.column < r.right()
                     };
-                    if self.changelog_close_rect.is_some_and(hit_rect) {
+                    if self.active_frame.changelog_close_rect.is_some_and(hit_rect) {
                         self.changelog_open = false;
                         return;
                     }
                     // "Check for updates" asks now and leaves the modal up, so the
                     // answer lands where it was asked for.
-                    if self.changelog_check_rect.is_some_and(hit_rect) {
+                    if self.active_frame.changelog_check_rect.is_some_and(hit_rect) {
                         crate::update::check_now_reporting(self.app_tx.clone());
                         return;
                     }
                     // Installer/update rows copy the exact command, even when a
                     // narrow modal clips its visual representation.
                     if let Some(command) = self
+                        .active_frame
                         .changelog_copy_rects
                         .iter()
                         .find(|(rect, _)| hit_rect(*rect))
@@ -2317,13 +2327,14 @@ impl App {
                     // end) opens it and **leaves the modal up**, so several can be
                     // followed in a row.
                     let hit = self
+                        .active_frame
                         .changelog_link_rects
                         .iter()
                         .find(|(r, _)| hit_rect(*r))
                         .map(|(_, url)| url.clone());
                     match hit {
                         Some(url) => self.open_url(url),
-                        None if !self.changelog_modal_rect.is_some_and(hit_rect) => {
+                        None if !self.active_frame.changelog_modal_rect.is_some_and(hit_rect) => {
                             self.changelog_open = false
                         }
                         None => {}
@@ -2381,6 +2392,7 @@ impl App {
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let hit = self
+                        .active_frame
                         .orch_hits
                         .iter()
                         .find(|(_, rect)| {
@@ -2430,6 +2442,7 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let (c, r) = (m.column, m.row);
                     let hit = self
+                        .active_frame
                         .picker_rects
                         .iter()
                         .find(|(_, rect)| {
@@ -2465,7 +2478,10 @@ impl App {
             } else {
                 1
             };
-            if self.menu_scroll.wheel(m.column, m.row, delta) {
+            if self
+                .menu_scroll
+                .wheel(&self.active_frame, m.column, m.row, delta)
+            {
                 return;
             }
         }
@@ -2555,7 +2571,7 @@ impl App {
         }
         // Tapping the mobile MENU button opens the full-screen navigator.
         if let (MouseEventKind::Down(MouseButton::Left), Some(r)) =
-            (m.kind, self.switcher_button_rect)
+            (m.kind, self.active_frame.switcher_button_rect)
         {
             if m.column >= r.x && m.column < r.right() && m.row >= r.y && m.row < r.bottom() {
                 self.open_switcher();
@@ -2569,18 +2585,18 @@ impl App {
                     && m.row >= rect.y
                     && m.row < rect.bottom()
             };
-            if self.mobile_pane_prev_rect.is_some_and(hit) {
+            if self.active_frame.mobile_pane_prev_rect.is_some_and(hit) {
                 self.cycle_pane(-1);
                 return;
             }
-            if self.mobile_pane_next_rect.is_some_and(hit) {
+            if self.active_frame.mobile_pane_next_rect.is_some_and(hit) {
                 self.cycle_pane(1);
                 return;
             }
         }
         // The complete two-row mobile header is chrome. Only MENU acts; every
         // other header tap is consumed instead of leaking into a mouse-aware PTY.
-        if self.compact && m.row < self.last_pane_area.y {
+        if self.active_frame.compact && m.row < self.active_frame.pane_area.y {
             return;
         }
         // The new-worktree prompt: the ⏎/esc footer buttons act as those keys,
@@ -2592,7 +2608,7 @@ impl App {
             } else if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                 // Only a rendered prompt knows where its body is; until then
                 // the click is swallowed rather than guessed as "outside".
-                let outside = self.worktree_prompt_rect.is_some_and(|rect| {
+                let outside = self.active_frame.worktree_prompt_rect.is_some_and(|rect| {
                     m.column < rect.x
                         || m.column >= rect.right()
                         || m.row < rect.y
@@ -2621,6 +2637,7 @@ impl App {
                     }
                     let (c, r) = (m.column, m.row);
                     let hit = self
+                        .active_frame
                         .worktree_open_rects
                         .iter()
                         .find(|(_, rect)| {
@@ -2671,10 +2688,11 @@ impl App {
         // the pane or control the user actually clicked. A click inside keeps
         // the tree focus and its cursor intact.
         if matches!(m.kind, MouseEventKind::Down(_)) && self.files_focused {
-            let inside_files = m.column >= self.files_area.x
-                && m.column < self.files_area.right()
-                && m.row >= self.files_area.y
-                && m.row < self.files_area.bottom();
+            let inside_files = crate::ui::FrameGeometry::rect_contains(
+                self.active_frame.files_area,
+                m.column,
+                m.row,
+            );
             if !inside_files {
                 self.files_focused = false;
             }
@@ -2683,8 +2701,8 @@ impl App {
         // a pointer press outside the focused list returns input to the pane.
         if matches!(m.kind, MouseEventKind::Down(_)) {
             let area = match self.sidebar_focus {
-                Some(SidebarListFocus::Workspaces) => Some(self.workspaces_area),
-                Some(SidebarListFocus::Agents) => Some(self.agents_area),
+                Some(SidebarListFocus::Workspaces) => Some(self.active_frame.workspaces_area),
+                Some(SidebarListFocus::Agents) => Some(self.active_frame.agents_area),
                 None => None,
             };
             if area.is_some_and(|area| {
@@ -2716,47 +2734,42 @@ impl App {
         // most agents do nothing with it, so forwarding it would hide the menu.
         if let MouseEventKind::Down(MouseButton::Right) = m.kind {
             let (c, r) = (m.column, m.row);
-            let hit =
-                |rect: Rect| c >= rect.x && c < rect.right() && r >= rect.y && r < rect.bottom();
-            if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_tab_menu(*i, c, r);
-            } else if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
+            let hit = |rect: Rect| crate::ui::FrameGeometry::rect_contains(rect, c, r);
+            if let Some(i) = self.active_frame.tab_at(c, r) {
+                self.open_tab_menu(i, c, r);
+            } else if let Some(i) = self.active_frame.workspace_at(c, r) {
                 if self
                     .workspaces
-                    .get(*i)
-                    .is_some_and(|ws| self.workspace_hit_ids.get(i) == Some(&ws.id))
+                    .get(i)
+                    .is_some_and(|ws| self.active_frame.workspace_hit_ids.get(&i) == Some(&ws.id))
                 {
-                    self.open_ws_menu(*i, c, r);
+                    self.open_ws_menu(i, c, r);
                 }
-            } else if let Some((id, _)) = self.agent_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_agent_menu(AgentTarget::Live(*id), c, r); // live agent → Close
-            } else if let Some((id, _)) = self.automation_rects.iter().find(|(_, rect)| hit(*rect))
-            {
-                let id = id.clone();
+            } else if let Some(id) = self.active_frame.agent_at(c, r) {
+                self.open_agent_menu(AgentTarget::Live(id), c, r); // live agent → Close
+            } else if let Some(id) = self.active_frame.automation_at(c, r).map(str::to_string) {
                 if let Some(pane) = self.automation_live_pane(&id) {
                     self.open_agent_menu(AgentTarget::Live(pane), c, r);
                 } else {
                     self.open_agent_menu(AgentTarget::Automation(id), c, r);
                 }
-            } else if let Some((i, _)) = self.session_rects.iter().find(|(_, rect)| hit(*rect)) {
-                if self
-                    .resumable
-                    .get(*i)
-                    .is_some_and(|session| self.session_hit_ids.get(i) == Some(&session.session_id))
-                {
-                    self.open_agent_menu(AgentTarget::Session(*i), c, r);
+            } else if let Some(i) = self.active_frame.session_at(c, r) {
+                if self.resumable.get(i).is_some_and(|session| {
+                    self.active_frame.session_hit_ids.get(&i) == Some(&session.session_id)
+                }) {
+                    self.open_agent_menu(AgentTarget::Session(i), c, r);
                 } // session → Resume/Close
-            } else if let Some((row, _)) = self.diff_row_rects.iter().find(|(_, rect)| hit(*rect)) {
-                if self.diff_hit_is_current(*row) {
-                    self.open_diff_menu(*row, c, r);
+            } else if let Some(row) = self.active_frame.diff_row_at(c, r) {
+                if self.diff_hit_is_current(row) {
+                    self.open_diff_menu(row, c, r);
                 }
-            } else if let Some((i, _)) = self.file_tree_rects.iter().find(|(_, rect)| hit(*rect)) {
-                let i = *i;
+            } else if let Some(i) = self.active_frame.file_row_at(c, r) {
                 if self.file_hit_is_current(i) {
                     self.open_file_menu(i, c, r);
                 }
             } else if let Some(automation) =
-                self.orch_hits
+                self.active_frame
+                    .orch_hits
                     .iter()
                     .find_map(|(target, rect)| match target {
                         OrchHit::Automation(automation) if hit(*rect) => Some(automation.clone()),
@@ -2769,7 +2782,8 @@ impl App {
                     self.open_agent_menu(AgentTarget::Automation(automation), c, r);
                 }
             } else if let Some((task, _)) =
-                self.orch_hits
+                self.active_frame
+                    .orch_hits
                     .iter()
                     .find_map(|(target, rect)| match target {
                         OrchHit::Task(task) if hit(*rect) => Some((task.clone(), *rect)),
@@ -2777,18 +2791,17 @@ impl App {
                     })
             {
                 self.open_orch_menu(&task, c, r);
-            } else if let Some((dock, row_i, _)) = self
-                .module_dock_rects
-                .iter()
-                .find(|(_, _, rect)| hit(*rect))
-                .cloned()
+            } else if let Some((dock, row_i)) = self
+                .active_frame
+                .module_dock_at(c, r)
+                .map(|(dock, row_i)| (dock.to_string(), row_i))
             {
                 // A module dock row → the menu that row declared (docs/52). Rows
                 // without one open nothing, and deliberately do not fall through
                 // to the pane menu underneath.
                 self.open_dock_menu(&dock, row_i, c, r);
-            } else if let Some((id, _)) = self.pane_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_pane_menu(*id, c, r); // no-op on a git/orch dashboard tab
+            } else if let Some(id) = self.active_frame.pane_at(c, r) {
+                self.open_pane_menu(id, c, r); // no-op on a git/orch dashboard tab
             }
             return;
         }
@@ -2823,15 +2836,9 @@ impl App {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
                 {
                     let preview_link = self
-                        .preview_link_rects
-                        .iter()
-                        .find(|(_, _, rect)| {
-                            m.column >= rect.x
-                                && m.column < rect.right()
-                                && m.row >= rect.y
-                                && m.row < rect.bottom()
-                        })
-                        .map(|(pane, target, _)| (*pane, target.clone()));
+                        .active_frame
+                        .preview_link_at(m.column, m.row)
+                        .map(|(pane, target)| (pane, target.to_string()));
                     if let Some((pane, target)) = preview_link {
                         self.activate_preview_link(pane, target);
                         return;
@@ -3150,15 +3157,15 @@ impl App {
                     off + 1
                 }
             };
-            if scroll != 0 && hit(self.workspaces_area) {
+            if scroll != 0 && hit(self.active_frame.workspaces_area) {
                 self.workspaces_scroll = step(self.workspaces_scroll);
                 return;
             }
-            if scroll != 0 && hit(self.agents_area) {
+            if scroll != 0 && hit(self.active_frame.agents_area) {
                 self.agents_scroll = step(self.agents_scroll);
                 return;
             }
-            if scroll != 0 && hit(self.files_area) {
+            if scroll != 0 && hit(self.active_frame.files_area) {
                 if self.files_mode == crate::diff::FilesMode::Diff {
                     self.diff_scroll_by(if scroll < 0 { -1 } else { 1 });
                 } else {
@@ -3167,17 +3174,17 @@ impl App {
                 return;
             }
             // Wheel over a git tab scrolls its active view (docs/17).
-            if scroll != 0 && self.active_is_git() && hit(self.last_pane_area) {
+            if scroll != 0 && self.active_is_git() && hit(self.active_frame.pane_area) {
                 self.git_scroll(scroll);
                 return;
             }
             // Wheel over the orchestration board scrolls its list (docs/22).
-            if scroll != 0 && self.active_is_orch() && hit(self.orch_area) {
+            if scroll != 0 && self.active_is_orch() && hit(self.active_frame.orch_area) {
                 self.orch_scroll_by(scroll);
                 return;
             }
             // Wheel over Mission Control scrolls its agent list (docs/54).
-            if scroll != 0 && self.active_is_mission() && hit(self.mission_area) {
+            if scroll != 0 && self.active_is_mission() && hit(self.active_frame.mission_area) {
                 let n = self.mission_rows.len();
                 self.mission_cursor = match scroll {
                     s if s < 0 => self.mission_cursor.saturating_sub(1),
@@ -3188,6 +3195,7 @@ impl App {
             }
             // Wheel over a file view (docs/38) scrolls its content.
             if let Some((id, rect)) = self
+                .active_frame
                 .pane_content_rects
                 .iter()
                 .find(|(id, rect)| self.views.contains_key(id) && hit(*rect))
@@ -3272,19 +3280,10 @@ impl App {
             // Skip when only horizontal scroll is active — there is no
             // meaningful terminal horizontal-wheel protocol to forward.
             if scroll != 0 {
-                if let Some(id) = self
-                    .pane_rects
-                    .iter()
-                    .find(|(_, rect)| hit(*rect))
-                    .map(|(id, _)| *id)
-                {
+                if let Some(id) = self.active_frame.pane_at(m.column, m.row) {
                     let up = scroll < 0;
                     // Pane-local, 1-based coordinates for a forwarded mouse event.
-                    let content = self
-                        .pane_content_rects
-                        .iter()
-                        .find(|(pid, _)| *pid == id)
-                        .map(|(_, r)| *r);
+                    let content = self.active_frame.pane_content(id);
                     // Set after the pane borrow ends: `Some(v)` writes `scroll_pane = v`.
                     let mut set_scroll: Option<Option<PaneId>> = None;
                     // Forwarding the wheel makes the app repaint; that output is the
@@ -3356,68 +3355,68 @@ impl App {
         }
 
         // The sidebar gear opens Settings.
-        if self.named_session_button_rect.is_some_and(hit) {
+        if self.active_frame.named_session_button_rect.is_some_and(hit) {
             self.open_named_session_menu();
             return;
         }
-        if self.settings_icon_rect.is_some_and(hit) {
+        if self.active_frame.settings_icon_rect.is_some_and(hit) {
             self.open_settings();
             return;
         }
         // The version number opens the changelog modal.
-        if self.version_rect.is_some_and(hit) {
+        if self.active_frame.version_rect.is_some_and(hit) {
             self.open_changelog();
             return;
         }
         // The `«`/`»` chevrons show/hide their sidebar — same as ⌃Space b (left)
         // / ⌃Space B (right).
-        if self.sidebar_toggle_rect.is_some_and(hit) {
+        if self.active_frame.sidebar_toggle_rect.is_some_and(hit) {
             self.toggle_side(crate::app::Side::Left);
             return;
         }
-        if self.right_sidebar_toggle_rect.is_some_and(hit) {
+        if self.active_frame.right_sidebar_toggle_rect.is_some_and(hit) {
             self.toggle_side(crate::app::Side::Right);
             return;
         }
         // Left click: close/add buttons first, then tabs → agents → ws → panes.
-        if let Some((i, _)) = self.tab_close_rects.iter().find(|(_, rect)| hit(*rect)) {
-            self.close_tab(*i);
+        if let Some(i) = self.active_frame.tab_close_at(m.column, m.row) {
+            self.close_tab(i);
             return;
         }
         // The focused pane's ✕ button closes the active pane.
-        if self.pane_close_rect.is_some_and(hit) {
+        if self.active_frame.pane_close_rect.is_some_and(hit) {
             self.close_pane(self.layout().focus);
             return;
         }
         // Its ⤢ button toggles zoom — the touch equivalent of `Ctrl+Space z`, so
         // a split can be expanded to fullscreen on a phone (docs/18).
-        if self.pane_zoom_rect.is_some_and(hit) {
+        if self.active_frame.pane_zoom_rect.is_some_and(hit) {
             self.zoomed = !self.zoomed;
             return;
         }
         // Tab-bar scroll arrows: step to the previous / next tab.
-        if self.tab_prev_rect.is_some_and(hit) {
+        if self.active_frame.tab_prev_rect.is_some_and(hit) {
             let a = self.ws().active_tab;
             if a > 0 {
                 self.switch_tab(a - 1);
             }
             return;
         }
-        if self.tab_next_rect.is_some_and(hit) {
+        if self.active_frame.tab_next_rect.is_some_and(hit) {
             let a = self.ws().active_tab;
             if a + 1 < self.ws().tabs.len() {
                 self.switch_tab(a + 1);
             }
             return;
         }
-        if let Some(rect) = self.new_ws_rect {
+        if let Some(rect) = self.active_frame.new_ws_rect {
             if hit(rect) {
                 self.open_folder_picker(); // "+" → choose a folder to open as a workspace
                 return;
             }
         }
-        if self.workspace_clear_rect.is_some_and(hit) {
-            if self.workspace_clear_is_search {
+        if self.active_frame.workspace_clear_rect.is_some_and(hit) {
+            if self.active_frame.workspace_clear_is_search {
                 self.workspace_search.clear_committed();
                 self.workspace_search_miss = false;
             } else {
@@ -3429,8 +3428,8 @@ impl App {
             self.align_workspace_cursor(&rows);
             return;
         }
-        if self.agent_clear_rect.is_some_and(hit) {
-            if self.agent_clear_is_search {
+        if self.active_frame.agent_clear_rect.is_some_and(hit) {
+            if self.active_frame.agent_clear_is_search {
                 self.agent_search.clear_committed();
                 self.agent_search_miss = false;
             } else {
@@ -3442,8 +3441,7 @@ impl App {
             self.align_agent_cursor(&rows);
             return;
         }
-        if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let i = *i;
+        if let Some(i) = self.active_frame.tab_at(m.column, m.row) {
             if i >= self.ws().tabs.len() {
                 self.new_tab(); // the "+" button
             } else {
@@ -3452,62 +3450,70 @@ impl App {
             return;
         }
         // The AGENTS All/Active filter toggle.
-        if let Some((val, _)) = self.agents_filter_rects.iter().find(|(_, rect)| hit(*rect)) {
+        if let Some((val, _)) = self
+            .active_frame
+            .agents_filter_rects
+            .iter()
+            .find(|(_, rect)| hit(*rect))
+        {
             let val = *val;
             self.set_agents_filter(val);
             return;
         }
         // The "blocked in other workspaces" line jumps to a pane this scope hid,
         // rather than widening the list or cycling to a local blocked row.
-        if let Some((id, _)) = self.agents_elsewhere_rect.filter(|(_, rect)| hit(*rect)) {
+        if let Some((id, _)) = self
+            .active_frame
+            .agents_elsewhere_rect
+            .filter(|(_, rect)| hit(*rect))
+        {
             self.sidebar_focus = None;
             self.focus_pane_global(id);
             return;
         }
-        if let Some((id, _)) = self.agent_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let id = *id;
+        if let Some(id) = self.active_frame.agent_at(m.column, m.row) {
             self.sidebar_focus = None;
             self.focus_pane_global(id);
             return;
         }
-        if let Some((id, _)) = self.automation_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let id = id.clone();
+        if let Some(id) = self
+            .active_frame
+            .automation_at(m.column, m.row)
+            .map(str::to_string)
+        {
             self.sidebar_focus = None;
             self.open_automation_detail(&id);
             return;
         }
         // Clicking a resumable session row reopens it into a pane.
-        if let Some((i, _)) = self.session_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let i = *i;
-            if !self
-                .resumable
-                .get(i)
-                .is_some_and(|session| self.session_hit_ids.get(&i) == Some(&session.session_id))
-            {
+        if let Some(i) = self.active_frame.session_at(m.column, m.row) {
+            if !self.resumable.get(i).is_some_and(|session| {
+                self.active_frame.session_hit_ids.get(&i) == Some(&session.session_id)
+            }) {
                 return;
             }
             self.sidebar_focus = None;
             self.resume_session(i);
             return;
         }
-        if let Some((mode, _)) = self.files_mode_rects.iter().find(|(_, rect)| hit(*rect)) {
-            self.set_files_mode(*mode);
+        if let Some(mode) = self.active_frame.files_mode_at(m.column, m.row) {
+            self.set_files_mode(mode);
             return;
         }
-        if self.file_search_clear_rect.is_some_and(hit) {
+        if self.active_frame.file_search_clear_rect.is_some_and(hit) {
             self.file_search.clear_committed();
             self.file_search_miss = false;
             self.file_located = None;
             self.files_focused = true;
             return;
         }
-        if self.file_filter_clear_rect.is_some_and(hit) {
+        if self.active_frame.file_filter_clear_rect.is_some_and(hit) {
             self.clear_retained_file_filter();
             self.files_focused = true;
             return;
         }
-        if self.diff_clear_rect.is_some_and(hit) {
-            if self.diff_clear_is_search {
+        if self.active_frame.diff_clear_rect.is_some_and(hit) {
+            if self.active_frame.diff_clear_is_search {
                 self.diff.list_search.clear_committed();
                 self.diff.list_search_miss = false;
             } else {
@@ -3517,8 +3523,7 @@ impl App {
             self.files_focused = true;
             return;
         }
-        if let Some((row, _)) = self.diff_row_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let row = *row;
+        if let Some(row) = self.active_frame.diff_row_at(m.column, m.row) {
             if !self.diff_hit_is_current(row) {
                 return;
             }
@@ -3535,8 +3540,7 @@ impl App {
         // A plain click follows the `File click behavior` setting — reuse one
         // preview (the default) or open a whole tab; Shift is the permanent
         // read-only pane beside the focus, and never configurable.
-        if let Some((i, _)) = self.file_tree_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let i = *i;
+        if let Some(i) = self.active_frame.file_row_at(m.column, m.row) {
             if !self.file_hit_is_current(i) {
                 return;
             }
@@ -3549,11 +3553,10 @@ impl App {
             return;
         }
         // Clicking a module dock row with an action invokes it (docs/29, DOCK-4).
-        if let Some((dock_id, row_i, _)) = self
-            .module_dock_rects
-            .iter()
-            .find(|(_, _, rect)| hit(*rect))
-            .cloned()
+        if let Some((dock_id, row_i)) = self
+            .active_frame
+            .module_dock_at(m.column, m.row)
+            .map(|(dock, row_i)| (dock.to_string(), row_i))
         {
             if let Some(row) = self
                 .module_docks
@@ -3579,12 +3582,11 @@ impl App {
             }
             return;
         }
-        if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let i = *i;
+        if let Some(i) = self.active_frame.workspace_at(m.column, m.row) {
             if !self
                 .workspaces
                 .get(i)
-                .is_some_and(|ws| self.workspace_hit_ids.get(&i) == Some(&ws.id))
+                .is_some_and(|ws| self.active_frame.workspace_hit_ids.get(&i) == Some(&ws.id))
             {
                 return;
             }
@@ -3601,7 +3603,12 @@ impl App {
         }
         // Clicking a view-selector tab in the git tab switches section (docs/17).
         if self.active_is_git() {
-            if let Some((s, _)) = self.git_section_rects.iter().find(|(_, rect)| hit(*rect)) {
+            if let Some((s, _)) = self
+                .active_frame
+                .git_section_rects
+                .iter()
+                .find(|(_, rect)| hit(*rect))
+            {
                 let s = *s;
                 self.git_click_section(s);
                 return;
@@ -3632,6 +3639,7 @@ impl App {
         // the mouse equivalent of Enter and jumps to the task's worker pane.
         if self.active_is_orch() {
             let target = self
+                .active_frame
                 .orch_hits
                 .iter()
                 .find(|(_, rect)| hit(*rect))
@@ -3673,15 +3681,21 @@ impl App {
             if self.mission_detail.take().is_some() || self.mission_answer.take().is_some() {
                 return;
             }
-            if self.mission_refresh_rect.is_some_and(hit) {
+            if self.active_frame.mission_refresh_rect.is_some_and(hit) {
                 self.request_mission_usage_refresh();
                 return;
             }
-            if let Some((scope, _)) = self.mission_scope_rects.iter().find(|(_, rect)| hit(*rect)) {
+            if let Some((scope, _)) = self
+                .active_frame
+                .mission_scope_rects
+                .iter()
+                .find(|(_, rect)| hit(*rect))
+            {
                 self.set_mission_scope(*scope);
                 return;
             }
             if let Some((id, _)) = self
+                .active_frame
                 .mission_automation_rects
                 .iter()
                 .find(|(_, rect)| hit(*rect))
@@ -3691,6 +3705,7 @@ impl App {
                 return;
             }
             let row = self
+                .active_frame
                 .mission_row_rects
                 .iter()
                 .find(|(_, rect)| hit(*rect))
@@ -3700,8 +3715,7 @@ impl App {
             }
             return;
         }
-        if let Some((id, _)) = self.pane_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let id = *id;
+        if let Some(id) = self.active_frame.pane_at(m.column, m.row) {
             self.focus_pane_global(id);
         }
     }
@@ -3713,10 +3727,9 @@ impl App {
         let focus = self.layout().focus;
         // A "page" is the visible content height minus one row of overlap.
         let page = self
-            .pane_content_rects
-            .iter()
-            .find(|(id, _)| *id == focus)
-            .map(|(_, r)| r.height.saturating_sub(1).max(1) as i32)
+            .active_frame
+            .pane_content(focus)
+            .map(|r| r.height.saturating_sub(1).max(1) as i32)
             .unwrap_or(10);
         if let Some(p) = self.focused() {
             match code {
@@ -3732,10 +3745,9 @@ impl App {
     /// The focused pane's content height minus one row — a "page" for scrolling.
     fn focused_page(&self) -> i32 {
         let focus = self.layout().focus;
-        self.pane_content_rects
-            .iter()
-            .find(|(id, _)| *id == focus)
-            .map(|(_, r)| r.height.saturating_sub(1).max(1) as i32)
+        self.active_frame
+            .pane_content(focus)
+            .map(|r| r.height.saturating_sub(1).max(1) as i32)
             .unwrap_or(10)
     }
 
@@ -3775,7 +3787,7 @@ impl App {
             _ => None,
         };
         if let Some(dir) = dir {
-            let area = self.last_pane_area;
+            let area = self.active_frame.pane_area;
             self.layout_mut().resize_focused(area, dir, step);
             return true;
         }
@@ -4120,10 +4132,9 @@ impl App {
         };
         let (offset, history) = pane.scroll_state();
         let height = self
-            .pane_content_rects
-            .iter()
-            .find(|(id, _)| *id == copy.pane)
-            .map(|(_, rect)| rect.height.max(1) as usize)
+            .active_frame
+            .pane_content(copy.pane)
+            .map(|rect| rect.height.max(1) as usize)
             .unwrap_or(1);
         let top = history.saturating_sub(offset);
         let bottom = top.saturating_add(height.saturating_sub(1));
@@ -4341,11 +4352,7 @@ impl App {
     /// reports sane positions. Counts as user input for detection, like the
     /// forwarded wheel.
     fn send_grabbed_mouse(&mut self, g: crate::app::MouseGrab, kind: MouseSeq, x: u16, y: u16) {
-        let content = self
-            .pane_content_rects
-            .iter()
-            .find(|(pid, _)| *pid == g.pane)
-            .map(|(_, r)| *r);
+        let content = self.active_frame.pane_content(g.pane);
         let Some((cell, bytes)) = grab_event_seq(&g, kind, x, y, content) else {
             return;
         };
@@ -4365,10 +4372,7 @@ impl App {
     /// `pub(super)` so the resize hit-test in `app` can share this exact rule:
     /// a cell inside a pane's content belongs to the pane, never to a divider.
     pub(super) fn pane_content_at(&self, x: u16, y: u16) -> Option<(PaneId, Rect)> {
-        self.pane_content_rects
-            .iter()
-            .find(|(_, r)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
-            .map(|(id, r)| (*id, *r))
+        self.active_frame.pane_content_at(x, y)
     }
 
     /// Map one visible terminal cell into the pane's retained-history space.
@@ -4432,7 +4436,12 @@ impl App {
             return crate::files::selection_text(v, sel.content, sel.ordered());
         }
         if let Some(crate::app::ViewKind::Preview(view)) = self.views.get(&sel.pane) {
-            return super::preview::selection_text(view, sel.content, sel.ordered(), self.compact);
+            return super::preview::selection_text(
+                view,
+                sel.content,
+                sel.ordered(),
+                self.active_frame.compact,
+            );
         }
         if let Some(selection) = sel.retained {
             let range = selection.ordered();
@@ -4474,13 +4483,16 @@ impl App {
         };
         let rows = match self.views.get(&pane) {
             Some(crate::app::ViewKind::File(view)) => {
-                let Some(rows) = crate::files::token_rows(view, content, self.compact) else {
+                let Some(rows) = crate::files::token_rows(view, content, self.active_frame.compact)
+                else {
                     return false;
                 };
                 align_plain_rows(rows)
             }
             Some(crate::app::ViewKind::Preview(view)) => {
-                let Some(rows) = super::preview::token_rows(view, content, self.compact) else {
+                let Some(rows) =
+                    super::preview::token_rows(view, content, self.active_frame.compact)
+                else {
                     return false;
                 };
                 align_plain_rows(rows)
@@ -4848,8 +4860,12 @@ impl App {
     /// Preview visible panes and the Commander strip without changing focus.
     /// Zoom and compact views keep their existing one-step pane behavior.
     fn start_pane_navigation(&mut self, dir: Dir, commander_was_focused: bool) -> bool {
-        let commander_visible = self.commander.is_some() && self.commander_area.is_some();
-        if self.zoomed || self.compact || (self.layout().len() < 2 && !commander_visible) {
+        let commander_visible =
+            self.commander.is_some() && self.active_frame.commander_area.is_some();
+        if self.zoomed
+            || self.active_frame.compact
+            || (self.layout().len() < 2 && !commander_visible)
+        {
             return false;
         }
         let origin = self.layout().focus;
@@ -4873,11 +4889,14 @@ impl App {
     fn step_pane_navigation(&self, mut navigation: PaneNavigation, dir: Dir) -> PaneNavigation {
         navigation.candidate = match navigation.candidate {
             PaneNavigationTarget::Pane(pane) => {
-                if let Some(next) = self.layout().neighbor(self.last_pane_area, pane, dir) {
+                if let Some(next) = self
+                    .layout()
+                    .neighbor(self.active_frame.pane_area, pane, dir)
+                {
                     PaneNavigationTarget::Pane(next)
                 } else if dir == Dir::Down
                     && self.commander.is_some()
-                    && self.commander_area.is_some()
+                    && self.active_frame.commander_area.is_some()
                 {
                     navigation.pane_before_commander = pane;
                     PaneNavigationTarget::Commander
@@ -4906,7 +4925,8 @@ impl App {
                         && match navigation.candidate {
                             PaneNavigationTarget::Pane(pane) => tab.layout.contains(pane),
                             PaneNavigationTarget::Commander => {
-                                self.commander.is_some() && self.commander_area.is_some()
+                                self.commander.is_some()
+                                    && self.active_frame.commander_area.is_some()
                             }
                         }
                 })
@@ -5410,24 +5430,20 @@ impl App {
         // Unknown keys still dismiss it and are swallowed, preserving the old
         // safety property that closing help cannot act on the focused pane.
         if self.help_open {
+            let max = self.active_frame.help_scroll_max;
             match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.help_scroll = self.help_scroll.saturating_add(1)
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.help_scroll = self.help_scroll.min(self.help_scroll_max).saturating_sub(1)
+                    self.help_scroll = self.help_scroll.min(max).saturating_sub(1)
                 }
                 KeyCode::PageDown | KeyCode::Char(' ') => {
                     self.help_scroll = self.help_scroll.saturating_add(10)
                 }
-                KeyCode::PageUp => {
-                    self.help_scroll = self
-                        .help_scroll
-                        .min(self.help_scroll_max)
-                        .saturating_sub(10)
-                }
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.min(max).saturating_sub(10),
                 KeyCode::Home => self.help_scroll = 0,
-                KeyCode::End => self.help_scroll = self.help_scroll_max,
+                KeyCode::End => self.help_scroll = max,
                 _ => self.help_open = false,
             }
             return true;
@@ -5465,7 +5481,7 @@ impl App {
         if self.named_session_menu.is_some() {
             // Context menu Esc should close the menu before the session popup.
             if self.session_menu.is_some() && key.code == KeyCode::Esc {
-                self.session_menu = None;
+                self.close_session_menu();
                 return true;
             }
             if self.session_menu.is_some() {
@@ -5548,13 +5564,13 @@ impl App {
         }
         if self.orch_menu.is_some() {
             if key.code == KeyCode::Esc {
-                self.orch_menu = None;
+                self.close_orch_menu();
             }
             return true;
         }
         if self.dock_menu.is_some() {
             if key.code == KeyCode::Esc {
-                self.dock_menu = None;
+                self.close_dock_menu();
             }
             return true;
         }

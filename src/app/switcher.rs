@@ -69,6 +69,10 @@ impl App {
     /// type-to-filter query. Headers are non-tappable and only appear when their
     /// section has at least one matching row.
     pub fn switcher_rows(&self) -> Vec<SwitcherRow> {
+        self.switcher_rows_for(self.active_frame.compact)
+    }
+
+    pub fn switcher_rows_for(&self, compact: bool) -> Vec<SwitcherRow> {
         let scope = self.switcher_scope;
         let query = crate::search::FuzzyQuery::new(&self.switcher_query, false);
         let matches = |hay: &str| {
@@ -93,7 +97,7 @@ impl App {
                 .workspaces
                 .iter()
                 .enumerate()
-                .filter(|(wi, _)| !self.compact || *wi == self.active_ws)
+                .filter(|(wi, _)| !compact || *wi == self.active_ws)
             {
                 for (ti, tab) in ws.tabs.iter().enumerate() {
                     let panes = tab.layout.leaves();
@@ -146,7 +150,7 @@ impl App {
                 .workspaces
                 .iter()
                 .enumerate()
-                .filter(|(wi, _)| !self.compact || *wi == self.active_ws)
+                .filter(|(wi, _)| !compact || *wi == self.active_ws)
             {
                 for (ti, tab) in ws.tabs.iter().enumerate() {
                     let name = Self::switcher_tab_name(tab, ti);
@@ -198,7 +202,7 @@ impl App {
             }
             // Keep the established desktop action here. Mobile groups common
             // phone-safe actions in its dedicated Actions section below.
-            if query.is_empty() && !self.compact {
+            if query.is_empty() && !compact {
                 if self.client_machine_capable {
                     rows.push(SwitcherRow::Action {
                         target: SwitcherTarget::Machines,
@@ -218,7 +222,7 @@ impl App {
                 });
             }
         }
-        if self.compact && scope == SwitcherScope::All && query.is_empty() {
+        if compact && scope == SwitcherScope::All && query.is_empty() {
             rows.push(SwitcherRow::Header(self.catalog.mobile_actions.to_string()));
             if self.client_machine_capable {
                 rows.push(SwitcherRow::Action {
@@ -356,7 +360,7 @@ impl App {
     /// A click inside the switcher. Mobile requires an explicit Close target so
     /// unused space cannot dismiss the full-screen navigator accidentally.
     pub fn switcher_click(&mut self, col: u16, row: u16) {
-        if self.switcher_close_rect.is_some_and(|rect| {
+        if self.active_frame.switcher_close_rect.is_some_and(|rect| {
             col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
         }) {
             self.close_switcher();
@@ -366,13 +370,14 @@ impl App {
             return;
         }
         let hit = self
+            .active_frame
             .switcher_rects
             .iter()
             .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
             .map(|(t, _)| *t);
         match hit {
             Some(t) => self.switcher_activate(t),
-            None if !self.compact => self.close_switcher(),
+            None if !self.active_frame.compact => self.close_switcher(),
             None => {}
         }
     }
@@ -430,6 +435,7 @@ impl App {
     /// A click on a scope chip switches scope; returns whether one was hit.
     pub fn switcher_scope_click(&mut self, col: u16, row: u16) -> bool {
         let hit = self
+            .active_frame
             .switcher_scope_rects
             .iter()
             .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
@@ -491,7 +497,7 @@ mod tests {
         assert!(text.contains("build"), "the filtered tab row renders");
         // The scope chips and filter query drew and left clickable rects.
         assert!(
-            !app.switcher_scope_rects.is_empty(),
+            !app.active_frame.switcher_scope_rects.is_empty(),
             "scope chips have rects"
         );
         assert!(text.contains('b'), "the query is visible");
@@ -581,7 +587,7 @@ mod tests {
         let _env = crate::persist::test_env("desktop-switcher-mission-control");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(100, 30, tx).unwrap();
-        app.compact = false;
+        app.active_frame.compact = false;
         app.open_switcher();
 
         assert!(app.switcher_rows().iter().any(|row| matches!(
@@ -617,7 +623,7 @@ mod tests {
 
         let mut mobile = Terminal::new(TestBackend::new(40, 60)).unwrap();
         mobile.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(app.compact);
+        assert!(app.active_frame.compact);
         app.open_switcher();
         assert!(
             tab_targets(&app)
@@ -635,7 +641,7 @@ mod tests {
 
         let mut desktop = Terminal::new(TestBackend::new(100, 30)).unwrap();
         desktop.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(!app.compact);
+        assert!(!app.active_frame.compact);
         assert_eq!(tab_targets(&app).len(), 3, "desktop remains session-wide");
         assert_eq!(agent_targets(&app).len(), 2, "desktop remains session-wide");
     }
@@ -705,14 +711,14 @@ mod tests {
         // Wide render: not compact.
         let mut wide = Terminal::new(TestBackend::new(100, 30)).unwrap();
         wide.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(!app.compact, "100 cols is not compact");
+        assert!(!app.active_frame.compact, "100 cols is not compact");
 
         // Narrow (phone portrait) render: compact kicks in, single pane, ≡ button.
         let mut narrow = Terminal::new(TestBackend::new(40, 60)).unwrap();
         narrow.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(app.compact, "40 cols is compact");
+        assert!(app.active_frame.compact, "40 cols is compact");
         assert!(
-            app.switcher_button_rect.is_some(),
+            app.active_frame.switcher_button_rect.is_some(),
             "the ≡ switcher button is shown"
         );
 
@@ -745,18 +751,27 @@ mod tests {
         // A 70-col terminal is not mobile at the default (64)…
         let mut term = Terminal::new(TestBackend::new(70, 24)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(!app.compact, "70 cols is above the default threshold");
+        assert!(
+            !app.active_frame.compact,
+            "70 cols is above the default threshold"
+        );
 
         // …but is once the threshold is raised past it.
         app.config.layout.mobile_width = 70;
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(app.compact, "the configured threshold is inclusive");
+        assert!(
+            app.active_frame.compact,
+            "the configured threshold is inclusive"
+        );
 
         // `0` disables compact mode, even on a phone-narrow terminal.
         app.config.layout.mobile_width = 0;
         let mut narrow = Terminal::new(TestBackend::new(30, 60)).unwrap();
         narrow.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(!app.compact, "mobile_width 0 disables mobile mode");
+        assert!(
+            !app.active_frame.compact,
+            "mobile_width 0 disables mobile mode"
+        );
     }
 
     /// Compact mode drops the bottom status bar to reclaim its row for content
@@ -772,14 +787,14 @@ mod tests {
         // Same terminal height, different widths — only the status row differs.
         let mut wide = Terminal::new(TestBackend::new(100, 40)).unwrap();
         wide.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(!app.compact);
-        let wide_content_h = app.pane_content_rects[0].1.height;
+        assert!(!app.active_frame.compact);
+        let wide_content_h = app.active_frame.pane_content_rects[0].1.height;
 
         let mut narrow = Terminal::new(TestBackend::new(40, 40)).unwrap();
         narrow.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(app.compact);
+        assert!(app.active_frame.compact);
         assert_eq!(
-            app.pane_content_rects[0].1.height,
+            app.active_frame.pane_content_rects[0].1.height,
             wide_content_h + 1,
             "mobile removes the duplicate lone-pane header from terminal content"
         );
@@ -862,7 +877,7 @@ mod tests {
             app.switcher,
             "unused mobile space does not dismiss navigation"
         );
-        let close = app.switcher_close_rect.unwrap();
+        let close = app.active_frame.switcher_close_rect.unwrap();
         app.switcher_click(close.x, close.y + 1);
         assert!(
             !app.switcher,
@@ -876,7 +891,7 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(64, 35, tx).unwrap();
         app.server_mode = true;
-        app.compact = true;
+        app.active_frame.compact = true;
         let actions: Vec<_> = app
             .switcher_rows()
             .into_iter()
@@ -901,7 +916,7 @@ mod tests {
         let _env = crate::persist::test_env("switcher-machines");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(60, 24, tx).unwrap();
-        app.compact = true;
+        app.active_frame.compact = true;
         app.client_machine_capable = true;
         assert_eq!(app.client_shell_dock_rows, 0);
         let target = app
@@ -934,7 +949,7 @@ mod tests {
             }
         )));
 
-        app.client_shell_dock_rect = Some(ratatui::layout::Rect::new(0, 1, 20, 4));
+        app.active_frame.client_shell_dock_rect = Some(ratatui::layout::Rect::new(0, 1, 20, 4));
         assert!(app.switcher_rows().into_iter().any(|row| matches!(
             row,
             SwitcherRow::Action {

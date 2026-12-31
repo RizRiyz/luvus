@@ -176,10 +176,13 @@ fn overflow_height(rows: usize, area_height: u16, region: BarRegion) -> u16 {
     }
 }
 
-pub fn draw_overflow(f: &mut RenderTarget, area: Rect, state: &mut BarState, t: &Theme) {
-    let Some(open) = state.overflow.as_ref() else {
-        return;
-    };
+pub fn draw_overflow(
+    f: &mut RenderTarget,
+    area: Rect,
+    state: &BarState,
+    t: &Theme,
+) -> Option<Rect> {
+    let open = state.overflow.as_ref()?;
     let region = open.region;
     let keys = open.keys.clone();
     let rows: Vec<String> = keys.iter().map(|key| state.title(key)).collect();
@@ -239,9 +242,7 @@ pub fn draw_overflow(f: &mut RenderTarget, area: Rect, state: &mut BarState, t: 
         Paragraph::new(Span::styled(" esc close", Style::new().fg(t.overlay0))),
         Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
     );
-    if let Some(open) = state.overflow.as_mut() {
-        open.rect = modal;
-    }
+    Some(modal)
 }
 
 #[cfg(test)]

@@ -272,6 +272,11 @@ impl App {
     /// replaced by any `ui.dock.push` while the menu sits open. A row with no
     /// declared menu opens nothing, so a right-click there falls through as a
     /// plain miss rather than showing an empty popup.
+    pub(crate) fn close_dock_menu(&mut self) {
+        self.dock_menu = None;
+        self.active_frame.clear_dock_menu();
+    }
+
     pub fn open_dock_menu(&mut self, dock_id: &str, row_i: usize, col: u16, row: u16) {
         let Some(r) = self
             .module_docks
@@ -283,6 +288,7 @@ impl App {
         if r.menu.is_empty() {
             return;
         }
+        self.active_frame.clear_dock_menu();
         self.dock_menu = Some(crate::app::DockMenu {
             dock_id: dock_id.to_string(),
             row_index: row_i,
@@ -291,17 +297,19 @@ impl App {
             row_text: r.text.clone(),
             row_value: r.value.clone(),
             owner: self.module_owning_dock(dock_id),
-            rects: Vec::new(),
         });
     }
 
     /// Route a click at `(col,row)` to a dock-menu item, or dismiss the menu.
     pub fn dock_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.dock_menu.as_ref().and_then(|m| {
-            m.rects
-                .iter()
-                .position(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-        });
+        if self.dock_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .dock_menu_rects
+            .iter()
+            .position(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom());
         match hit {
             // A divider is inert: keep the menu open rather than closing on a
             // click that meant nothing.
@@ -309,9 +317,10 @@ impl App {
                 if self
                     .dock_menu
                     .as_ref()
-                    .is_some_and(|m| m.items[i].is_divider()) => {}
+                    .and_then(|m| m.items.get(i))
+                    .is_some_and(|item| item.is_divider()) => {}
             Some(i) => self.dock_menu_action(i),
-            None => self.dock_menu = None,
+            None => self.close_dock_menu(),
         }
     }
 
@@ -326,6 +335,7 @@ impl App {
         let Some(menu) = self.dock_menu.take() else {
             return;
         };
+        self.active_frame.clear_dock_menu();
         let Some(item) = menu.items.get(i).filter(|it| !it.is_divider()) else {
             return;
         };
@@ -1491,7 +1501,11 @@ command = ["sh", "-c", "sleep 5"]
         ))); // Modules (Theme/Layout/Notify/Keys/Modules)
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
-        assert_eq!(app.settings_ctl_rects.len(), 2, "one row per module");
+        assert_eq!(
+            app.active_frame.settings_ctl_rects.len(),
+            2,
+            "one row per module"
+        );
         let text: String = term
             .backend()
             .buffer()
@@ -1504,6 +1518,7 @@ command = ["sh", "-c", "sleep 5"]
         // Clicking a module row toggles its enabled flag (and persists).
         let before = app.modules.find("you.alpha").unwrap().enabled;
         let row = app
+            .active_frame
             .settings_ctl_rects
             .iter()
             .find(|(i, _)| *i == 0)
@@ -1629,7 +1644,7 @@ command = ["true"]
                 "an action with no contexts stays out of the menu"
             );
             // Every row got a clickable rect, module rows included.
-            let rects = app.pane_menu.as_ref().unwrap().items.len();
+            let rects = app.active_frame.pane_menu_items.len();
             assert_eq!(rects, app.pane_menu_items().len());
         }
 
@@ -2004,7 +2019,7 @@ secret = true
         assert!(text.contains("Mode"));
         // 1 module row + 3 settings rows.
         assert_eq!(app.module_rows().len(), 4);
-        assert_eq!(app.settings_ctl_rects.len(), 4);
+        assert_eq!(app.active_frame.settings_ctl_rects.len(), 4);
 
         // Row 2 is the enum: `›` steps it to the next option.
         assert_eq!(

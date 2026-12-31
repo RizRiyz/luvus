@@ -365,10 +365,8 @@ fn ws_quick_actions_submenu_hover_click_and_keyboard() {
     app.hover = None;
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let parent = app
-        .ws_menu
-        .as_ref()
-        .unwrap()
-        .items
+        .active_frame
+        .ws_menu_items
         .iter()
         .find(|(it, _)| *it == WsMenuItem::QuickActions)
         .map(|(_, rect)| *rect)
@@ -379,7 +377,7 @@ fn ws_quick_actions_submenu_hover_click_and_keyboard() {
         app.ws_menu.as_ref().unwrap().quick_open,
         "submenu opened on hover"
     );
-    let quick_rects = app.ws_menu.as_ref().unwrap().quick_rects.clone();
+    let quick_rects = app.active_frame.ws_menu_quick_rects.clone();
     assert_eq!(
         quick_rects.iter().map(|(it, _)| *it).collect::<Vec<_>>(),
         vec![WsMenuItem::CopyPath, WsMenuItem::CopyBranch],
@@ -452,11 +450,9 @@ fn open_workspace_menu_reuses_snapshotted_repo_capability() {
         workspace_id: app.workspaces[0].id.clone(),
         is_repo: true,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         module_actions: Vec::new(),
         quick_open: false,
-        quick_rects: Vec::new(),
         quick_selected: None,
     });
 
@@ -594,6 +590,66 @@ fn workspace_menu_dismisses_when_its_target_was_closed() {
     assert!(app.ws_rename.is_none());
 }
 
+#[test]
+fn retargeting_workspace_menu_before_repaint_does_not_execute_stale_hitbox() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.workspaces.push(Workspace {
+        id: "ws-second".into(),
+        name: "second".into(),
+        cwd: std::env::temp_dir(),
+        branch: None,
+        git_ahead_behind: None,
+        worktree: None,
+        tabs: vec![Tab::panes(TileLayout::new(PaneId::alloc()))],
+        active_tab: 0,
+        pinned: false,
+    });
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+    // First verify the Quick Actions submenu hitbox does not survive retargeting.
+    app.open_ws_menu(0, 6, 6);
+    app.ws_menu.as_mut().unwrap().quick_open = true;
+    term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    let copy_path_rect = app
+        .active_frame
+        .ws_menu_quick_rects
+        .iter()
+        .find_map(|(item, rect)| (*item == WsMenuItem::CopyPath).then_some(*rect))
+        .expect("CopyPath submenu hitbox rendered");
+
+    app.open_ws_menu(1, 6, 10);
+    assert!(app.active_frame.ws_menu_items.is_empty());
+    assert!(app.active_frame.ws_menu_quick_rects.is_empty());
+    app.ws_menu_click(copy_path_rect.x, copy_path_rect.y);
+    assert!(
+        app.pending_clipboard.is_none(),
+        "stale Quick Actions hitbox must not copy the new workspace's path"
+    );
+    assert!(app.ws_menu.is_none());
+
+    // Next verify a main-menu hitbox does not survive retargeting before repaint.
+    app.open_ws_menu(0, 6, 6);
+    term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    let rename_rect = app
+        .active_frame
+        .ws_menu_items
+        .iter()
+        .find_map(|(item, rect)| (*item == WsMenuItem::Rename).then_some(*rect))
+        .expect("Rename hitbox rendered");
+
+    app.open_ws_menu(1, 6, 10);
+    app.ws_menu_click(rename_rect.x, rename_rect.y);
+    assert!(
+        app.ws_rename.is_none(),
+        "stale Rename hitbox must not open rename on the newly targeted workspace"
+    );
+    assert!(app.ws_menu.is_none());
+}
+
 /// A node that can't be opened must say so. `create_workspace_at` used to
 /// swallow a failed shell spawn: it returned normally, `active_ws` still
 /// pointed at the previously focused node, and the user was left looking at
@@ -720,6 +776,7 @@ fn workspace_without_tabs_cannot_be_selected() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let row = app
+        .active_frame
         .ws_rects
         .iter()
         .find(|(index, _)| *index == empty)
@@ -810,25 +867,30 @@ fn stale_files_rects_do_not_swallow_workspace_clicks() {
     // Simulate stale FILES geometry left from a frame where the dock *was*
     // drawn (the FILES dock is not in the default sidebars, so it won't draw
     // now). Cover the whole screen so it would otherwise eat every click.
-    app.file_tree_rects = vec![(0, Rect::new(0, 0, 120, 40))];
-    app.files_area = Rect::new(0, 0, 120, 40);
+    app.active_frame.file_tree_rects = vec![(0, Rect::new(0, 0, 120, 40))];
+    app.active_frame.files_area = Rect::new(0, 0, 120, 40);
 
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
     // The fix zeroes the FILES geometry because the dock wasn't drawn.
     assert!(
-        app.file_tree_rects.is_empty(),
+        app.active_frame.file_tree_rects.is_empty(),
         "stale FILES row rects were cleared"
     );
-    assert_eq!(app.files_area, Rect::ZERO, "stale FILES area was cleared");
+    assert_eq!(
+        app.active_frame.files_area,
+        Rect::ZERO,
+        "stale FILES area was cleared"
+    );
 
     // So clicking a WORKSPACES row now switches to it instead of opening a file.
     assert!(
-        !app.ws_rects.is_empty(),
+        !app.active_frame.ws_rects.is_empty(),
         "the WORKSPACES dock drew its rows"
     );
     let (target, rect) = app
+        .active_frame
         .ws_rects
         .iter()
         .find(|(i, _)| *i != app.active_ws)
@@ -865,6 +927,7 @@ fn clicking_workspace_branch_text_focuses_workspace_without_opening_git() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let row = app
+        .active_frame
         .ws_rects
         .iter()
         .find(|(index, _)| *index == 0)

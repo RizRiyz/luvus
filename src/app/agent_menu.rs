@@ -17,7 +17,6 @@ pub enum AgentTarget {
 pub struct AgentMenu {
     pub target: AgentTarget,
     pub anchor: (u16, u16),
-    pub items: Vec<(AgentMenuItem, Rect)>,
     /// Keyboard-selected rendered item. Mouse-opened menus start without one.
     pub selected: Option<usize>,
     /// Module actions offered here, snapshotted when the menu opened (docs/13 §3.8).
@@ -106,6 +105,11 @@ impl App {
         self.session_dirty = true;
     }
 
+    pub(crate) fn close_agent_menu(&mut self) {
+        self.agent_menu = None;
+        self.active_frame.clear_agent_menu();
+    }
+
     /// Open the AGENTS-list context menu for `target`, anchored at the click.
     pub fn open_agent_menu(&mut self, target: AgentTarget, col: u16, row: u16) {
         // Only a live agent has a pane for an action to act on.
@@ -113,10 +117,10 @@ impl App {
             AgentTarget::Live(_) => self.module_menu_actions("agent"),
             AgentTarget::Session(_) | AgentTarget::Automation(_) => Vec::new(),
         };
+        self.active_frame.clear_agent_menu();
         self.agent_menu = Some(AgentMenu {
             target,
             anchor: (col, row),
-            items: Vec::new(),
             selected: None,
             module_actions,
         });
@@ -124,16 +128,19 @@ impl App {
 
     /// A click inside the open AGENTS menu: run the hit item, else dismiss.
     pub fn agent_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.agent_menu.as_ref().and_then(|m| {
-            m.items
-                .iter()
-                .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-                .map(|(it, _)| *it)
-        });
+        if self.agent_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .agent_menu_items
+            .iter()
+            .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            .map(|(it, _)| *it);
         match hit {
             Some(AgentMenuItem::Divider) => {} // non-interactive; keep the menu open
             Some(it) => self.agent_menu_action(it),
-            None => self.agent_menu = None, // click outside dismisses
+            None => self.close_agent_menu(), // click outside dismisses
         }
     }
 
@@ -148,7 +155,7 @@ impl App {
         else {
             return;
         };
-        self.agent_menu = None;
+        self.close_agent_menu();
         match (item, target) {
             (AgentMenuItem::ToggleWorkspaceScope, _) => {
                 self.set_agents_scope(!self.agents_this_workspace);
@@ -219,7 +226,7 @@ impl App {
             .filter_map(|(index, item)| (*item != AgentMenuItem::Divider).then_some(index))
             .collect();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.agent_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_agent_menu(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
                 if selectable.is_empty() {
                     return;

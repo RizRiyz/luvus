@@ -329,24 +329,33 @@ impl App {
 
     /// The row Enter and the action menu act on, for the highlight. A selected
     /// file that disappeared leaves no highlighted replacement.
-    pub(crate) fn selected_file_row(&mut self) -> Option<usize> {
+    pub(crate) fn selected_file_row_for(
+        &self,
+        rows: &[crate::files::VisibleRow],
+        cursor: usize,
+    ) -> Option<usize> {
         if !self.files_focused {
             return None;
         }
-        let cursor = self.file_tree.cursor;
         let selected = match &self.file_tree.filter {
             Some(filter) if filter.activation_blocked => return None,
-            Some(filter) => filter.selected_path.clone(),
-            None => self.file_located.clone(),
+            Some(filter) => filter.selected_path.as_deref(),
+            None => self.file_located.as_deref(),
         };
         let Some(selected) = selected else {
             return Some(cursor);
         };
-        self.file_tree
-            .visible_rows()
-            .get(cursor)
+        rows.get(cursor)
             .is_some_and(|row| row.path == selected)
             .then_some(cursor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_file_row(&mut self) -> Option<usize> {
+        let cursor = self.file_tree.cursor;
+        let _ = self.file_tree.visible_rows();
+        let rows = self.file_tree.visible_rows_ro();
+        self.selected_file_row_for(&rows, cursor)
     }
 
     /// Keep the selection on a file the user renamed or deleted here. A file
@@ -611,6 +620,11 @@ impl App {
 
     // ── FILES-dock right-click CRUD (docs/38 FILE-6) ─────────────────────────
 
+    pub(crate) fn close_file_menu(&mut self) {
+        self.file_menu = None;
+        self.active_frame.clear_file_menu();
+    }
+
     /// Open the file context menu for visible row `index`, anchored at the cursor.
     pub fn open_file_menu(&mut self, index: usize, col: u16, row: u16) {
         if let Some(r) = self.file_tree.visible_rows().get(index).cloned() {
@@ -622,11 +636,11 @@ impl App {
             } else {
                 self.editors.clone()
             };
+            self.active_frame.clear_file_menu();
             self.file_menu = Some(FileMenu {
                 path: r.path,
                 is_dir: r.is_dir,
                 anchor: (col, row),
-                items: Vec::new(),
                 selected: None,
                 editors,
             });
@@ -639,7 +653,6 @@ impl App {
             path,
             is_dir: false,
             anchor,
-            items: Vec::new(),
             selected: None,
             editors: self.editors.clone(),
         };
@@ -647,6 +660,7 @@ impl App {
             .build_items()
             .iter()
             .position(|item| *item != FileMenuItem::Divider);
+        self.active_frame.clear_file_menu();
         self.file_menu = Some(menu);
     }
 
@@ -655,11 +669,15 @@ impl App {
         self.clamp_file_cursor();
         let index = self.file_tree.cursor;
         let anchor = self
+            .active_frame
             .file_tree_rects
             .iter()
             .find(|(row, _)| *row == index)
             .map(|(_, rect)| (rect.right().saturating_sub(1), rect.y))
-            .unwrap_or((self.files_area.x, self.files_area.y.saturating_add(1)));
+            .unwrap_or((
+                self.active_frame.files_area.x,
+                self.active_frame.files_area.y.saturating_add(1),
+            ));
         self.open_file_menu(index, anchor.0, anchor.1);
         if let Some(menu) = self.file_menu.as_mut() {
             menu.selected = menu
@@ -682,7 +700,8 @@ impl App {
             0
         };
         let search_rows = u16::from(self.file_search.editing() || self.file_search.active());
-        self.files_area
+        self.active_frame
+            .files_area
             .height
             .saturating_sub(crate::ui::DOCK_HEADER_ROWS.saturating_add(filter_rows + search_rows))
             .max(1) as usize
@@ -822,7 +841,7 @@ impl App {
     }
 
     pub(crate) fn file_hit_is_current(&mut self, index: usize) -> bool {
-        let Some(path) = self.file_hit_paths.get(&index) else {
+        let Some(path) = self.active_frame.file_hit_paths.get(&index) else {
             return false;
         };
         self.file_tree
@@ -1116,12 +1135,15 @@ impl App {
 
     /// A click inside the open file menu: run the hit item, else dismiss.
     pub fn file_menu_click(&mut self, col: u16, row: u16) {
-        let hit = self.file_menu.as_ref().and_then(|m| {
-            m.items
-                .iter()
-                .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
-                .map(|(it, _)| *it)
-        });
+        if self.file_menu.is_none() {
+            return;
+        }
+        let hit = self
+            .active_frame
+            .file_menu_items
+            .iter()
+            .find(|(_, r)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            .map(|(it, _)| *it);
         match hit {
             Some(FileMenuItem::Divider) => {}
             Some(it) => self.file_menu_action(it),
@@ -1130,7 +1152,7 @@ impl App {
     }
 
     fn cancel_file_menu(&mut self) {
-        self.file_menu = None;
+        self.close_file_menu();
         if let Some(search) = self.search.as_mut() {
             search.file_action = None;
         } else {
@@ -1164,6 +1186,7 @@ impl App {
         let Some(menu) = self.file_menu.take() else {
             return;
         };
+        self.active_frame.clear_file_menu();
         if self.search.is_some() && !self.finish_search_file_action(&menu.path) {
             return;
         }
@@ -1691,6 +1714,7 @@ impl App {
     pub fn handle_file_key(&mut self, id: PaneId, key: KeyEvent) -> bool {
         // Rows visible in the view = its pane content height minus the footer.
         let rect = self
+            .active_frame
             .pane_content_rects
             .iter()
             .find(|(pid, _)| *pid == id)

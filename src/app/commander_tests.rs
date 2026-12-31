@@ -249,8 +249,8 @@ fn module_picker_cycles_and_accepts_one_separator_without_running() {
 
     app.commander.as_mut().unwrap().clear_all();
     app.commander.as_mut().unwrap().insert("$");
-    app.commander_area = Some(Rect::new(3, 20, 74, 4));
-    app.last_pane_area = Rect::new(3, 11, 74, 9);
+    app.active_frame.commander_area = Some(Rect::new(3, 20, 74, 4));
+    app.active_frame.pane_area = Rect::new(3, 11, 74, 9);
     let (popup, _, _) = app.commander_module_popup().unwrap();
     let mouse = |kind, row| {
         AppEvent::Mouse(MouseEvent {
@@ -1527,8 +1527,8 @@ fn slash_picker_mouse_wheel_and_row_click_stay_out_of_underlying_panes() {
     app.open_commander();
     app.commander_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     app.commander_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-    app.commander_area = Some(Rect::new(3, 20, 74, 4));
-    app.last_pane_area = Rect::new(3, 11, 74, 9);
+    app.active_frame.commander_area = Some(Rect::new(3, 20, 74, 4));
+    app.active_frame.pane_area = Rect::new(3, 11, 74, 9);
     let (popup, _, _) = app.commander_slash_popup().unwrap();
     let mouse = |kind, row| {
         crate::event::AppEvent::Mouse(MouseEvent {
@@ -2417,7 +2417,7 @@ fn help_overlay_owns_keys_mouse_and_paste_above_the_composer() {
     let (tx, _) = std::sync::mpsc::channel();
     let mut app = App::new(80, 24, tx).unwrap();
     app.open_commander();
-    app.commander_area = Some(Rect::new(0, 20, 80, 4));
+    app.active_frame.commander_area = Some(Rect::new(0, 20, 80, 4));
     let draft = app.commander.as_ref().unwrap().draft.clone();
     app.help_open = true;
     assert!(app.handle_event(AppEvent::Paste("hidden input".into())));
@@ -2610,7 +2610,7 @@ fn clicking_the_strip_restores_editing_without_blocking_pane_paste() {
         .unwrap()
         .replace_input_sender_for_test(input_tx);
     app.open_commander();
-    app.commander_area = Some(Rect::new(0, 20, 80, 4));
+    app.active_frame.commander_area = Some(Rect::new(0, 20, 80, 4));
     let draft = app.commander.as_ref().unwrap().draft.clone();
 
     app.handle_event(AppEvent::Key(KeyEvent::new(
@@ -2657,7 +2657,7 @@ fn clicking_the_strip_in_prefix_mode_resumes_editing() {
     app.new_tab();
     app.switch_tab(0);
     app.open_commander();
-    app.commander_area = Some(Rect::new(0, 20, 80, 4));
+    app.active_frame.commander_area = Some(Rect::new(0, 20, 80, 4));
     let draft = app.commander.as_ref().unwrap().draft.clone();
 
     app.handle_event(AppEvent::Key(app.prefix.key_event()));
@@ -2693,8 +2693,8 @@ fn clicking_another_tab_works_while_the_strip_stays_open() {
     app.switch_tab(0);
     app.open_commander();
     let draft = app.commander.as_ref().unwrap().draft.clone();
-    app.commander_area = Some(Rect::new(0, 20, 80, 4));
-    app.tab_rects = vec![(1, Rect::new(40, 3, 10, 1))];
+    app.active_frame.commander_area = Some(Rect::new(0, 20, 80, 4));
+    app.active_frame.tab_rects = vec![(1, Rect::new(40, 3, 10, 1))];
 
     app.handle_event(AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),

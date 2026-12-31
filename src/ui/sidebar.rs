@@ -229,7 +229,9 @@ pub(super) fn draw_sidebar(
     f: &mut RenderTarget,
     side: Side,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
     t: &Theme,
 ) -> SidebarHits {
     f.render_widget(Block::new().style(Style::new().bg(t.base)), area);
@@ -262,8 +264,8 @@ pub(super) fn draw_sidebar(
     // Chrome (brand + Menu on the left; a lone collapse chevron on the right),
     // then the dock body below it.
     match side {
-        Side::Left => draw_left_chrome(f, area, app, t),
-        Side::Right => draw_right_chrome(f, area, app, t),
+        Side::Left => draw_left_chrome(f, area, app, geom, t),
+        Side::Right => draw_right_chrome(f, area, app, geom, t),
     }
 
     // The dock stack fills the sidebar below the chrome (a single top row + one
@@ -285,10 +287,10 @@ pub(super) fn draw_sidebar(
     let (slots, dividers) = dock_slots(body, &app.sidebars.get(side).dock_weights());
     // Publish the rules so a press can grab one. Recomputed every frame, so a
     // sidebar that stops being drawn leaves no stale drag target behind.
-    app.dock_dividers.retain(|(s, _, _)| *s != side);
+    geom.dock_dividers.retain(|(s, _, _)| *s != side);
     for (i, &dy) in dividers.iter().enumerate() {
         draw_dock_divider(f, body, dy, t);
-        app.dock_dividers.push((side, i, dy));
+        geom.dock_dividers.push((side, i, dy));
     }
 
     let mut ws_rects = Vec::new();
@@ -299,18 +301,18 @@ pub(super) fn draw_sidebar(
     for (kind, slot) in docks.iter().zip(slots) {
         match kind {
             DockKind::Workspaces => {
-                let (w, n) = draw_workspaces_dock(f, slot, app, t);
+                let (w, n) = draw_workspaces_dock(f, slot, app, geom, feedback, t);
                 ws_rects = w;
                 new_ws_rect = n;
             }
             DockKind::Agents => {
-                let (a, scheduled, s) = draw_agents_dock(f, slot, app, t);
+                let (a, scheduled, s) = draw_agents_dock(f, slot, app, geom, feedback, t);
                 agent_rects = a;
                 automation_rects = scheduled;
                 session_rects = s;
             }
-            DockKind::Files => super::files::draw_files_dock(f, slot, app, t),
-            DockKind::Module(id) => draw_module_dock(f, slot, id, app, t),
+            DockKind::Files => super::files::draw_files_dock(f, slot, app, geom, feedback, t),
+            DockKind::Module(id) => draw_module_dock(f, slot, id, app, geom, t),
         }
     }
 
@@ -327,7 +329,13 @@ pub(super) fn draw_sidebar(
 /// tab bar): the `«` collapse chevron at the left edge, then the active named
 /// session, then the Menu pill at the right. Sets the session, Settings/Menu,
 /// and sidebar-toggle hit geometry.
-fn draw_left_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+fn draw_left_chrome(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    t: &Theme,
+) {
     let cat = app.catalog;
     let hover = app.hover;
     let over = |rc: Rect| {
@@ -339,7 +347,7 @@ fn draw_left_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     // hidden, so toggling it never makes the control jump. Click it (or ⌃Space b)
     // to hide the sidebar; the `»` brings it back.
     let toggle = Rect::new(area.x, area.y, 3.min(area.width), 1);
-    app.sidebar_toggle_rect = Some(toggle);
+    geom.sidebar_toggle_rect = Some(toggle);
     let chev_style = if over(toggle) {
         Style::new().fg(t.crust).bg(t.accent).bold()
     } else {
@@ -359,7 +367,7 @@ fn draw_left_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     // quiet cells separate it from the collapse chevron so the controls do not
     // read as one combined button.
     let session_x = toggle.right().saturating_add(2).min(menu.x);
-    draw_named_session_button(f, area.y, session_x, menu.x, app, t);
+    draw_named_session_button(f, area.y, session_x, menu.x, app, geom, t);
 
     // Menu drawn after the wordmark so the pill always sits on top.
     let (fg, bg) = if over(menu) {
@@ -371,12 +379,18 @@ fn draw_left_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
         Paragraph::new(Span::styled(menu_label, Style::new().fg(fg).bg(bg).bold())),
         menu,
     );
-    app.settings_icon_rect = Some(menu);
+    geom.settings_icon_rect = Some(menu);
 }
 
 /// The right sidebar's chrome: just a `»` collapse chevron at its top-right (no
 /// brand or Menu — those live on the left). Sets `right_sidebar_toggle_rect`.
-fn draw_right_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
+fn draw_right_chrome(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    t: &Theme,
+) {
     let hover = app.hover;
     let over = |rc: Rect| {
         hover.is_some_and(|(c, r)| c >= rc.x && c < rc.right() && r >= rc.y && r < rc.bottom())
@@ -385,7 +399,7 @@ fn draw_right_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme)
     // right edge — the row + column the tab-bar's `«` reopen uses when the right
     // sidebar is hidden, so toggling never makes the control jump.
     let toggle = Rect::new(area.right().saturating_sub(3), area.y, 3.min(area.width), 1);
-    app.right_sidebar_toggle_rect = Some(toggle);
+    geom.right_sidebar_toggle_rect = Some(toggle);
     let style = if over(toggle) {
         Style::new().fg(t.crust).bg(t.accent).bold()
     } else {
@@ -397,7 +411,7 @@ fn draw_right_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme)
     // active session here so neither control is stranded (docs/29). Menu remains
     // at the sidebar's left edge and the session follows it toward the `»`
     // collapse control.
-    if app.settings_icon_rect.is_none() {
+    if geom.settings_icon_rect.is_none() {
         let label = format!(" {} ", app.catalog.menu);
         let w = crate::ui::display_width(&label) as u16;
         let chrome_left = area.x.saturating_add(2);
@@ -412,8 +426,16 @@ fn draw_right_chrome(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme)
                 Paragraph::new(Span::styled(label, Style::new().fg(fg).bg(bg).bold())),
                 menu,
             );
-            app.settings_icon_rect = Some(menu);
-            draw_named_session_button(f, area.y, menu.right().saturating_add(1), toggle.x, app, t);
+            geom.settings_icon_rect = Some(menu);
+            draw_named_session_button(
+                f,
+                area.y,
+                menu.right().saturating_add(1),
+                toggle.x,
+                app,
+                geom,
+                t,
+            );
         }
     }
 }
@@ -427,17 +449,18 @@ fn draw_named_session_button(
     y: u16,
     x: u16,
     right: u16,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
     t: &Theme,
 ) {
     let available = right.saturating_sub(x);
     let slot = Rect::new(x, y, available, 1);
-    app.named_session_slot_rect = (app.server_mode && slot.width > 0).then_some(slot);
+    geom.named_session_slot_rect = (app.server_mode && slot.width > 0).then_some(slot);
     if app.client_shell_owns_session_chrome {
         // The machine-aware client owns this complete interval. A remote
         // endpoint must contribute neither session pixels nor a live hit
         // target, regardless of the length of its backing session name.
-        app.named_session_button_rect = None;
+        geom.named_session_button_rect = None;
         return;
     }
     let name = crate::ui::truncate(
@@ -449,7 +472,7 @@ fn draw_named_session_button(
     let label = format!(" {name} ");
     let width = (crate::ui::display_width(&label) as u16).min(available);
     let rect = Rect::new(x, y, width, 1);
-    app.named_session_button_rect = (app.server_mode && rect.width > 0).then_some(rect);
+    geom.named_session_button_rect = (app.server_mode && rect.width > 0).then_some(rect);
     let hovered = app.hover.is_some_and(|(column, row)| {
         column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom()
     });
@@ -467,7 +490,9 @@ fn draw_named_session_button(
 fn draw_workspaces_dock(
     f: &mut RenderTarget,
     area: Rect,
-    app: &mut App,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
     t: &Theme,
 ) -> WorkspaceHits {
     let cat = app.catalog;
@@ -487,11 +512,11 @@ fn draw_workspaces_dock(
     // owner-local workspaces and remote machines while endpoint content swaps
     // underneath it. This also gives popup/modal occlusion a clean baseline.
     if app.client_machine_capable {
-        app.client_shell_dock_rect = Some(area);
+        geom.client_shell_dock_rect = Some(area);
         if app.client_shell_owns_workspaces {
             // Preserve native keyboard paging and menu anchoring even though
             // endpoint grouping is painted by the thin client.
-            app.workspaces_area = area;
+            geom.workspaces_area = area;
             return (ws_rects, None);
         }
     }
@@ -510,8 +535,8 @@ fn draw_workspaces_dock(
     } else {
         None
     };
-    app.workspace_clear_rect = None;
-    app.workspace_clear_is_search = false;
+    geom.workspace_clear_rect = None;
+    geom.workspace_clear_is_search = false;
     let shown = visible_dock_query(&app.workspace_search, &app.workspace_query);
     let query_rows = u16::from(shown.is_some() && area.height > DOCK_HEADER_ROWS);
     if area.height > DOCK_HEADER_ROWS {
@@ -521,8 +546,8 @@ fn draw_workspaces_dock(
             } else {
                 String::new()
             };
-            app.workspace_clear_is_search = search;
-            app.workspace_clear_rect = draw_dock_query(
+            geom.workspace_clear_is_search = search;
+            geom.workspace_clear_rect = draw_dock_query(
                 f,
                 area,
                 area.y + DOCK_HEADER_ROWS,
@@ -536,14 +561,16 @@ fn draw_workspaces_dock(
     let nrows = area.height.saturating_sub(DOCK_HEADER_ROWS + query_rows);
     let paths_visible = app.config.layout.workspace_paths;
     let row_stride = dock_row_stride(paths_visible);
-    let order = app.filtered_workspace_rows();
-    app.align_workspace_cursor(&order);
+    let order = app.filtered_workspace_rows_ro();
+    let (workspace_cursor, selection_cleared) = app.resolved_workspace_cursor(&order);
+    feedback.workspace_cursor = workspace_cursor;
+    feedback.workspace_selected_cleared = selection_cleared;
     let ntotal = order.len();
     // A machine-aware display client owns only the endpoint labels. The server
     // still owns the Workspaces layout and appends a bounded client projection
     // to this list, so remote endpoints share its row height and Show Paths
     // behavior without receiving the owner-local machine catalog.
-    let endpoint_count = if app.client_shell_dock_rect.is_none() {
+    let endpoint_count = if geom.client_shell_dock_rect.is_none() {
         usize::from(app.client_shell_dock_rows)
     } else {
         0
@@ -572,23 +599,23 @@ fn draw_workspaces_dock(
     // Auto-reveal the active workspace when it changes (cycle / new / resume), without
     // fighting wheel scrolling (which never changes `active_ws`).
     if keyboard_focused {
-        if app.workspace_cursor < app.workspaces_scroll {
-            app.workspaces_scroll = app.workspace_cursor;
-        } else if ncap > 0 && app.workspace_cursor >= app.workspaces_scroll + ncap {
-            app.workspaces_scroll = app.workspace_cursor + 1 - ncap;
+        if workspace_cursor < feedback.workspaces_scroll {
+            feedback.workspaces_scroll = workspace_cursor;
+        } else if ncap > 0 && workspace_cursor >= feedback.workspaces_scroll + ncap {
+            feedback.workspaces_scroll = workspace_cursor + 1 - ncap;
         }
-    } else if app.active_ws != app.last_active_ws_shown {
+    } else if app.active_ws != feedback.last_active_ws_shown {
         if let Some(active_pos) = active_pos {
-            if active_pos < app.workspaces_scroll {
-                app.workspaces_scroll = active_pos;
-            } else if ncap > 0 && active_pos >= app.workspaces_scroll + ncap {
-                app.workspaces_scroll = active_pos + 1 - ncap;
+            if active_pos < feedback.workspaces_scroll {
+                feedback.workspaces_scroll = active_pos;
+            } else if ncap > 0 && active_pos >= feedback.workspaces_scroll + ncap {
+                feedback.workspaces_scroll = active_pos + 1 - ncap;
             }
         }
-        app.last_active_ws_shown = app.active_ws;
+        feedback.last_active_ws_shown = app.active_ws;
     }
-    app.workspaces_scroll = app.workspaces_scroll.min(ntotal.saturating_sub(ncap));
-    let nscroll = app.workspaces_scroll;
+    feedback.workspaces_scroll = feedback.workspaces_scroll.min(ntotal.saturating_sub(ncap));
+    let nscroll = feedback.workspaces_scroll;
     let visible = order
         .into_iter()
         .skip(nscroll)
@@ -597,15 +624,16 @@ fn draw_workspaces_dock(
     let workspace_rows = u16::try_from(visible.len())
         .unwrap_or(u16::MAX)
         .saturating_mul(row_stride);
-    app.workspaces_area = Rect::new(area.x, workspace_top, area.width, workspace_rows);
+    geom.workspaces_area = Rect::new(area.x, workspace_top, area.width, workspace_rows);
     let no_matches = visible.is_empty();
     for (vi, (i, is_member)) in visible.into_iter().enumerate() {
         let y = workspace_top + vi as u16 * row_stride;
         let active = i == app.active_ws;
         let selected = keyboard_focused
-            && nscroll + vi == app.workspace_cursor
+            && nscroll + vi == workspace_cursor
+            && !selection_cleared
             && app.workspace_row_selected(i);
-        app.workspace_hit_ids
+        geom.workspace_hit_ids
             .insert(i, app.workspaces[i].id.clone());
         ws_rects.push((i, Rect::new(area.x, y, area.width, row_stride)));
         let st = rollup(app, i);
@@ -654,7 +682,7 @@ fn draw_workspaces_dock(
         t,
     );
     if endpoint_capacity > 0 {
-        app.client_shell_dock_rect = Some(Rect::new(
+        geom.client_shell_dock_rect = Some(Rect::new(
             area.x,
             if endpoint_leading {
                 nlist_top
@@ -671,7 +699,14 @@ fn draw_workspaces_dock(
 /// The AGENTS dock: live agents then the on-disk resumable-session history as
 /// one scrollable list, with an All/Active header filter. `area` is the dock
 /// slot; the header is on `area.y`, the list below it.
-fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) -> AgentHits {
+fn draw_agents_dock(
+    f: &mut RenderTarget,
+    area: Rect,
+    app: &App,
+    geom: &mut FrameGeometry,
+    feedback: &mut ViewportFeedback,
+    t: &Theme,
+) -> AgentHits {
     let cat = app.catalog;
     let cx = area.x + 2;
     let cw = area.width.saturating_sub(3);
@@ -689,7 +724,7 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     line_at(f, aheader, header(cat.agents, t));
     // All/Active filter toggle, right-aligned in the header row. "All" shows the
     // session history too; "Active" shows only live agents.
-    app.agents_filter_rects.clear();
+    geom.agents_filter_rects.clear();
     let active_only = app.agents_active_only;
     if area.width >= 22 {
         let segs = [
@@ -711,12 +746,12 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
                 Style::new().fg(t.overlay1).bg(t.surface1)
             };
             f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
-            app.agents_filter_rects.push((val, rect));
+            geom.agents_filter_rects.push((val, rect));
             x = x.saturating_add(w);
         }
     }
-    app.agent_clear_rect = None;
-    app.agent_clear_is_search = false;
+    geom.agent_clear_rect = None;
+    geom.agent_clear_is_search = false;
     let shown = visible_dock_query(&app.agent_search, &app.agent_query);
     let show_query = shown.is_some() && area.height > DOCK_HEADER_ROWS;
     if show_query {
@@ -726,8 +761,8 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
             } else {
                 String::new()
             };
-            app.agent_clear_is_search = search;
-            app.agent_clear_rect = draw_dock_query(
+            geom.agent_clear_is_search = search;
+            geom.agent_clear_rect = draw_dock_query(
                 f,
                 area,
                 aheader + DOCK_HEADER_ROWS,
@@ -744,7 +779,7 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     let arows = area.bottom().saturating_sub(alist_top);
     let paths_visible = app.config.layout.agent_paths;
     let row_stride = dock_row_stride(paths_visible);
-    app.agents_area = Rect::new(area.x, alist_top, area.width, arows);
+    geom.agents_area = Rect::new(area.x, alist_top, area.width, arows);
 
     let focus = app.layout().focus;
     // Live agents across every workspace/tab (real agents or panes with a session).
@@ -878,11 +913,15 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
         app.resumable.len()
     };
     let mut resumable_filtered = Vec::new();
+    let mut agent_cursor = feedback.agent_cursor;
+    let mut agent_selection_cleared = false;
     if app.agent_query.active() {
         // Paint the keyboard projection, including its order. Elsewhere stays
         // outside the scrolled rows so blocked attention is not filtered away.
-        let projected = app.filtered_agent_targets();
-        app.align_agent_cursor(&projected);
+        let projected = app.filtered_agent_targets_ro();
+        let (aligned, cleared) = app.resolved_agent_cursor(&projected);
+        agent_cursor = aligned;
+        agent_selection_cleared = cleared;
         let mut next_live = Vec::new();
         let mut next_scheduled = Vec::new();
         for target in &projected {
@@ -916,18 +955,20 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     let has_elsewhere = scoped && !blocked_elsewhere.is_empty();
     let keyboard_focused = app.sidebar_focus == Some(SidebarListFocus::Agents);
     let keyboard_total = atotal + usize::from(has_elsewhere);
-    app.agent_cursor = app.agent_cursor.min(keyboard_total.saturating_sub(1));
-    app.agents_elsewhere_rect = None;
+    agent_cursor = agent_cursor.min(keyboard_total.saturating_sub(1));
+    feedback.agent_cursor = agent_cursor;
+    feedback.agent_selected_cleared = agent_selection_cleared;
+    geom.agents_elsewhere_rect = None;
     let acap = list_capacity(arows.saturating_sub(u16::from(has_elsewhere)), row_stride);
-    if keyboard_focused && app.agent_cursor < atotal {
-        if app.agent_cursor < app.agents_scroll {
-            app.agents_scroll = app.agent_cursor;
-        } else if acap > 0 && app.agent_cursor >= app.agents_scroll + acap {
-            app.agents_scroll = app.agent_cursor + 1 - acap;
+    if keyboard_focused && agent_cursor < atotal {
+        if agent_cursor < feedback.agents_scroll {
+            feedback.agents_scroll = agent_cursor;
+        } else if acap > 0 && agent_cursor >= feedback.agents_scroll + acap {
+            feedback.agents_scroll = agent_cursor + 1 - acap;
         }
     }
-    app.agents_scroll = app.agents_scroll.min(atotal.saturating_sub(acap));
-    let ascroll = app.agents_scroll;
+    feedback.agents_scroll = feedback.agents_scroll.min(atotal.saturating_sub(acap));
+    let ascroll = feedback.agents_scroll;
 
     if atotal == 0 {
         line_at(
@@ -947,7 +988,7 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     } else {
         for (vi, k) in (ascroll..atotal).take(acap).enumerate() {
             let y = alist_top + vi as u16 * row_stride;
-            let mut selected = keyboard_focused && app.agent_cursor == k;
+            let mut selected = keyboard_focused && agent_cursor == k && !agent_selection_cleared;
             if let Some((id, wsname)) = live.get(k) {
                 // A live agent: runtime status + which workspace it runs in.
                 let id = *id;
@@ -1085,7 +1126,7 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
                 selected &= app.agent_row_selected(&AgentDockTarget::Session(si));
                 let s = &app.resumable[si];
                 let row = Rect::new(area.x, y, area.width, row_stride);
-                app.session_hit_ids
+                geom.session_hit_ids
                     .insert(si, app.resumable[si].session_id.clone());
                 session_rects.push((si, row));
                 let label = " resume  ";
@@ -1171,10 +1212,11 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
                     ),
                 ]),
             );
-            app.agents_elsewhere_rect =
+            geom.agents_elsewhere_rect =
                 Some((blocked_elsewhere[0], Rect::new(area.x, y, area.width, 1)));
             if keyboard_focused
-                && app.agent_cursor == atotal
+                && agent_cursor == atotal
+                && !agent_selection_cleared
                 && app.agent_row_selected(&AgentDockTarget::Elsewhere(blocked_elsewhere[0]))
             {
                 f.buffer_mut().set_style(
@@ -1190,9 +1232,16 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
 
 /// A module-contributed dock (docs/29, DOCK-4): a header (its cached title) and
 /// one row per pushed item — an optional state dot + text. Rows with an `action`
-/// are recorded in `app.module_dock_rects` so a click can invoke it. `area` is
+/// are recorded in `app.active_frame.module_dock_rects` so a click can invoke it. `area` is
 /// the dock slot; header on `area.y`, rows below (one row each).
-fn draw_module_dock(f: &mut RenderTarget, area: Rect, id: &str, app: &mut App, t: &Theme) {
+fn draw_module_dock(
+    f: &mut RenderTarget,
+    area: Rect,
+    id: &str,
+    app: &App,
+    geom: &mut FrameGeometry,
+    t: &Theme,
+) {
     let cx = area.x + 2;
     let cw = area.width.saturating_sub(3);
     let line_at = |f: &mut RenderTarget, y: u16, line: Line| {
@@ -1269,7 +1318,7 @@ fn draw_module_dock(f: &mut RenderTarget, area: Rect, id: &str, app: &mut App, t
         }
         line_at(f, y, Line::from(spans));
         if row.action.is_some() {
-            app.module_dock_rects
+            geom.module_dock_rects
                 .push((id.to_string(), i, Rect::new(area.x, y, area.width, 1)));
         }
     }
@@ -1460,19 +1509,22 @@ mod tests {
                     app.client_shell_owns_workspaces = client_owned;
                     term.draw(|frame| crate::ui::render(frame, &mut app))
                         .unwrap();
-                    let chrome_y = app.last_main_area.y;
+                    let chrome_y = app.active_frame.main_area.y;
                     let buf = term.backend().buffer();
-                    let mut docks = vec![app.files_area];
+                    let mut docks = vec![app.active_frame.files_area];
                     if left_visible {
                         if client_owned {
-                            assert_eq!(app.client_shell_dock_rect, Some(app.workspaces_area));
-                            docks.push(app.client_shell_dock_rect.unwrap());
+                            assert_eq!(
+                                app.active_frame.client_shell_dock_rect,
+                                Some(app.active_frame.workspaces_area)
+                            );
+                            docks.push(app.active_frame.client_shell_dock_rect.unwrap());
                         } else {
-                            assert_eq!(app.ws_rects[0].1.y, chrome_y + 3);
+                            assert_eq!(app.active_frame.ws_rects[0].1.y, chrome_y + 3);
                             docks.push(Rect::new(
-                                app.workspaces_area.x,
-                                app.new_ws_rect.unwrap().y,
-                                app.workspaces_area.width,
+                                app.active_frame.workspaces_area.x,
+                                app.active_frame.new_ws_rect.unwrap().y,
+                                app.active_frame.workspaces_area.width,
                                 1,
                             ));
                         }
@@ -1489,10 +1541,13 @@ mod tests {
                             "the separator stays blank on either sidebar"
                         );
                     }
-                    assert_eq!(app.files_mode_rects[0].1.y, chrome_y + 2);
-                    assert_eq!(app.file_tree_rects[0].1.y, chrome_y + 3);
-                    assert_eq!(app.settings_icon_rect.unwrap().y, chrome_y);
-                    assert_eq!(app.named_session_button_rect.unwrap().y, chrome_y);
+                    assert_eq!(app.active_frame.files_mode_rects[0].1.y, chrome_y + 2);
+                    assert_eq!(app.active_frame.file_tree_rects[0].1.y, chrome_y + 3);
+                    assert_eq!(app.active_frame.settings_icon_rect.unwrap().y, chrome_y);
+                    assert_eq!(
+                        app.active_frame.named_session_button_rect.unwrap().y,
+                        chrome_y
+                    );
                 }
             }
         }
@@ -1540,7 +1595,7 @@ mod tests {
                 app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Workspaces);
                 app.workspace_cursor = 0;
                 term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-                let row = app.ws_rects[0].1;
+                let row = app.active_frame.ws_rects[0].1;
                 let buffer = term.backend().buffer();
                 assert_eq!(
                     buffer[(row.x, row.y)].bg,
@@ -1555,6 +1610,7 @@ mod tests {
                 app.agent_cursor = 0;
                 term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
                 let row = app
+                    .active_frame
                     .agent_rects
                     .iter()
                     .find(|(id, _)| *id == pane)
@@ -1573,7 +1629,7 @@ mod tests {
                     .expect("live claude name");
                 assert_eq!((name.fg, name.bg), (Color::Indexed(4), Color::Indexed(8)));
                 assert!(name.modifier.contains(Modifier::BOLD));
-                let unselected = app.session_rects[0].1;
+                let unselected = app.active_frame.session_rects[0].1;
                 assert_eq!(buffer[(unselected.x, unselected.y)].bg, Color::Reset);
             }
         }
@@ -1592,7 +1648,7 @@ mod tests {
         for keyboard in [false, true] {
             app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Workspaces);
             term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-            let row = app.ws_rects[0].1;
+            let row = app.active_frame.ws_rects[0].1;
             assert_eq!(
                 term.backend().buffer()[(row.x, row.y)].bg,
                 ratatui::style::Color::Indexed(8)
@@ -1600,6 +1656,7 @@ mod tests {
             app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Agents);
             term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
             let row = app
+                .active_frame
                 .agent_rects
                 .iter()
                 .find(|(id, _)| *id == pane)
@@ -1631,7 +1688,7 @@ mod tests {
         app.focus_workspaces_dock();
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let workspace = app.ws_rects[0].1;
+        let workspace = app.active_frame.ws_rects[0].1;
         assert_eq!(
             term.backend()
                 .buffer()
@@ -1650,7 +1707,7 @@ mod tests {
         app.focus_agents_dock();
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let session = app.session_rects[0].1;
+        let session = app.active_frame.session_rects[0].1;
         assert_eq!(
             term.backend()
                 .buffer()
@@ -1676,15 +1733,15 @@ mod tests {
 
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        assert_eq!(app.ws_rects[0].1.height, 2);
-        assert_eq!(app.session_rects[0].1.height, 2);
+        assert_eq!(app.active_frame.ws_rects[0].1.height, 2);
+        assert_eq!(app.active_frame.session_rects[0].1.height, 2);
 
         app.config.layout.workspace_paths = false;
         app.config.layout.agent_paths = false;
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        assert_eq!(app.ws_rects[0].1.height, 1);
-        assert_eq!(app.session_rects[0].1.height, 1);
+        assert_eq!(app.active_frame.ws_rects[0].1.height, 1);
+        assert_eq!(app.active_frame.session_rects[0].1.height, 1);
     }
 
     #[test]
@@ -1702,7 +1759,7 @@ mod tests {
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
 
-        let workspace = app.ws_rects[0].1;
+        let workspace = app.active_frame.ws_rects[0].1;
         let path_row: String = (workspace.x..workspace.right())
             .map(|column| {
                 term.backend()
@@ -1890,7 +1947,11 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(buffer_contains(&term, "cargo · 40%"));
-        assert!(app.agent_rects.iter().any(|(id, _)| *id == pane));
+        assert!(app
+            .active_frame
+            .agent_rects
+            .iter()
+            .any(|(id, _)| *id == pane));
     }
 
     #[test]
@@ -1904,12 +1965,28 @@ mod tests {
             for dock in 0..4 {
                 let mut buffer = ratatui::buffer::Buffer::empty(area);
                 let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
+                let mut geom = crate::ui::FrameGeometry::default();
+                let mut feedback = crate::ui::frame_geometry::ViewportFeedback::from_app(&app);
                 match dock {
                     0 => {
-                        super::draw_workspaces_dock(&mut target, area, &mut app, &theme);
+                        super::draw_workspaces_dock(
+                            &mut target,
+                            area,
+                            &app,
+                            &mut geom,
+                            &mut feedback,
+                            &theme,
+                        );
                     }
                     1 => {
-                        super::draw_agents_dock(&mut target, area, &mut app, &theme);
+                        super::draw_agents_dock(
+                            &mut target,
+                            area,
+                            &app,
+                            &mut geom,
+                            &mut feedback,
+                            &theme,
+                        );
                     }
                     mode => {
                         app.files_mode = if mode == 2 {
@@ -1917,7 +1994,14 @@ mod tests {
                         } else {
                             crate::diff::FilesMode::Diff
                         };
-                        crate::ui::files::draw_files_dock(&mut target, area, &mut app, &theme);
+                        crate::ui::files::draw_files_dock(
+                            &mut target,
+                            area,
+                            &app,
+                            &mut geom,
+                            &mut feedback,
+                            &theme,
+                        );
                     }
                 }
                 let header: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
@@ -1956,7 +2040,10 @@ mod tests {
             "rows {:?}",
             app.filtered_workspace_rows()
         );
-        let clear = app.workspace_clear_rect.expect("clear control");
+        let clear = app
+            .active_frame
+            .workspace_clear_rect
+            .expect("clear control");
         app.handle_event(crate::event::AppEvent::Mouse(
             ratatui::crossterm::event::MouseEvent {
                 kind: ratatui::crossterm::event::MouseEventKind::Down(
@@ -2054,7 +2141,11 @@ mod tests {
         // snapshot restore, so history never appears to have been lost.
         assert!(!app.agents_active_only);
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert_eq!(app.agents_filter_rects.len(), 2, "All/Active toggle drawn");
+        assert_eq!(
+            app.active_frame.agents_filter_rects.len(),
+            2,
+            "All/Active toggle drawn"
+        );
         assert!(buffer_contains(&term, "Active"), "toggle label present");
         assert!(
             buffer_contains(&term, "resume"),
@@ -2064,6 +2155,7 @@ mod tests {
         // Clicking Active resets the filtered list and persists the choice.
         app.agents_scroll = 7;
         let active = app
+            .active_frame
             .agents_filter_rects
             .iter()
             .find(|(active, _)| *active)
@@ -2097,6 +2189,7 @@ mod tests {
 
         // All follows the same path and restores resumable history.
         let all = app
+            .active_frame
             .agents_filter_rects
             .iter()
             .find(|(active, _)| !*active)
@@ -2189,7 +2282,7 @@ mod tests {
         // All workspaces is the default. Workspace scope is not a third member
         // of the All/Active segmented control and consumes no extra row.
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert_eq!(app.agents_filter_rects.len(), 2);
+        assert_eq!(app.active_frame.agents_filter_rects.len(), 2);
         assert!(!buffer_contains(&term, "Here"));
         for visible in ["claude", "codex", "kimi", "hermes"] {
             assert!(
@@ -2198,7 +2291,7 @@ mod tests {
             );
         }
         assert_eq!(
-            app.automation_rects.len(),
+            app.active_frame.automation_rects.len(),
             2,
             "unscoped dock shows schedules from both workspaces"
         );
@@ -2218,14 +2311,15 @@ mod tests {
         assert!(!buffer_contains(&term, "claude"));
         assert!(!buffer_contains(&term, "hermes"));
         assert_eq!(
-            app.automation_rects
+            app.active_frame
+                .automation_rects
                 .iter()
                 .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>(),
             vec!["a2"],
             "workspace scope also filters scheduled automation rows"
         );
-        assert!(app.agents_elsewhere_rect.is_none());
+        assert!(app.active_frame.agents_elsewhere_rect.is_none());
 
         // Lifecycle remains an independent second axis: Active hides the local
         // resumable row but leaves workspace scope selected.
@@ -2241,7 +2335,10 @@ mod tests {
         app.status.get_mut(&first_pane).unwrap().state = crate::ui::theme::State::Blocked;
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(buffer_contains(&term, "1 blocked in other"));
-        let (target, overflow) = app.agents_elsewhere_rect.expect("attention overflow");
+        let (target, overflow) = app
+            .active_frame
+            .agents_elsewhere_rect
+            .expect("attention overflow");
         assert_eq!(target, first_pane);
         app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2268,7 +2365,8 @@ mod tests {
             "after the nested workspace closes, its cwd belongs to the parent"
         );
         assert_eq!(
-            app.automation_rects
+            app.active_frame
+                .automation_rects
                 .iter()
                 .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>(),
@@ -2589,7 +2687,7 @@ mod dock_tone_tests {
         // the text starts two columns in and the dock keeps a one-column gutter.
         let (_env, mut app, _term) =
             app_with_rows("dock-tone-trunc", vec![row("probe", None, &[])]);
-        let rect = app.module_dock_rects[0].2;
+        let rect = app.active_frame.module_dock_rects[0].2;
         let budget = rect.width as usize - 3;
         assert!(budget > 8, "sidebar wide enough for the cases below");
         let text_x = rect.x + 2;
@@ -2673,7 +2771,7 @@ mod dock_tone_tests {
     #[test]
     fn a_wide_glyph_at_the_edge_ends_the_line_instead_of_being_skipped() {
         let (_env, mut app, _term) = app_with_rows("dock-tone-wide", vec![row("probe", None, &[])]);
-        let rect = app.module_dock_rects[0].2;
+        let rect = app.active_frame.module_dock_rects[0].2;
         let budget = rect.width as usize - 3;
         let text_x = rect.x + 2;
 

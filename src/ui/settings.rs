@@ -71,6 +71,7 @@ pub(super) fn draw_settings(
     f: &mut RenderTarget,
     area: Rect,
     app: &App,
+    compact: bool,
     t: &Theme,
 ) -> SettingsHits {
     dim_backdrop(f, area, t);
@@ -89,7 +90,7 @@ pub(super) fn draw_settings(
         + (SettingsTab::ALL.len().saturating_sub(1) as u16 * 3);
     let w = (tabs_w + 2).max(80).min(area.width);
     let h = area.height.saturating_sub(2).clamp(16, 30).min(area.height);
-    let modal = if app.compact {
+    let modal = if compact {
         super::mobile::sheets::full_screen(area)
     } else {
         centered_rect(area, w, h)
@@ -159,12 +160,12 @@ pub(super) fn draw_settings(
 
     // ── tab toolbar (Mac-style pills) ──
     let ty = inner.y + 2;
-    let tab_rows = if app.compact {
+    let tab_rows = if compact {
         SettingsTab::ALL.len().div_ceil(3) as u16
     } else {
         1
     };
-    if app.compact {
+    if compact {
         let cell_width = (inner.width / 3).max(1);
         let grid_width = cell_width.saturating_mul(3);
         let grid_x = inner.x + inner.width.saturating_sub(grid_width) / 2;
@@ -1842,19 +1843,24 @@ mod tests {
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
 
-        assert!(!app.compact);
-        assert_eq!(app.settings_tab_rects.len(), SettingsTab::ALL.len());
+        assert!(!app.active_frame.compact);
+        assert_eq!(
+            app.active_frame.settings_tab_rects.len(),
+            SettingsTab::ALL.len()
+        );
         let narrow_buffer = terminal.backend().buffer();
-        for pair in app.settings_tab_rects.windows(2) {
+        for pair in app.active_frame.settings_tab_rects.windows(2) {
             let separator_x = pair[0].1.right();
             assert_eq!(pair[1].1.x.saturating_sub(separator_x), 3);
             assert_eq!(narrow_buffer[(separator_x + 1, pair[0].1.y)].symbol(), "·");
         }
         assert!(app
+            .active_frame
             .settings_tab_rects
             .iter()
             .any(|(tab, _)| *tab == SettingsTab::Language));
         let general = app
+            .active_frame
             .settings_tab_rects
             .iter()
             .find(|(tab, _)| *tab == SettingsTab::General)
@@ -1875,7 +1881,7 @@ mod tests {
         wide.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
         let wide_buffer = wide.backend().buffer();
-        for pair in app.settings_tab_rects.windows(2) {
+        for pair in app.active_frame.settings_tab_rects.windows(2) {
             let separator_x = pair[0].1.right();
             assert_eq!(pair[1].1.x.saturating_sub(separator_x), 3);
             assert_eq!(wide_buffer[(separator_x + 1, pair[0].1.y)].symbol(), "·");
@@ -1948,12 +1954,13 @@ mod tests {
             .unwrap();
 
         let rect = app
+            .active_frame
             .settings_ctl_rects
             .iter()
             .find(|(i, _)| *i == last)
             .map(|(_, r)| *r)
             .expect("the last General row is drawn");
-        let modal = app.settings_modal_rect.unwrap();
+        let modal = app.active_frame.settings_modal_rect.unwrap();
         assert!(
             rect.y >= modal.y && rect.bottom() <= modal.bottom(),
             "row lies inside the modal"

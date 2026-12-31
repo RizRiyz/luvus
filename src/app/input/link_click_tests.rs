@@ -31,6 +31,7 @@ fn fixture() -> Fixture {
         .advance(format!("\x1b[H\x1b[2Jsee {URL} ok\r\n").as_bytes());
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(p, _)| *p == pane)
@@ -68,6 +69,7 @@ fn split_hover_fixture() -> (App, crate::ids::PaneId, crate::ids::PaneId, (u16, 
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let rect = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == other)
@@ -261,6 +263,7 @@ fn closing_a_diff_view_clears_its_agent_picker() {
         .find(|id| *id != focus)
         .expect("a pane that is not focused");
     let at = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == target)
@@ -327,6 +330,7 @@ fn diff_agent_picker_ignores_keys_from_another_view() {
     );
 
     let at = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -399,6 +403,7 @@ fn hover_focus_respects_modal_selection_and_drag_ownership() {
     app.mode = Mode::Normal;
 
     let first_rect = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == first)
@@ -433,6 +438,7 @@ fn hover_focus_waits_for_a_forwarded_mouse_grab() {
     app.config.layout.focus_follows_mouse = true;
     enable_mouse_tracking(&app, first);
     let rect = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == first)
@@ -652,7 +658,10 @@ fn ctrl_hover_projects_a_plain_file_path_to_the_host_terminal() {
     let uri = crate::links::file_path_uri(&path).expect("repo path has a file URI");
 
     assert!(
-        !app.rendered_hyperlinks.iter().any(|link| link.uri == uri),
+        !app.active_frame
+            .rendered_hyperlinks
+            .iter()
+            .any(|link| link.uri == uri),
         "plain text has no child-supplied OSC 8 target"
     );
     assert!(app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::CONTROL,)));
@@ -660,7 +669,7 @@ fn ctrl_hover_projects_a_plain_file_path_to_the_host_terminal() {
         .unwrap();
 
     assert!(
-        app.rendered_hyperlinks.iter().any(|link| {
+        app.active_frame.rendered_hyperlinks.iter().any(|link| {
             link.pane == pane
                 && link.y == at.1
                 && link.start <= at.0
@@ -670,7 +679,8 @@ fn ctrl_hover_projects_a_plain_file_path_to_the_host_terminal() {
         "the host projection must carry the validated local file target"
     );
     assert!(
-        app.rendered_hyperlinks
+        app.active_frame
+            .rendered_hyperlinks
             .iter()
             .all(|link| !link.uri.starts_with("http://server/")),
         "the host must never receive iTerm2's guessed server URL"
@@ -739,10 +749,8 @@ fn context_menu_hover_dirties_only_when_the_highlight_changes() {
     )));
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let rows: Vec<Rect> = app
-        .pane_menu
-        .as_ref()
-        .expect("pane menu opened")
-        .items
+        .active_frame
+        .pane_menu_items
         .iter()
         .map(|(_, rect)| *rect)
         .take(2)
@@ -770,7 +778,7 @@ fn right_clicking_a_tab_opens_its_menu_instead_of_rename() {
     let _env = crate::persist::test_env("tab-right-click-menu");
     let Fixture { mut app, .. } = fixture();
     let tab = Rect::new(4, 0, 10, 1);
-    app.tab_rects = vec![(0, tab)];
+    app.active_frame.tab_rects = vec![(0, tab)];
 
     assert!(app.handle_event(mouse(
         MouseEventKind::Down(MouseButton::Right),
@@ -804,6 +812,7 @@ fn wide_orchestration_double_click_jumps_to_the_worker() {
         .collect();
     assert!(rendered.contains("SELECTED TASK · t1"));
     let row = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| matches!(hit, OrchHit::Task(id) if id == "t1").then_some(*rect))
@@ -899,6 +908,7 @@ fn automation_row_opens_details_and_uses_the_live_agent_context() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let row = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| {
@@ -989,7 +999,7 @@ fn scheduled_sidebar_uses_detail_on_left_and_agent_menu_on_right() {
     let mut app = App::new(120, 30, tx).unwrap();
     let (pane, automation) = add_active_agent_automation(&mut app);
     let row = Rect::new(2, 4, 24, 2);
-    app.automation_rects = vec![(automation.clone(), row)];
+    app.active_frame.automation_rects = vec![(automation.clone(), row)];
     let at = (row.x + 1, row.y);
 
     app.handle_event(mouse(
@@ -1046,7 +1056,7 @@ fn scheduled_sidebar_opens_automation_menu_without_a_live_pane() {
         )
         .unwrap();
     let row = Rect::new(2, 4, 24, 2);
-    app.automation_rects = vec![(definition.id.clone(), row)];
+    app.active_frame.automation_rects = vec![(definition.id.clone(), row)];
 
     app.handle_event(mouse(
         MouseEventKind::Down(MouseButton::Right),
@@ -1079,6 +1089,7 @@ fn new_task_form_stays_open_inside_and_closes_on_its_backdrop() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let modal = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| matches!(hit, OrchHit::FormModal).then_some(*rect))
@@ -1120,6 +1131,7 @@ fn narrow_orchestration_double_click_also_jumps_to_the_worker() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let row = app
+        .active_frame
         .orch_hits
         .iter()
         .find_map(|(hit, rect)| matches!(hit, OrchHit::Task(id) if id == "t1").then_some(*rect))
@@ -1156,6 +1168,7 @@ fn tab_menu_renders_swap_with_submenu_for_other_tabs() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let first_tab = app
+        .active_frame
         .tab_rects
         .iter()
         .find(|(index, _)| *index == 0)
@@ -1170,10 +1183,8 @@ fn tab_menu_renders_swap_with_submenu_for_other_tabs() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let switch_row = app
-        .tab_menu
-        .as_ref()
-        .unwrap()
-        .items
+        .active_frame
+        .tab_menu_items
         .iter()
         .find(|(item, _)| *item == TabMenuItem::SwapWith)
         .map(|(_, rect)| *rect)
@@ -1187,7 +1198,7 @@ fn tab_menu_renders_swap_with_submenu_for_other_tabs() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     assert_eq!(
-        app.tab_menu.as_ref().unwrap().swap_rects.len(),
+        app.active_frame.tab_menu_swap_rects.len(),
         1,
         "the other tab is available in the submenu"
     );
@@ -1210,6 +1221,7 @@ fn fixture_showing(text: &str, at: u16) -> (App, Terminal<TestBackend>, (u16, u1
         .advance(format!("\x1b[H\x1b[2J{text}\r\n").as_bytes());
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(p, _)| *p == pane)
@@ -1239,6 +1251,7 @@ fn fixture_showing_osc8(
         .advance(sequence.as_bytes());
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(p, _)| *p == pane)
@@ -1335,7 +1348,10 @@ fn osc8_file_target_overrides_server_prefixed_mjs_label() {
     );
 
     assert!(
-        app.rendered_hyperlinks.iter().any(|link| link.uri == uri),
+        app.active_frame
+            .rendered_hyperlinks
+            .iter()
+            .any(|link| link.uri == uri),
         "the thin-client projection retains the authoritative OSC 8 target"
     );
     assert!(matches!(
@@ -1559,6 +1575,7 @@ fn keyboard_pane_menu_ignores_a_link_drawn_at_the_pane_center() {
         .unwrap();
     let pane = app.layout().focus;
     let pane_rect = app
+        .active_frame
         .pane_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -1569,6 +1586,7 @@ fn keyboard_pane_menu_ignores_a_link_drawn_at_the_pane_center() {
         pane_rect.y.saturating_add(pane_rect.height / 2),
     );
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -1687,6 +1705,7 @@ fn mouse_drag_copy_preserves_selected_terminal_cells() {
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -1753,6 +1772,7 @@ fn mouse_auto_copy_preserves_reverse_wide_character_selection() {
     let (mut app, _term, _) = fixture_showing("你好，hello.", 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -1804,6 +1824,7 @@ fn visible_selection_fallback_preserves_wide_characters() {
     let (mut app, _term, _) = fixture_showing(&text, 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -1861,11 +1882,13 @@ fn a_title_click_then_a_body_click_focuses_the_pane_not_a_double_click() {
         .advance(b"\x1b[H\x1b[2Jhello");
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let (_, title) = *app
+        .active_frame
         .pane_title_rects
         .iter()
         .max_by_key(|(_, r)| r.y)
         .expect("bottom pane has a title strip");
     let body = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == bottom)
@@ -2028,6 +2051,7 @@ fn a_double_click_copies_a_word_from_a_native_file_view() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2074,6 +2098,7 @@ fn a_double_click_copies_a_word_from_a_document_preview() {
         .draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2240,6 +2265,7 @@ fn mouse_selection_anchor_survives_scrollback_while_dragging() {
     let (mut app, _term, _) = fixture_showing(&source, 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2317,6 +2343,7 @@ fn stationary_click_stays_empty_when_output_advances_history() {
     let (mut app, _term, _) = fixture_showing(&source, 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2357,6 +2384,7 @@ fn wheel_alone_can_extend_an_active_selection() {
     let (mut app, _term, _) = fixture_showing(&source, 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2394,6 +2422,7 @@ fn wheel_returning_to_the_anchor_does_not_copy_one_cell() {
     let (mut app, _term, _) = fixture_showing(&source, 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2431,6 +2460,7 @@ fn mouse_copy_is_independent_of_detected_agent() {
     let (mut app, _term, _) = fixture_showing("  hello", 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2645,6 +2675,7 @@ fn secondary_release_cannot_escape_a_finished_forwarded_gesture() {
     } = fixture();
     enable_mouse_tracking(&app, pane);
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2734,6 +2765,7 @@ fn closing_the_grabbed_pane_does_not_capture_later_clicks() {
     term.draw(|frame| crate::ui::render(frame, &mut app))
         .unwrap();
     let survivor_content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == survivor)
@@ -2796,6 +2828,7 @@ fn compact_pane_controls_wait_for_a_forwarded_release() {
     assert_eq!(app.layout().focus, first);
     enable_mouse_tracking(&app, first);
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == first)
@@ -2811,7 +2844,7 @@ fn compact_pane_controls_wait_for_a_forwarded_release() {
     assert_eq!(app.mouse_grab.map(|g| g.button), Some(MouseButton::Middle));
 
     let next = Rect::new(0, 39, 3, 1);
-    app.mobile_pane_next_rect = Some(next);
+    app.active_frame.mobile_pane_next_rect = Some(next);
     app.handle_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         (next.x + 1, next.y),
@@ -2868,6 +2901,7 @@ fn a_forwarded_press_records_the_cell_the_child_saw() {
     } = fixture();
     enable_mouse_tracking(&app, pane);
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)
@@ -2891,6 +2925,7 @@ fn unowned_right_drag_does_not_change_or_copy_a_left_selection() {
     let (mut app, _term, _) = fixture_showing("alpha beta", 0);
     let pane = app.layout().focus;
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)

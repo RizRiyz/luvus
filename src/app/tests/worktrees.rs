@@ -2135,6 +2135,7 @@ fn open_worktree_modal_click_opens_the_row_under_the_pointer() {
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let row1 = app
+        .active_frame
         .worktree_open_rects
         .iter()
         .find_map(|(hit, rect)| matches!(*hit, PickerHit::Row(1)).then_some(*rect))
@@ -2191,6 +2192,7 @@ fn new_worktree_prompt_backdrop_click_cancels_but_body_click_is_inert() {
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let modal = app
+        .active_frame
         .worktree_prompt_rect
         .expect("prompt records its modal rect");
     let click = |column, row| {
@@ -2239,7 +2241,8 @@ fn open_worktree_modal_hovering_a_row_repaints_it() {
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let row_rect = |app: &App, i: usize| {
-        app.worktree_open_rects
+        app.active_frame
+            .worktree_open_rects
             .iter()
             .find_map(|(hit, rect)| matches!(*hit, PickerHit::Row(n) if n == i).then_some(*rect))
             .expect("row is recorded")

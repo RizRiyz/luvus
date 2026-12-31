@@ -107,7 +107,7 @@ impl App {
 
     pub(crate) fn begin_commander_resize(&mut self, column: u16, row: u16) -> bool {
         let on_shared_seam = self.commander.is_some()
-            && self.commander_area.is_some_and(|area| {
+            && self.active_frame.commander_area.is_some_and(|area| {
                 area.height >= COMMANDER_MIN_HEIGHT
                     && (row == area.y || row == area.y.saturating_sub(1))
                     && column >= area.x
@@ -120,10 +120,10 @@ impl App {
     }
 
     pub(crate) fn update_commander_resize(&mut self, row: u16) {
-        let Some(area) = self.commander_area else {
+        let Some(area) = self.active_frame.commander_area else {
             return;
         };
-        let available = area.bottom().saturating_sub(self.last_pane_area.y);
+        let available = area.bottom().saturating_sub(self.active_frame.pane_area.y);
         let max_height = available.saturating_sub(crate::layout::MIN_PANE);
         if max_height >= COMMANDER_MIN_HEIGHT {
             // Keep the default five-cell editor as the interactive floor. A
@@ -309,8 +309,12 @@ impl App {
                         .or_else(|| commander.module_menu().map(|(matches, _)| matches.len()))
                 })
                 .and_then(|matches| {
-                    slash_popup_layout(self.commander_area?, self.last_pane_area.y, matches)
-                        .map(|(_, visible)| visible as isize)
+                    slash_popup_layout(
+                        self.active_frame.commander_area?,
+                        self.active_frame.pane_area.y,
+                        matches,
+                    )
+                    .map(|(_, visible)| visible as isize)
                 })
                 .unwrap_or(5);
             let delta = match key.code {
@@ -888,8 +892,11 @@ impl App {
             .as_ref()
             .filter(|commander| commander.focused)?;
         let (matches, selected) = commander.module_menu()?;
-        let (rect, visible) =
-            slash_popup_layout(self.commander_area?, self.last_pane_area.y, matches.len())?;
+        let (rect, visible) = slash_popup_layout(
+            self.active_frame.commander_area?,
+            self.active_frame.pane_area.y,
+            matches.len(),
+        )?;
         Some((
             rect,
             super::slash_window_start(selected, matches.len(), visible),
@@ -903,8 +910,11 @@ impl App {
             .as_ref()
             .filter(|commander| commander.focused)?;
         let (matches, selected) = commander.slash_menu()?;
-        let (rect, visible) =
-            slash_popup_layout(self.commander_area?, self.last_pane_area.y, matches.len())?;
+        let (rect, visible) = slash_popup_layout(
+            self.active_frame.commander_area?,
+            self.active_frame.pane_area.y,
+            matches.len(),
+        )?;
         Some((
             rect,
             super::slash_window_start(selected, matches.len(), visible),

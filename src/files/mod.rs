@@ -296,6 +296,20 @@ impl FileTree {
         &self.filter.as_ref().expect("checked above").rows
     }
 
+    /// Read-only view of the visible rows. Borrows the memoized cache when
+    /// fresh, or computes a temporary projection when dirty so immutable
+    /// passive renders never mutate tree state.
+    pub fn visible_rows_ro(&self) -> std::borrow::Cow<'_, [VisibleRow]> {
+        if let Some(filter) = &self.filter {
+            return std::borrow::Cow::Borrowed(&filter.rows);
+        }
+        if !self.dirty && self.cache_hidden == self.show_hidden {
+            std::borrow::Cow::Borrowed(&self.cache)
+        } else {
+            std::borrow::Cow::Owned(self.compute_rows())
+        }
+    }
+
     /// The actual expanded-tree projection, independent of the transient FILES
     /// fuzzy filter. Public automation (`files.tree`) must keep returning tree
     /// state while an attached client happens to be searching the dock.

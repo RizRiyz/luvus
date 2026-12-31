@@ -2392,12 +2392,17 @@ impl App {
         }
     }
 
+    pub(crate) fn close_orch_menu(&mut self) {
+        self.orch_menu = None;
+        self.active_frame.clear_orch_menu();
+    }
+
     pub fn open_orch_menu(&mut self, id: &str, col: u16, row: u16) {
         if self.orch_select_task(id) {
+            self.active_frame.clear_orch_menu();
             self.orch_menu = Some(crate::app::OrchMenu {
                 task: id.to_string(),
                 anchor: (col, row),
-                items: Vec::new(),
             });
         }
     }
@@ -2456,21 +2461,24 @@ impl App {
     }
 
     pub fn orch_menu_click(&mut self, col: u16, row: u16) {
-        let item = self.orch_menu.as_ref().and_then(|menu| {
-            menu.items
-                .iter()
-                .find(|(item, rect)| {
-                    !matches!(item, crate::app::OrchMenuItem::Divider)
-                        && col >= rect.x
-                        && col < rect.right()
-                        && row >= rect.y
-                        && row < rect.bottom()
-                })
-                .map(|(item, _)| *item)
-        });
+        if self.orch_menu.is_none() {
+            return;
+        }
+        let item = self
+            .active_frame
+            .orch_menu_items
+            .iter()
+            .find(|(item, rect)| {
+                !matches!(item, crate::app::OrchMenuItem::Divider)
+                    && col >= rect.x
+                    && col < rect.right()
+                    && row >= rect.y
+                    && row < rect.bottom()
+            })
+            .map(|(item, _)| *item);
         match item {
             Some(item) => self.orch_menu_action(item),
-            None => self.orch_menu = None,
+            None => self.close_orch_menu(),
         }
     }
 
@@ -2480,7 +2488,7 @@ impl App {
         let Some(id) = self.orch_menu.as_ref().map(|menu| menu.task.clone()) else {
             return;
         };
-        self.orch_menu = None;
+        self.close_orch_menu();
         if !self.orch_select_task(&id) {
             return;
         }

@@ -9,14 +9,19 @@ use crate::ui::{display_width, truncate, RenderTarget};
 
 use super::MobileLayout;
 
-pub(crate) fn render_header(f: &mut RenderTarget, layout: MobileLayout, app: &mut App, t: &Theme) {
+pub(crate) fn render_header(
+    f: &mut RenderTarget,
+    layout: MobileLayout,
+    app: &App,
+    geom: &mut crate::ui::FrameGeometry,
+    t: &Theme,
+) {
     // This surface replaces the desktop tab bar. Clear symbols as well as
     // styling so a previous wider frame cannot bleed through its blank cells.
     f.render_widget(Clear, layout.header);
     f.render_widget(Block::new().style(Style::new().bg(t.crust)), layout.header);
-    app.switcher_button_rect = Some(layout.menu_button);
-    app.switcher_close_rect = None;
-    app.bar.clear_geometry();
+    geom.switcher_button_rect = Some(layout.menu_button);
+    geom.switcher_close_rect = None;
 
     let hovered = app.hover.is_some_and(|(x, y)| {
         x >= layout.menu_button.x
@@ -75,20 +80,20 @@ pub(crate) fn render_header(f: &mut RenderTarget, layout: MobileLayout, app: &mu
     );
     if pane_count > 1 {
         let previous_width = pane_switch.width / 2;
-        app.mobile_pane_prev_rect = Some(Rect::new(
+        geom.mobile_pane_prev_rect = Some(Rect::new(
             pane_switch.x,
             pane_switch.y,
             previous_width,
             pane_switch.height,
         ));
-        app.mobile_pane_next_rect = Some(Rect::new(
+        geom.mobile_pane_next_rect = Some(Rect::new(
             pane_switch.x + previous_width,
             pane_switch.y,
             pane_switch.width - previous_width,
             pane_switch.height,
         ));
         f.render_widget(Block::new().style(Style::new().bg(t.surface0)), pane_switch);
-        for rect in [app.mobile_pane_prev_rect, app.mobile_pane_next_rect]
+        for rect in [geom.mobile_pane_prev_rect, geom.mobile_pane_next_rect]
             .into_iter()
             .flatten()
             .filter(|rect| {

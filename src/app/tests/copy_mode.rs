@@ -514,6 +514,7 @@ fn copy_mode_counts_rows_and_moves_by_half_pages() {
     term.draw(|f| crate::ui::render(f, &mut app))
         .expect("render");
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == pane)

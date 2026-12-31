@@ -225,7 +225,7 @@ fn seed_keyboard_tree(app: &mut App) -> PathBuf {
             is_dir: false,
         }],
     );
-    app.files_area = ratatui::layout::Rect::new(0, 0, 30, 3);
+    app.active_frame.files_area = ratatui::layout::Rect::new(0, 0, 30, 3);
     app.files_focused = true;
     root
 }
@@ -474,7 +474,7 @@ fn clearing_a_retained_file_filter_follows_the_restored_row() {
     let nested = root.join("src/main.rs");
     retained_filter(&mut clicked, nested.clone());
     clicked.file_located = Some(nested);
-    clicked.file_filter_clear_rect = Some(ratatui::layout::Rect::new(0, 0, 4, 1));
+    clicked.active_frame.file_filter_clear_rect = Some(ratatui::layout::Rect::new(0, 0, 4, 1));
     clicked.handle_event(AppEvent::Mouse(ratatui::crossterm::event::MouseEvent {
         kind: ratatui::crossterm::event::MouseEventKind::Down(
             ratatui::crossterm::event::MouseButton::Left,
@@ -554,7 +554,7 @@ fn files_search_locates_visible_directories_by_relative_path_and_reveals() {
             is_dir: true,
         }],
     );
-    app.files_area = ratatui::layout::Rect::new(0, 0, 30, 4);
+    app.active_frame.files_area = ratatui::layout::Rect::new(0, 0, 30, 4);
     app.files_focused = true;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     app.handle_file_tree_key(key(KeyCode::Char('/')));
@@ -576,6 +576,7 @@ fn files_search_locates_visible_directories_by_relative_path_and_reveals() {
     app.handle_file_tree_key(key(KeyCode::Char('n')));
     assert_eq!(app.file_located.as_ref(), Some(&root.join("needle-two")));
     let visible_page = app
+        .active_frame
         .files_area
         .height
         .saturating_sub(crate::ui::DOCK_HEADER_ROWS + 1)
@@ -837,7 +838,6 @@ fn file_menu_offers_open_actions_for_files_only() {
         path: PathBuf::from("/tmp/x.rs"),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: editors.clone(),
     };
@@ -859,7 +859,6 @@ fn file_menu_offers_open_actions_for_files_only() {
         path: PathBuf::from("/tmp"),
         is_dir: true,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     };
@@ -882,7 +881,6 @@ fn file_menu_offers_only_the_matching_explicit_document_preview() {
         path: PathBuf::from("README.MarkDown"),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     }
@@ -903,7 +901,6 @@ fn file_menu_offers_only_the_matching_explicit_document_preview() {
         path: PathBuf::from("flow.MERMAID"),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     }
@@ -915,7 +912,6 @@ fn file_menu_offers_only_the_matching_explicit_document_preview() {
         path: PathBuf::from("flow.MmD"),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     }
@@ -927,7 +923,6 @@ fn file_menu_offers_only_the_matching_explicit_document_preview() {
         path: PathBuf::from("component.mdx"),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     }
@@ -1136,7 +1131,6 @@ fn open_with_a_different_editor_still_launches_it() {
         path: file.clone(),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: editors.to_vec(),
     };
@@ -1465,6 +1459,7 @@ fn a_plain_click_follows_the_file_click_behavior_setting() {
     let click = |app: &mut App, term: &mut Terminal<TestBackend>, name: &str| {
         term.draw(|f| crate::ui::render(f, app)).unwrap();
         let (_, rect) = app
+            .active_frame
             .file_tree_rects
             .iter()
             .find(|(i, _)| app.file_tree.visible_rows()[*i].name == name)
@@ -1966,8 +1961,9 @@ fn files_dock_renders_and_a_click_expands() {
     assert!(text.contains("README.md"), "a file row drawn");
     // Collapsed: src's child is not visible yet.
     assert!(!text.contains("mod.rs"), "child hidden while collapsed");
-    let header_y = app.files_mode_rects[0].1.y;
+    let header_y = app.active_frame.files_mode_rects[0].1.y;
     let first_row_y = app
+        .active_frame
         .file_tree_rects
         .iter()
         .map(|(_, rect)| rect.y)
@@ -1981,6 +1977,7 @@ fn files_dock_renders_and_a_click_expands() {
 
     // Click the `src` row (find its rect) and re-render.
     let (idx, rect) = app
+        .active_frame
         .file_tree_rects
         .iter()
         .find(|(i, _)| app.file_tree.visible_rows()[*i].name == "src")
@@ -2347,6 +2344,7 @@ fn mouse_drag_selects_and_copies_file_text() {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let content = app
+        .active_frame
         .pane_content_rects
         .iter()
         .find(|(id, _)| *id == vid)
@@ -2677,6 +2675,7 @@ fn clicking_a_file_reopens_after_its_tab_is_closed() {
     let click_file = |app: &mut App, term: &mut Terminal<TestBackend>| {
         term.draw(|f| crate::ui::render(f, app)).unwrap();
         let (_, rect) = app
+            .active_frame
             .file_tree_rects
             .iter()
             .find(|(i, _)| app.file_tree.visible_rows()[*i].name == "hello.txt")
@@ -2974,7 +2973,6 @@ fn insert_menu(path: &Path) -> FileMenu {
         path: path.to_path_buf(),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     }
@@ -3161,7 +3159,6 @@ fn insert_path_is_offered_for_files_and_folders() {
             path: PathBuf::from("/tmp/x"),
             is_dir,
             anchor: (0, 0),
-            items: Vec::new(),
             selected: None,
             editors: Vec::new(),
         };
@@ -3184,7 +3181,6 @@ fn open_as_new_workspace_is_offered_for_folders_only() {
         path: PathBuf::from("/tmp/x.rs"),
         is_dir: false,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     };
@@ -3198,7 +3194,6 @@ fn open_as_new_workspace_is_offered_for_folders_only() {
         path: PathBuf::from("/tmp"),
         is_dir: true,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     };
@@ -3233,7 +3228,6 @@ fn open_as_new_workspace_creates_a_workspace_at_the_folder() {
         path: dir.clone(),
         is_dir: true,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     });
@@ -3284,7 +3278,6 @@ fn open_as_new_workspace_focuses_an_already_open_workspace() {
         path: dir.clone(),
         is_dir: true,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     });
@@ -3365,7 +3358,10 @@ fn files_dock_says_loading_until_the_root_listing_arrives() {
         "an unread root says it is loading"
     );
     assert!(!text.contains("README.md"));
-    assert!(app.file_tree_rects.is_empty(), "no clickable rows yet");
+    assert!(
+        app.active_frame.file_tree_rects.is_empty(),
+        "no clickable rows yet"
+    );
 
     app.file_tree
         .apply_dir(root.clone(), crate::files::read_dir_entries(&root));
@@ -3426,11 +3422,11 @@ fn files_filter_remains_visible_while_the_root_listing_loads() {
     assert!(text.contains("\\: m"), "the active query remains visible");
     assert!(text.contains("match.rs"), "the indexed match is rendered");
     assert_eq!(
-        app.file_tree_rects.len(),
+        app.active_frame.file_tree_rects.len(),
         1,
         "the indexed match remains clickable"
     );
-    let rect = app.file_tree_rects[0].1;
+    let rect = app.active_frame.file_tree_rects[0].1;
     assert!(app.handle_event(crate::event::AppEvent::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: rect.x + 3,
@@ -3479,7 +3475,6 @@ fn open_as_new_workspace_focuses_through_a_symlink() {
         path: link.clone(),
         is_dir: true,
         anchor: (0, 0),
-        items: Vec::new(),
         selected: None,
         editors: Vec::new(),
     });
