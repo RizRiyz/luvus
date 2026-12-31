@@ -521,7 +521,7 @@ impl App {
             return false;
         };
         if report.is_none() {
-            if let Some(state) = engine.program_status_state() {
+            if let Some(state) = engine.program_status().and_then(|status| status.state()) {
                 if state == State::Blocked {
                     return false;
                 }

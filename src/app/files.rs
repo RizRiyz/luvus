@@ -563,6 +563,7 @@ impl App {
             &[],
             history_budget_bytes,
             self.pane_appearance,
+            &self.graphics,
         ) {
             Ok(pane) => {
                 let cmd = pane.command.clone();

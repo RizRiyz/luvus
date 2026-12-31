@@ -11,6 +11,8 @@ use ratatui::style::{Color, Modifier};
 
 use crate::terminal::appearance::PaneAppearance;
 use crate::terminal::keyboard::KeyboardProtocol;
+use crate::terminal::kitty_graphics::GraphicsRuntime;
+use crate::terminal::program_status::ProgramStatusStore;
 use crate::terminal::pty::InputSender;
 
 /// Internal continuation marker used by [`VtEngine::visible_rows_aligned`].
@@ -159,6 +161,7 @@ pub enum VtEngineKind {
 /// Every pane is constructed through here, so engine selection, and any
 /// validation it later needs, live in one place while the rest of the
 /// application keeps talking only to [`VtEngine`].
+#[cfg(test)]
 pub(crate) fn create_engine(
     kind: VtEngineKind,
     cols: u16,
@@ -167,17 +170,37 @@ pub(crate) fn create_engine(
     history_budget_bytes: usize,
     appearance: PaneAppearance,
 ) -> Arc<Mutex<dyn VtEngine>> {
+    create_engine_with_graphics(
+        kind,
+        cols,
+        rows,
+        resp_tx,
+        history_budget_bytes,
+        appearance,
+        GraphicsRuntime::default(),
+    )
+}
+
+/// Build the engine backing one pane with explicit shared Kitty graphics state.
+pub(crate) fn create_engine_with_graphics(
+    kind: VtEngineKind,
+    cols: u16,
+    rows: u16,
+    resp_tx: impl Into<InputSender>,
+    history_budget_bytes: usize,
+    appearance: PaneAppearance,
+    graphics: GraphicsRuntime,
+) -> Arc<Mutex<dyn VtEngine>> {
     let resp_tx = resp_tx.into();
     match kind {
-        VtEngineKind::Alacritty => {
-            Arc::new(Mutex::new(alacritty::AlacrittyEngine::with_appearance(
-                cols,
-                rows,
-                resp_tx,
-                history_budget_bytes,
-                appearance,
-            )))
-        }
+        VtEngineKind::Alacritty => Arc::new(Mutex::new(alacritty::AlacrittyEngine::with_graphics(
+            cols,
+            rows,
+            resp_tx,
+            history_budget_bytes,
+            appearance,
+            graphics,
+        ))),
     }
 }
 
@@ -330,17 +353,101 @@ pub struct RetainedRowLayout {
     has_text: bool,
 }
 
-/// Terminal-only evidence for Claude's live composer.
-///
-/// A full-width divider typed inside a multiline prompt has the same terminal
-/// geometry as a stale compact composer. Keep that case explicit so callers
-/// can require a trusted Claude lifecycle signal instead of guessing from
-/// visible text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClaudeComposerEvidence {
-    Absent,
-    Ready,
-    Ambiguous,
+/// Shared OSC 7501 slot updated in wire order by terminal engines and drained
+/// through [`ProgramStatusHandle`].
+#[derive(Default)]
+pub(crate) struct ProgramStatusSlotState {
+    pub(crate) records: ProgramStatusStore,
+    pub(crate) changed: bool,
+}
+
+pub(crate) type ProgramStatusSlot = Arc<Mutex<ProgramStatusSlotState>>;
+
+/// Compact handle to an engine's OSC 7501 program-status state.
+/// Replaces the 6 separate `program_status_*` methods on [`VtEngine`].
+#[derive(Clone)]
+pub(crate) struct ProgramStatusHandle {
+    slot: ProgramStatusSlot,
+    response_tx: InputSender,
+}
+
+impl ProgramStatusHandle {
+    pub(crate) fn new(slot: ProgramStatusSlot, response_tx: InputSender) -> Self {
+        Self { slot, response_tx }
+    }
+
+    /// Coalesced bounded OSC 7501 metadata snapshot, only when changed.
+    pub(crate) fn take_pending(&self) -> Option<ProgramStatusStore> {
+        self.response_tx.rearm_program_status();
+        let mut pending = self.slot.lock().ok()?;
+        if !std::mem::take(&mut pending.changed) {
+            return None;
+        }
+        Some(pending.records.clone())
+    }
+
+    /// Current OSC authority without consuming a pending metadata snapshot.
+    /// Prompt admission uses this to reject blocked state even before detection.
+    pub(crate) fn state(&self) -> Option<crate::ui::theme::State> {
+        self.slot
+            .lock()
+            .ok()?
+            .records
+            .effective_projection()
+            .map(|(state, _, _)| state)
+    }
+
+    /// Revision observed at the first absent producer process scan.
+    pub(crate) fn revision(&self) -> u64 {
+        self.slot
+            .lock()
+            .map(|slot| slot.records.revision())
+            .unwrap_or(0)
+    }
+
+    /// Revision of the newest current report older than `clock`, which is on
+    /// the clock of process start times.
+    pub(crate) fn revision_before(&self, clock: std::time::Duration) -> Option<u64> {
+        self.slot.lock().ok()?.records.revision_before(clock)
+    }
+
+    /// Clear only transient reports belonging to the absent producer boundary.
+    pub(crate) fn process_exited_through(&self, boundary: u64) {
+        if let Ok(mut pending) = self.slot.lock() {
+            pending.records.clear_transient_through(boundary);
+            pending.changed = true;
+            self.response_tx.mark_program_status_pending();
+        }
+    }
+
+    /// Clear transient terminal metadata after an attached process exit.
+    pub(crate) fn process_exited(&self) {
+        if let Ok(mut pending) = self.slot.lock() {
+            pending.records.clear_transient();
+            pending.changed = true;
+            self.response_tx.mark_program_status_pending();
+        }
+    }
+}
+
+/// Engine-neutral read-only view of the live terminal grid for heuristics
+/// (such as agent composer probes) that belong outside [`VtEngine`].
+pub trait LiveGrid {
+    /// Rows currently visible on the live screen.
+    fn rows(&self) -> usize;
+    /// Columns in the live grid.
+    fn cols(&self) -> usize;
+    /// Lines the viewport is scrolled above the live bottom (`0` when live).
+    fn display_offset(&self) -> usize;
+    /// Live cursor row (0-based from top of the live screen).
+    fn cursor_row(&self) -> usize;
+    /// Live cursor column (0-based from left).
+    fn cursor_col(&self) -> usize;
+    /// Whether the child has terminal cursor display enabled (DECTCEM / `?25h`).
+    fn cursor_shown(&self) -> bool;
+    /// Scalar char at `(row, col)` on the **live** screen, independent of
+    /// scrollback offset. Returns `'\0'` for empty/spacer or out-of-bounds cells.
+    fn cell_char(&self, row: usize, col: usize) -> char;
 }
 
 impl RetainedRowLayout {
@@ -404,15 +511,8 @@ pub trait VtEngine: Send {
     /// Cursor position in the visible viewport.
     fn cursor(&self) -> Cursor;
 
-    /// Detect Codex's live composer around the cursor. Returns `None` for
-    /// scrollback, unrelated terminal content, or an incomplete layout.
-    fn codex_composer_region(&self) -> Option<CodexComposerRegion>;
-
-    /// Inspect Claude's live input bounded by composer rails, not a menu choice.
-    fn claude_composer_evidence(&self) -> ClaudeComposerEvidence;
-
-    /// Inspect OpenCode's live input box around the cursor.
-    fn opencode_composer_ready(&self) -> bool;
+    /// Inspect the live terminal grid through an engine-neutral query.
+    fn inspect_live_grid(&self, f: &mut dyn FnMut(&dyn LiveGrid));
 
     /// Visit every visible cell as `(row, col, symbol, style)`. `symbol` is the
     /// cell's full grapheme cluster (base char + any combining/VS16/ZWJ chars),
@@ -509,35 +609,10 @@ pub trait VtEngine: Send {
         None
     }
 
-    /// Coalesced bounded OSC 7501 metadata snapshot, only when changed.
-    fn take_pending_program_status(
-        &mut self,
-    ) -> Option<crate::terminal::program_status::ProgramStatusStore> {
+    /// Compact handle to the child's OSC 7501 program-status metadata.
+    fn program_status(&self) -> Option<ProgramStatusHandle> {
         None
     }
-
-    /// Current OSC authority without consuming a pending metadata snapshot.
-    /// Prompt admission uses this to reject blocked state even before detection.
-    fn program_status_state(&self) -> Option<crate::ui::theme::State> {
-        None
-    }
-
-    /// Revision observed at the first absent producer process scan.
-    fn program_status_revision(&self) -> u64 {
-        0
-    }
-
-    /// Revision of the newest current report older than `clock`, which is on
-    /// the clock of process start times.
-    fn program_status_revision_before(&self, _clock: std::time::Duration) -> Option<u64> {
-        None
-    }
-
-    /// Clear only transient reports belonging to the absent producer boundary.
-    fn program_status_process_exited_through(&mut self, _boundary: u64) {}
-
-    /// Clear transient terminal metadata after an attached process exit.
-    fn program_status_process_exited(&mut self) {}
 
     /// The sender this engine answers through, so a test that swaps a pane's
     /// engine can keep the pane's lock-free status gate wired to it.
@@ -686,13 +761,22 @@ pub trait VtEngine: Send {
         false
     }
 
-    /// Test override for the shared foreground runtime geometry.
-    #[cfg(test)]
-    fn set_runtime_cell_pixels(&mut self, _width: u16, _height: u16) {}
-
     /// Images this pane still stores, including ones scrolled out of view.
     fn retained_kitty_images(&self) -> Vec<(u32, u64)> {
         Vec::new()
+    }
+}
+
+impl dyn VtEngine {
+    /// Forwarding helper delegating to `detect::codex_composer_region` so UI
+    /// callers outside this refactor keep working without placing the
+    /// heuristic on the [`VtEngine`] trait.
+    pub(crate) fn codex_composer_region(&self) -> Option<CodexComposerRegion> {
+        let mut region = None;
+        self.inspect_live_grid(&mut |grid| {
+            region = crate::detect::codex_composer_region(grid);
+        });
+        region
     }
 }
 

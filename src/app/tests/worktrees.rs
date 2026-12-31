@@ -503,6 +503,7 @@ fn backend_create_discarded_after_spawn_reports_started() {
         &shell,
         app.config.scrollback_bytes(),
         app.pane_appearance,
+        &app.graphics,
     )
     .unwrap();
     app.worktree_deletes_inflight.insert(

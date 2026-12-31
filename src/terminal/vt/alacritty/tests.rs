@@ -11,8 +11,23 @@ fn open_engine(
     tx: std::sync::mpsc::Sender<crate::terminal::pty::InputAction>,
     budget: usize,
 ) -> AlacrittyEngine {
-    crate::terminal::kitty_graphics::set_kitty_pipeline(true);
-    AlacrittyEngine::new(cols, rows, tx, budget)
+    open_engine_with_graphics(cols, rows, tx, budget, GraphicsRuntime::for_tests())
+}
+
+fn open_engine_with_graphics(
+    cols: u16,
+    rows: u16,
+    tx: std::sync::mpsc::Sender<crate::terminal::pty::InputAction>,
+    budget: usize,
+    graphics: GraphicsRuntime,
+) -> AlacrittyEngine {
+    AlacrittyEngine::with_graphics(cols, rows, tx, budget, PaneAppearance::default(), graphics)
+}
+
+fn take_pending_program_status(
+    engine: &AlacrittyEngine,
+) -> Option<crate::terminal::program_status::ProgramStatusStore> {
+    engine.program_status().and_then(|s| s.take_pending())
 }
 
 fn feed_lines(e: &mut AlacrittyEngine, n: usize) {
@@ -1253,254 +1268,6 @@ fn pi_fullscreen_mouse_modes_are_detected() {
 }
 
 #[test]
-fn codex_composer_region_finds_the_real_default_background_layout() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 8, tx, budget_for_rows(40, 2_000));
-    // Codex leaves one blank padding row above and below its `›` prompt.
-    e.advance("\x1b[2;1H› Write tests".as_bytes());
-
-    assert_eq!(
-        e.codex_composer_region(),
-        Some(CodexComposerRegion { top: 0, bottom: 2 })
-    );
-
-    // A prompt-looking transcript line without the padding geometry must
-    // not be restyled as the active composer.
-    e.advance(b"\x1b[1;1Htranscript\x1b[2;1H");
-    assert_eq!(e.codex_composer_region(), None);
-}
-
-/// Rows 17 to 23 of an 80x24 Codex 0.174.0 screen on Windows, where
-/// ConPTY keeps the background-colour query from reaching Luvus.
-fn codex_region_for_rows(top: &str, bottom: &str) -> Option<CodexComposerRegion> {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(80, 24, tx, budget_for_rows(80, 2_000));
-    e.advance(
-        format!(
-            "\x1b[18;1H\x1b[2m• \x1b[0mOriented.\
-                 \x1b[20;1H\x1b[38;5;244m{top}\x1b[0m\
-                 \x1b[21;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\
-                 \x1b[22;1H\x1b[38;5;244m{bottom}\x1b[0m\
-                 \x1b[23;1H  mock-model low · D:\\work · Mock session\
-                 \x1b[24;1H  ← for agents · ? for shortcuts\
-                 \x1b[21;3H"
-        )
-        .as_bytes(),
-    );
-    e.codex_composer_region()
-}
-
-#[test]
-fn codex_composer_region_accepts_a_box_drawn_with_rails_or_blank_rows() {
-    let rail = "─".repeat(80);
-    let region = Some(CodexComposerRegion {
-        top: 19,
-        bottom: 21,
-    });
-
-    assert_eq!(codex_region_for_rows(&rail, &rail), region);
-    assert_eq!(codex_region_for_rows("", ""), region);
-}
-
-#[test]
-fn codex_composer_region_rejects_an_unproven_rail() {
-    let rail = "─".repeat(80);
-    let short = "─".repeat(77);
-    let titled = format!("─ Worked for 1m {}", "─".repeat(64));
-
-    for (top, bottom) in [
-        (rail.as_str(), ""),
-        ("", rail.as_str()),
-        (short.as_str(), rail.as_str()),
-        (rail.as_str(), short.as_str()),
-        (titled.as_str(), rail.as_str()),
-        (rail.as_str(), titled.as_str()),
-    ] {
-        assert_eq!(
-            codex_region_for_rows(top, bottom),
-            None,
-            "{top:?} {bottom:?}"
-        );
-    }
-}
-
-#[test]
-fn codex_composer_region_rejects_a_cursor_below_its_ruled_box() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
-    let rail = "─".repeat(40);
-    e.advance(
-        format!("{rail}\r\n› old prompt\r\n{rail}\r\nAllow this command?\r\n{rail}\x1b[4;3H")
-            .as_bytes(),
-    );
-
-    assert_eq!(e.codex_composer_region(), None);
-}
-
-#[test]
-fn claude_composer_requires_live_input_between_solid_rails() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
-    let rail = "─".repeat(40);
-
-    // Claude Code 2.1.283 hides the terminal cursor while drawing its own.
-    e.advance(
-        format!("\x1b[?25l\x1b[6;1H{rail}\x1b[7;1H❯\u{a0} \x1b[8;1H{rail}\x1b[7;3H").as_bytes(),
-    );
-    assert_eq!(e.claude_composer_evidence(), ClaudeComposerEvidence::Ready);
-
-    e.advance("\x1b[2J\x1b[HChoose the text style that looks best\x1b[7;1H❯ 2. Dark mode\x1b[8;1H╌╌╌╌╌╌╌╌╌╌\x1b[7;4H".as_bytes());
-    assert_eq!(
-        e.claude_composer_evidence(),
-        ClaudeComposerEvidence::Absent,
-        "theme selection is not input"
-    );
-
-    e.advance(format!("\x1b[2J\x1b[H{rail}\x1b[2;1H❯ old prompt\x1b[3;1H{rail}\x1b[7;1HTrust this folder?\x1b[7;2H").as_bytes());
-    assert_eq!(
-        e.claude_composer_evidence(),
-        ClaudeComposerEvidence::Absent,
-        "old transcript is not input"
-    );
-}
-
-#[test]
-fn claude_composer_marks_a_typed_divider_as_ambiguous() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 10, tx, budget_for_rows(40, 2_000));
-    let rail = "─".repeat(40);
-    e.advance(format!("\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[4;1H{rail}\x1b[5;3Hmore input\x1b[8;1H{rail}\x1b[5;13H").as_bytes());
-    assert_eq!(
-        e.claude_composer_evidence(),
-        ClaudeComposerEvidence::Ambiguous
-    );
-
-    // The divider may begin immediately after the prompt and still belong
-    // to a valid multiline input. VT geometry cannot distinguish it from
-    // the stale compact-composer case below.
-    e.advance(
-        format!("\x1b[2J\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[3;1H{rail}\x1b[5;3Hmore input\x1b[8;1H{rail}\x1b[5;13H")
-            .as_bytes(),
-    );
-    assert_eq!(
-        e.claude_composer_evidence(),
-        ClaudeComposerEvidence::Ambiguous
-    );
-
-    // Divider text alone must not establish a composer.
-    e.advance(b"\x1b[2;1H  input\x1b[5;13H");
-    assert_eq!(e.claude_composer_evidence(), ClaudeComposerEvidence::Absent);
-}
-
-#[test]
-fn claude_composer_accepts_tall_multiline_input() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 40, tx, budget_for_rows(40, 2_000));
-    let rail = "─".repeat(40);
-    e.advance(format!("\x1b[1;1H{rail}\x1b[2;1H❯ input\x1b[38;1H{rail}").as_bytes());
-    for cursor_row in [2, 18, 19, 35] {
-        e.advance(format!("\x1b[{cursor_row};3H").as_bytes());
-        assert_eq!(
-            e.claude_composer_evidence(),
-            ClaudeComposerEvidence::Ready,
-            "cursor row {cursor_row}"
-        );
-    }
-    e.advance(b"\x1b[39;1Hother screen");
-    assert_eq!(
-        e.claude_composer_evidence(),
-        ClaudeComposerEvidence::Absent,
-        "cursor below composer"
-    );
-}
-
-#[test]
-fn claude_composer_rejects_disconnected_stale_prompt_and_rail() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 40, tx, budget_for_rows(40, 2_000));
-    let rail = "─".repeat(40);
-
-    // Rows 1-3 are a completed old composer. The cursor and later rail
-    // belong to another interaction and must not revive that stale prompt.
-    e.advance(
-        format!(
-            "\x1b[1;1H{rail}\x1b[2;1H❯ old prompt\x1b[3;1H{rail}\x1b[32;1HUnrelated interaction\x1b[34;1H{rail}\x1b[32;8H"
-        )
-        .as_bytes(),
-    );
-
-    assert_eq!(
-        e.claude_composer_evidence(),
-        ClaudeComposerEvidence::Ambiguous
-    );
-}
-
-#[test]
-fn opencode_composer_requires_live_cursor_and_complete_box() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 20, tx, budget_for_rows(40, 2_000));
-    e.advance(b"\x1b[?1049h\x1b[2J\x1b[11;8H");
-    assert!(!e.opencode_composer_ready(), "startup is blank");
-
-    for row in 10..=13 {
-        e.advance(format!("\x1b[{row};5H┃").as_bytes());
-    }
-    e.advance(b"\x1b[11;8H");
-    assert!(!e.opencode_composer_ready(), "box is incomplete");
-
-    e.advance(format!("\x1b[14;5H╹{}\x1b[11;8H", "▀".repeat(35)).as_bytes());
-    assert!(e.opencode_composer_ready(), "empty live composer");
-
-    e.advance(b"\x1b[11;8Hprefilled prompt\x1b[11;23H");
-    assert!(e.opencode_composer_ready(), "prefilled live composer");
-
-    e.advance(b"\x1b[?25l");
-    assert!(!e.opencode_composer_ready(), "hidden cursor during redraw");
-    e.advance(b"\x1b[?25h");
-
-    e.advance(b"\x1b[2;2H");
-    assert!(!e.opencode_composer_ready(), "old box is not live");
-}
-
-#[test]
-fn opencode_composer_rejects_a_short_border() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(40, 20, tx, budget_for_rows(40, 2_000));
-    e.advance("\x1b[10;5H┃\x1b[11;5H┃\x1b[12;5H┃\x1b[13;5H┃\x1b[14;5H╹▀▀\x1b[11;8H".as_bytes());
-    assert!(!e.opencode_composer_ready());
-}
-
-#[test]
-fn opencode_composer_accepts_a_centered_box_in_a_wide_pty() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(120, 32, tx, budget_for_rows(120, 2_000));
-    // Captured from OpenCode 2.0.3 at 120 columns. The prompt is centered,
-    // not anchored to the first few columns of the terminal.
-    for row in 18..=21 {
-        e.advance(format!("\x1b[{row};23H┃").as_bytes());
-    }
-    e.advance(format!("\x1b[22;23H╹{}\x1b[19;26H", "▀".repeat(80)).as_bytes());
-    assert!(e.opencode_composer_ready());
-
-    e.advance(b"\x1b[19;111H");
-    assert!(!e.opencode_composer_ready(), "cursor beyond the lower edge");
-}
-
-#[test]
-fn opencode_composer_rejects_an_unproven_blank_edge() {
-    let (tx, _rx) = channel();
-    let mut e = open_engine(80, 24, tx, budget_for_rows(80, 2_000));
-    for row in 12..=15 {
-        e.advance(format!("\x1b[{row};12H┃").as_bytes());
-    }
-    e.advance(b"\x1b[13;15H");
-    assert!(!e.opencode_composer_ready(), "undrawn edge is not proof");
-
-    e.advance(b"\x1b[16;13Hpartial edge\x1b[13;15H");
-    assert!(!e.opencode_composer_ready());
-}
-
-#[test]
 fn backend_capture_is_bounded_and_never_replays_unsafe_controls() {
     let (tx, _rx) = channel();
     let mut engine = open_engine(30, 4, tx, budget_for_rows(30, 200));
@@ -1608,9 +1375,10 @@ fn kitty_png_validation_keeps_rejected_images_and_cursor_out_of_grid() {
         out.extend_from_slice(b"\x1b\\");
         out
     }
+    let graphics = GraphicsRuntime::for_tests();
+    graphics.runtime_cells.set(1, 1);
     let (tx, rx) = channel();
-    let mut e = open_engine(20, 10, tx, 64 * 1024);
-    e.set_runtime_cell_pixels(1, 1);
+    let mut e = open_engine_with_graphics(20, 10, tx, 64 * 1024, graphics);
     let mut bad = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     bad.extend(u32::MAX.to_be_bytes());
     bad.extend(u32::MAX.to_be_bytes());
@@ -1669,9 +1437,12 @@ fn kitty_apc_introducer_survives_every_split_after_text_and_csi() {
     let query = b"\x1b_Ga=q,i=9;AAAA\x1b\\";
     for command in [upload.as_slice(), query.as_slice()] {
         for split in 0..=command.len() {
+            let graphics = GraphicsRuntime::for_tests();
+            graphics
+                .host_draw
+                .store(true, std::sync::atomic::Ordering::Release);
             let (tx, rx) = channel();
-            let mut e = open_engine(20, 5, tx, 64 * 1024);
-            e.host_draw = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics);
             e.advance(b"a\x1b[3;");
             let mut first = b"4H".to_vec();
             first.extend_from_slice(&command[..split]);
@@ -1699,12 +1470,12 @@ fn kitty_apc_introducer_survives_every_split_after_text_and_csi() {
 fn kitty_setting_toggle_preserves_sync_until_esu() {
     for initially_enabled in [false, true] {
         for split in 0..=ESU.len() {
+            let graphics = GraphicsRuntime::new(initially_enabled);
             let (tx, _rx) = channel();
-            let mut e = open_engine(20, 5, tx, 64 * 1024);
-            e.kitty_pipeline.set(initially_enabled);
+            let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
             e.advance(BSU);
             e.advance(b"A\x1b[3;");
-            e.kitty_pipeline.set(!initially_enabled);
+            graphics.kitty_pipeline.set(!initially_enabled);
             e.advance(b"4HB");
             assert!(!e.screen_rows().join("").contains(['A', 'B']));
             e.advance(&ESU[..split]);
@@ -1726,11 +1497,11 @@ fn kitty_setting_toggle_preserves_sync_until_esu() {
 fn kitty_setting_toggle_preserves_partial_sync_markers_and_discards_held_commands() {
     for initially_enabled in [false, true] {
         for split in 1..BSU.len() {
+            let graphics = GraphicsRuntime::new(initially_enabled);
             let (tx, _rx) = channel();
-            let mut e = open_engine(20, 5, tx, 64 * 1024);
-            e.kitty_pipeline.set(initially_enabled);
+            let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
             e.advance(&BSU[..split]);
-            e.kitty_pipeline.set(!initially_enabled);
+            graphics.kitty_pipeline.set(!initially_enabled);
             e.advance(&BSU[split..]);
             e.advance(b"A");
             assert!(!e.screen_rows()[0].contains('A'));
@@ -1739,16 +1510,16 @@ fn kitty_setting_toggle_preserves_partial_sync_markers_and_discards_held_command
             assert!(e.output_deadline().is_none());
         }
         for split in 1..ESU.len() {
+            let graphics = GraphicsRuntime::new(initially_enabled);
             let (tx, _rx) = channel();
-            let mut e = open_engine(20, 5, tx, 64 * 1024);
-            e.kitty_pipeline.set(initially_enabled);
+            let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
             e.advance(BSU);
             e.advance(b"A");
             e.advance(&kitty_command("c=1,r=1"));
             e.advance(b"B");
             e.advance(&ESU[..split]);
             assert!(!e.screen_rows()[0].contains('A'));
-            e.kitty_pipeline.set(!initially_enabled);
+            graphics.kitty_pipeline.set(!initially_enabled);
             let mut rest = ESU[split..].to_vec();
             rest.push(b'C');
             e.advance(&rest);
@@ -1756,15 +1527,15 @@ fn kitty_setting_toggle_preserves_partial_sync_markers_and_discards_held_command
             assert!(!e.has_kitty_graphics());
             assert!(e.output_deadline().is_none());
         }
+        let graphics = GraphicsRuntime::new(initially_enabled);
         let (tx, _rx) = channel();
-        let mut e = open_engine(20, 5, tx, 64 * 1024);
-        e.kitty_pipeline.set(initially_enabled);
+        let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
         e.advance(BSU);
         e.advance(b"A");
         e.advance(&kitty_command("c=1,r=1"));
         e.advance(b"B");
         let deadline = e.output_deadline().unwrap();
-        e.kitty_pipeline.set(!initially_enabled);
+        graphics.kitty_pipeline.set(!initially_enabled);
         assert!(e.expire_output(deadline));
         assert!(e.screen_rows()[0].starts_with("AB"));
         assert!(!e.has_kitty_graphics());
@@ -1776,38 +1547,39 @@ fn kitty_setting_toggle_discards_partial_apc_and_transfer_but_preserves_text() {
     let command = kitty_command("c=1,r=1,C=1");
     for initially_enabled in [false, true] {
         for split in 1..command.len() {
+            let graphics = GraphicsRuntime::new(initially_enabled);
             let (tx, _rx) = channel();
-            let mut e = open_engine(20, 5, tx, 64 * 1024);
-            e.kitty_pipeline.set(initially_enabled);
+            let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
             e.advance(&command[..split]);
-            e.kitty_pipeline.set(!initially_enabled);
+            graphics.kitty_pipeline.set(!initially_enabled);
             e.advance(&command[split..]);
             e.advance(b"X");
             assert!(e.screen_rows()[0].starts_with('X'), "split {split}");
             assert!(!e.has_kitty_graphics(), "split {split}");
         }
         for split in 1.."日".len() {
+            let graphics = GraphicsRuntime::new(initially_enabled);
             let (tx, _rx) = channel();
-            let mut e = open_engine(20, 5, tx, 64 * 1024);
-            e.kitty_pipeline.set(initially_enabled);
+            let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
             // Force the graphics slow path when enabled, including UTF8 carry.
             let mut first = b"\x1b_Ga=d,q=2;\x1b\\".to_vec();
             first.extend_from_slice(&"日".as_bytes()[..split]);
             e.advance(&first);
-            e.kitty_pipeline.set(!initially_enabled);
+            graphics.kitty_pipeline.set(!initially_enabled);
             e.advance(&"日".as_bytes()[split..]);
             e.advance(b"X");
             assert!(e.screen_rows()[0].starts_with("日X"));
         }
     }
+    let graphics = GraphicsRuntime::for_tests();
     let (tx, _rx) = channel();
-    let mut e = open_engine(20, 5, tx, 64 * 1024);
+    let mut e = open_engine_with_graphics(20, 5, tx, 64 * 1024, graphics.clone());
     e.advance(b"\x1b_Ga=T,f=24,s=2,v=1,i=5,c=1,r=1,C=1,q=2,m=1;AAAA\x1b\\");
-    let generation = e.kitty_pipeline.generation();
-    e.kitty_pipeline.set(true);
-    assert_eq!(e.kitty_pipeline.generation(), generation);
-    e.kitty_pipeline.set(false);
-    e.kitty_pipeline.set(true);
+    let generation = graphics.kitty_pipeline.generation();
+    graphics.kitty_pipeline.set(true);
+    assert_eq!(graphics.kitty_pipeline.generation(), generation);
+    graphics.kitty_pipeline.set(false);
+    graphics.kitty_pipeline.set(true);
     e.advance(b"\x1b_Gm=0;AAAA\x1b\\");
     assert!(!e.has_kitty_graphics());
     e.advance(&command);
@@ -1842,9 +1614,10 @@ fn kitty_nested_bsu_keeps_graphics_and_cursor_order_across_reads() {
 
 #[test]
 fn kitty_crop_and_sync_query_use_effective_state() {
+    let graphics = GraphicsRuntime::for_tests();
+    graphics.runtime_cells.set(10, 10);
     let (tx, rx) = channel();
-    let mut e = open_engine(20, 8, tx, 64 * 1024);
-    e.set_runtime_cell_pixels(10, 10);
+    let mut e = open_engine_with_graphics(20, 8, tx, 64 * 1024, graphics);
     e.advance(BSU);
     e.advance(b"\x1b_Ga=q,i=3;AAAA\x1b\\");
     assert!(rx.try_recv().is_ok(), "query replies before ESU/timeout");
@@ -1887,13 +1660,13 @@ fn kitty_visible_delete_preserves_scrollback_and_retransmit_unplaces() {
 #[test]
 fn kitty_worker_observes_geometry_before_accept_and_each_output_batch() {
     for old in [(0, 0), (20, 20)] {
-        let cells = crate::terminal::kitty_graphics::current_runtime_cells();
+        let graphics = GraphicsRuntime::for_tests();
+        graphics.runtime_cells.set(old.0, old.1);
         let (tx, _rx) = channel();
-        let mut e = open_engine(20, 8, tx, 64 * 1024);
-        e.set_runtime_cell_pixels(old.0, old.1);
+        let mut e = open_engine_with_graphics(20, 8, tx, 64 * 1024, graphics.clone());
         // Simulate the worker waiting after creating an engine but before
         // the app accepts it. It already shares the foreground source.
-        crate::terminal::kitty_graphics::install_runtime_cells((10, 10));
+        graphics.runtime_cells.set(10, 10);
         let mut payload = Vec::new();
         // 20x10 RGBA = 800 bytes, represented by 1068 base64 bytes.
         payload.extend(std::iter::repeat_n(b'A', 1067));
@@ -1903,10 +1676,9 @@ fn kitty_worker_observes_geometry_before_accept_and_each_output_batch() {
         cmd.extend_from_slice(b"\x1b\\");
         e.advance(&cmd);
         assert_eq!((e.cursor().x, e.cursor().y), (2, 1));
-        crate::terminal::kitty_graphics::install_runtime_cells((5, 5));
+        graphics.runtime_cells.set(5, 5);
         e.advance(&cmd);
         assert_eq!((e.cursor().x, e.cursor().y), (6, 3));
-        crate::terminal::kitty_graphics::install_runtime_cells(cells);
     }
 }
 
@@ -2402,7 +2174,7 @@ fn osc7501_reports_are_coalesced_and_query_echoes_terminator() {
     engine.advance(
         b"\x1b]7501;state=working:app=build:progress=40\x07\x1b]7501;state=done:app=build\x1b\\",
     );
-    let store = engine.take_pending_program_status().unwrap();
+    let store = take_pending_program_status(&engine).unwrap();
     let record = store.effective().unwrap();
     assert_eq!(
         record.state,
@@ -2420,14 +2192,12 @@ fn osc7501_prompt_and_invalid_control_clear_transient_state() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
     engine.advance(b"\x1b]7501;state=working\x07");
-    assert!(engine.take_pending_program_status().is_some());
+    assert!(take_pending_program_status(&engine).is_some());
     engine.advance(b"\x1b]133;A\x07");
-    assert!(engine
-        .take_pending_program_status()
-        .is_some_and(|store| store.is_empty()));
+    assert!(take_pending_program_status(&engine).is_some_and(|store| store.is_empty()));
 
     engine.advance(b"\x1b]7501;state=wo\x01rking\x07");
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
 }
 
 #[test]
@@ -2438,18 +2208,18 @@ fn osc7501_snapshot_reduces_bursts_without_losing_clears() {
         engine.advance(format!("\x1b]7501;state=working:id=worker/{i}\x07").as_bytes());
     }
     engine.advance(b"\x1b]7501;state=clear:id=worker\x07\x1b]7501;state=done:id=worker\x07");
-    let store = engine.take_pending_program_status().unwrap();
+    let store = take_pending_program_status(&engine).unwrap();
     assert_eq!(store.records().count(), 1);
     assert_eq!(
         store.effective().unwrap().state,
         crate::terminal::program_status::ProgramState::Done
     );
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
     // Invalid replacements leave all existing metadata untouched.
     engine.advance(b"\x1b]7501;state=error:id=worker:msg=YQ=\x07");
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
     engine.advance(b"\x1b]7501;state=clear\x07");
-    assert!(engine.take_pending_program_status().unwrap().is_empty());
+    assert!(take_pending_program_status(&engine).unwrap().is_empty());
 }
 
 #[test]
@@ -2457,16 +2227,16 @@ fn osc7501_non_utf8_ids_cannot_clear_root() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
     engine.advance(b"\x1b]7501;state=working\x07");
-    engine.take_pending_program_status();
+    take_pending_program_status(&engine);
     engine.advance(b"\x1b]7501;state=clear:id=\xff\x07");
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
     let mut bytes = b"\x1b]7501;state=done:msg=".to_vec();
     bytes.extend(std::iter::repeat_n(0xff, 2733));
     bytes.push(7);
     engine.advance(&bytes);
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
     engine.advance(b"\x1b]7501;state=idle:id=child\x07");
-    let store = engine.take_pending_program_status().unwrap();
+    let store = take_pending_program_status(&engine).unwrap();
     assert_eq!(store.records().count(), 2);
 }
 
@@ -2476,24 +2246,23 @@ fn osc7501_reset_prompt_alternate_and_exit_lifetimes() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
     engine.advance(b"\x1b]7501;state=done:id=result\x07\x1b]7501;state=blocked:id=work\x07");
-    engine.take_pending_program_status();
+    take_pending_program_status(&engine);
     engine.advance(b"\x1b[?1049h\x1b[?1049l\x1b[!p");
-    assert!(engine.take_pending_program_status().is_none());
-    engine.program_status_process_exited();
-    let store = engine.take_pending_program_status().unwrap();
+    assert!(take_pending_program_status(&engine).is_none());
+    engine.program_status().unwrap().process_exited();
+    let store = take_pending_program_status(&engine).unwrap();
     assert_eq!(store.records().count(), 1);
     assert_eq!(store.effective().unwrap().state, ProgramState::Done);
     engine.advance(b"\x1b]7501;state=working:id=work\x07\x1b]133;A;cl=m\x1b\\");
     assert_eq!(
-        engine
-            .take_pending_program_status()
+        take_pending_program_status(&engine)
             .unwrap()
             .records()
             .count(),
         1
     );
     engine.advance(b"\x1bc");
-    assert!(engine.take_pending_program_status().unwrap().is_empty());
+    assert!(take_pending_program_status(&engine).unwrap().is_empty());
 }
 
 #[test]
@@ -2502,11 +2271,10 @@ fn osc7501_wire_limits_fragmentation_and_control_pairs() {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
     engine.advance(b"\x1b]7501;state=done\x1b");
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
     engine.advance(b"\\");
     assert_eq!(
-        engine
-            .take_pending_program_status()
+        take_pending_program_status(&engine)
             .unwrap()
             .effective()
             .unwrap()
@@ -2514,11 +2282,10 @@ fn osc7501_wire_limits_fragmentation_and_control_pairs() {
         ProgramState::Done
     );
     engine.advance(b"\x1b]7501;state=blocked\x1b[31m");
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
     engine.advance(b"\x1b]7501;invalid=bad;pair:state=wo\x01rking:state=idle\x07");
     assert_eq!(
-        engine
-            .take_pending_program_status()
+        take_pending_program_status(&engine)
             .unwrap()
             .effective()
             .unwrap()
@@ -2530,10 +2297,10 @@ fn osc7501_wire_limits_fragmentation_and_control_pairs() {
         let sequence = format!("\x1b]7501;{body}{terminator}");
         assert_eq!(sequence.len(), 4096);
         engine.advance(sequence.as_bytes());
-        assert!(engine.take_pending_program_status().is_some());
+        assert!(take_pending_program_status(&engine).is_some());
         let oversized = format!("\x1b]7501;{body}a{terminator}");
         engine.advance(oversized.as_bytes());
-        assert!(engine.take_pending_program_status().is_none());
+        assert!(take_pending_program_status(&engine).is_none());
     }
     engine.advance(b"\x1b]7501;?\x1b\\\x1b[c");
     assert_eq!(recv_bytes(&rx), b"\x1b]7501;?\x1b\\");
@@ -2545,11 +2312,11 @@ fn osc7501_command_start_discards_only_previous_command_results() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut engine = open_engine(80, 24, tx, budget_for_rows(80, 1000));
     engine.advance(b"\x1b]7501;state=done:id=old\x07\x1b]133;A\x07\x1b]7501;state=error:id=fresh\x07\x1b]133;C\x07");
-    let store = engine.take_pending_program_status().unwrap();
+    let store = take_pending_program_status(&engine).unwrap();
     assert_eq!(store.records().count(), 1);
     assert_eq!(store.records().next().unwrap().id, "fresh");
     engine.advance(b"\x1b]133;A\x07\x1b]133;C\x07");
-    assert!(engine.take_pending_program_status().unwrap().is_empty());
+    assert!(take_pending_program_status(&engine).unwrap().is_empty());
 }
 
 #[test]
@@ -2660,15 +2427,13 @@ fn a_prompt_that_only_leaves_a_result_behind_reaches_the_app() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let mut engine = open_engine(20, 5, tx, budget_for_rows(20, 20));
     engine.advance(b"\x1b]7501;state=done\x07");
-    let store = engine.take_pending_program_status().unwrap();
+    let store = take_pending_program_status(&engine).unwrap();
     assert!(store.has_current_reports());
     engine.advance(b"\x1b]133;A\x07");
-    let store = engine
-        .take_pending_program_status()
-        .expect("losing authority is a change");
+    let store = take_pending_program_status(&engine).expect("losing authority is a change");
     assert!(!store.is_empty() && !store.has_current_reports());
     engine.advance(b"\x1b]133;A\x07");
-    assert!(engine.take_pending_program_status().is_none());
+    assert!(take_pending_program_status(&engine).is_none());
 }
 
 #[test]

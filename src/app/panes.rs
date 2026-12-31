@@ -83,6 +83,7 @@ impl App {
             &shell,
             history_budget_bytes,
             self.pane_appearance,
+            &self.graphics,
         ) {
             Ok(pane) => {
                 let cmd = pane.command.clone();
@@ -142,6 +143,7 @@ impl App {
             &shell,
             history_budget_bytes,
             self.pane_appearance,
+            &self.graphics,
         );
         let cmd = pane.command.clone();
         self.panes.insert(id, pane);
@@ -175,6 +177,7 @@ impl App {
                 a,
                 history_budget_bytes,
                 self.pane_appearance,
+                &self.graphics,
             ),
             None => Pane::spawn(
                 id,
@@ -186,6 +189,7 @@ impl App {
                 &shell,
                 history_budget_bytes,
                 self.pane_appearance,
+                &self.graphics,
             ),
         };
         match spawned {

@@ -15,13 +15,15 @@ use alacritty_terminal::vte::ansi::{
 use ratatui::style::{Color, Modifier};
 
 use super::{
-    AlignedRows, ClaudeComposerEvidence, CodexComposerRegion, Cursor, CursorAppearance,
-    CursorShape, DamageCell, DamageHyperlink, DamageKind, DamageRow, DamageSnapshot,
-    HistoryMetrics, LinkedCellVisitor, RenderCell, RetainedRowLayout, VtEngine, ALIGNED_WIDE_CELL,
+    AlignedRows, Cursor, CursorAppearance, CursorShape, DamageCell, DamageHyperlink, DamageKind,
+    DamageRow, DamageSnapshot, HistoryMetrics, LinkedCellVisitor, LiveGrid, ProgramStatusHandle,
+    ProgramStatusSlot, ProgramStatusSlotState, RenderCell, RetainedRowLayout, VtEngine,
+    ALIGNED_WIDE_CELL,
 };
 use crate::terminal::appearance::PaneAppearance;
 use crate::terminal::backend::{CaptureMode, CaptureResult};
 use crate::terminal::keyboard::{KeyboardProtocol, KittyKeyboardFlags};
+use crate::terminal::kitty_graphics::GraphicsRuntime;
 use crate::terminal::pty::{InputAction, InputSender};
 
 #[derive(Default)]
@@ -37,15 +39,6 @@ type TitleSlot = Arc<Mutex<TitleState>>;
 
 /// Latest OSC 52 store request from the child, drained by the app loop.
 type ClipboardSlot = Arc<Mutex<Option<String>>>;
-
-#[derive(Default)]
-struct ProgramStatusSlotState {
-    records: crate::terminal::program_status::ProgramStatusStore,
-    changed: bool,
-}
-
-/// Bounded terminal metadata, reduced in wire order; App consumes a snapshot.
-type ProgramStatusSlot = Arc<Mutex<ProgramStatusSlotState>>;
 
 /// Receives terminal-generated responses (cursor reports, device attributes,
 /// etc.) and forwards them back to the child via the shared write channel.
@@ -276,15 +269,13 @@ pub struct AlacrittyEngine {
     damage_line_indices: Vec<u16>,
     damage_rows: Vec<DamageRow>,
     graphics: crate::terminal::kitty_graphics::PaneGraphics,
-    host_draw: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
+    graphics_runtime: GraphicsRuntime,
     kitty_generation: u64,
     /// VTE owns a partial escape/codepoint or sync that began before enable.
     kitty_handoff: bool,
     /// A command split by a graphics toggle finishes without a hidden-image
     /// marker; the marker returns at the next VTE ground state.
     hidden_image_marker_paused: bool,
-    runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     /// Bytes and graphics commands held until CSI ?2026 l, in arrival order.
     sync_hold: Option<Vec<HeldPiece>>,
     sync_held_bytes: usize,
@@ -316,21 +307,41 @@ impl AlacrittyEngine {
         resp_tx: impl Into<InputSender>,
         history_budget_bytes: usize,
     ) -> Self {
-        Self::with_appearance(
+        Self::with_graphics(
             cols,
             rows,
             resp_tx,
             history_budget_bytes,
             PaneAppearance::default(),
+            GraphicsRuntime::default(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_appearance(
         cols: u16,
         rows: u16,
         resp_tx: impl Into<InputSender>,
         history_budget_bytes: usize,
         initial_appearance: PaneAppearance,
+    ) -> Self {
+        Self::with_graphics(
+            cols,
+            rows,
+            resp_tx,
+            history_budget_bytes,
+            initial_appearance,
+            GraphicsRuntime::default(),
+        )
+    }
+
+    pub(crate) fn with_graphics(
+        cols: u16,
+        rows: u16,
+        resp_tx: impl Into<InputSender>,
+        history_budget_bytes: usize,
+        initial_appearance: PaneAppearance,
+        graphics_runtime: GraphicsRuntime,
     ) -> Self {
         let resp_tx = resp_tx.into();
         let dims = Dims {
@@ -364,9 +375,8 @@ impl AlacrittyEngine {
         term.set_deferred_history_maintenance(true);
         // VTE only sees a Kitty image command while graphics are off: the
         // graphics pipeline consumes them while the setting is on.
-        term.set_hidden_image_marker(Some(crate::terminal::kitty_graphics::hidden_image_marker));
-        let kitty_pipeline = crate::terminal::kitty_graphics::current_kitty_pipeline();
-        let kitty_generation = kitty_pipeline.generation();
+        term.set_hidden_image_marker(Some(graphics_runtime.hidden_image_marker_callback()));
+        let kitty_generation = graphics_runtime.kitty_pipeline.generation();
         AlacrittyEngine {
             term,
             parser: Processor::new(),
@@ -384,12 +394,10 @@ impl AlacrittyEngine {
             damage_line_indices: Vec::new(),
             damage_rows: Vec::new(),
             graphics: crate::terminal::kitty_graphics::PaneGraphics::default(),
-            host_draw: crate::terminal::kitty_graphics::current_host_draw(),
-            kitty_pipeline,
+            graphics_runtime,
             kitty_generation,
             kitty_handoff: false,
             hidden_image_marker_paused: false,
-            runtime_cells: crate::terminal::kitty_graphics::runtime_source(),
             sync_hold: None,
             sync_held_bytes: 0,
             plain_prefix: Vec::new(),
@@ -416,21 +424,6 @@ impl AlacrittyEngine {
             kitty_keyboard: true,
             ..Config::default()
         });
-    }
-
-    /// A solid full-width `─` line, as agents draw above and below their input.
-    fn row_is_rail(&self, row: usize) -> bool {
-        let grid = self.term.grid();
-        let cols = grid.columns();
-        let mut rails = 0;
-        for col in 0..cols {
-            match grid[Line(row as i32)][Column(col)].c {
-                '─' => rails += 1,
-                ' ' | '\0' => {}
-                _ => return false,
-            }
-        }
-        rails >= cols - 2
     }
 
     fn write_retained_row(&self, index: usize, output: &mut String) -> bool {
@@ -767,151 +760,12 @@ impl VtEngine for AlacrittyEngine {
         }
     }
 
-    fn codex_composer_region(&self) -> Option<CodexComposerRegion> {
-        let grid = self.term.grid();
-        if grid.display_offset() != 0 {
-            return None;
-        }
-
-        let rows = grid.screen_lines();
-        let cols = grid.columns();
-        if rows < 3 || cols < 4 {
-            return None;
-        }
-
-        let cursor = grid.cursor.point.line.0.max(0) as usize;
-        if cursor >= rows {
-            return None;
-        }
-        let row_is_blank = |row: usize| {
-            (0..cols).all(|col| {
-                let c = grid[Line(row as i32)][Column(col)].c;
-                c == '\0' || c == ' '
-            })
+    fn inspect_live_grid(&self, f: &mut dyn FnMut(&dyn LiveGrid)) {
+        let view = AlacrittyLiveGrid {
+            grid: self.term.grid(),
+            cursor_shown: self.term.mode().contains(TermMode::SHOW_CURSOR),
         };
-        let row_has_prompt =
-            |row: usize| (0..cols.min(3)).any(|col| grid[Line(row as i32)][Column(col)].c == '›');
-
-        let prompt = (cursor.saturating_sub(8)..=cursor)
-            .rev()
-            .find(|&row| row_has_prompt(row))?;
-        let top = prompt.checked_sub(1)?;
-        // Codex draws rails instead of blank padding rows when it cannot read
-        // the terminal's background colour. Both edges must be the same kind.
-        let ruled = self.row_is_rail(top);
-        let row_is_edge = |row: usize| {
-            if ruled {
-                self.row_is_rail(row)
-            } else {
-                row_is_blank(row)
-            }
-        };
-        if !row_is_edge(top) || (prompt..=cursor).any(|row| row_is_blank(row) || row_is_edge(row)) {
-            return None;
-        }
-
-        let bottom_limit = (cursor + 8).min(rows - 1);
-        let bottom = ((cursor + 1)..=bottom_limit).find(|&row| row_is_edge(row))?;
-        Some(CodexComposerRegion {
-            top: top as u16,
-            bottom: bottom as u16,
-        })
-    }
-
-    fn claude_composer_evidence(&self) -> ClaudeComposerEvidence {
-        let grid = self.term.grid();
-        if grid.display_offset() != 0 {
-            return ClaudeComposerEvidence::Absent;
-        }
-        let rows = grid.screen_lines();
-        let cols = grid.columns();
-        if rows < 3 || cols < 8 {
-            return ClaudeComposerEvidence::Absent;
-        }
-        let cursor = grid.cursor.point.line.0.max(0) as usize;
-        if cursor >= rows {
-            return ClaudeComposerEvidence::Absent;
-        }
-
-        // Claude's input is between two solid full-width rails. Its theme
-        // picker also has a selected `❯` item, but not this live geometry.
-        let row_has_prompt = |row: usize| {
-            (0..cols.min(3)).any(|col| matches!(grid[Line(row as i32)][Column(col)].c, '❯' | '>'))
-        };
-        // Bound the search by the visible grid, not an arbitrary input height.
-        // A typed divider is not an upper rail: the rail must be immediately
-        // followed by Claude's prompt marker. Continue past divider text.
-        let Some(top) = (0..cursor)
-            .rev()
-            .find(|&top| row_has_prompt(top + 1) && self.row_is_rail(top))
-        else {
-            return ClaudeComposerEvidence::Absent;
-        };
-        let prompt = top + 1;
-
-        if !((cursor + 1)..rows).any(|row| self.row_is_rail(row)) {
-            return ClaudeComposerEvidence::Absent;
-        }
-
-        // A rail between the prompt and cursor can be either the closing rail
-        // of a stale compact composer or literal divider text inside a current
-        // multiline input. Their VT cells are identical, so preserve the
-        // ambiguity for a trusted Claude lifecycle event to resolve.
-        if ((prompt + 1)..=cursor).any(|row| self.row_is_rail(row)) {
-            ClaudeComposerEvidence::Ambiguous
-        } else {
-            ClaudeComposerEvidence::Ready
-        }
-    }
-
-    fn opencode_composer_ready(&self) -> bool {
-        let grid = self.term.grid();
-        if grid.display_offset() != 0 || !self.term.mode().contains(TermMode::SHOW_CURSOR) {
-            return false;
-        }
-        let rows = grid.screen_lines();
-        let cols = grid.columns();
-        if rows < 5 || cols < 16 {
-            return false;
-        }
-        let cursor = grid.cursor.point;
-        let row = cursor.line.0.max(0) as usize;
-        let col = cursor.column.0;
-        if row >= rows || col < 3 || col >= cols - 1 {
-            return false;
-        }
-        let symbol = |row: usize, col: usize| grid[Line(row as i32)][Column(col)].c;
-
-        // OpenCode draws a left rail beside the editable area and a wide
-        // lower edge. The cursor must be *inside* that live box: a welcome
-        // screen, old transcript, or partially painted frame is not enough.
-        for rail in (0..col).rev() {
-            if symbol(row, rail) != '┃' || col < rail + 2 {
-                continue;
-            }
-            let mut top = row;
-            while top > 0 && symbol(top - 1, rail) == '┃' {
-                top -= 1;
-            }
-            let mut bottom = row;
-            while bottom + 1 < rows && symbol(bottom + 1, rail) == '┃' {
-                bottom += 1;
-            }
-            if bottom - top < 2 || bottom + 1 >= rows {
-                continue;
-            }
-            let edge = bottom + 1;
-            let underline = (rail + 1..cols)
-                .take_while(|&col| symbol(edge, col) == '▀')
-                .count();
-            // A blank row can be an unfinished redraw, even when a transparent
-            // theme would also render a blank edge. Fail closed without a
-            // measured lower border, and keep the cursor inside that border.
-            if symbol(edge, rail) == '╹' && underline >= 16 && col <= rail + underline {
-                return true;
-            }
-        }
-        false
+        f(&view);
     }
 
     fn for_each_cell(&self, f: &mut dyn FnMut(u16, u16, &str, RenderCell)) {
@@ -1020,7 +874,10 @@ impl VtEngine for AlacrittyEngine {
         }
 
         let cursor = self.cursor();
-        let composer_region = self.codex_composer_region();
+        let composer_region = crate::detect::codex_composer_region(&AlacrittyLiveGrid {
+            grid: self.term.grid(),
+            cursor_shown: self.term.mode().contains(TermMode::SHOW_CURSOR),
+        });
         let scroll_offset = self.term.grid().display_offset();
         let columns = self.term.grid().columns();
         let too_large = self.damage_line_indices.len() > MAX_PARTIAL_DAMAGE_ROWS
@@ -1501,55 +1358,11 @@ impl VtEngine for AlacrittyEngine {
             .and_then(|mut pending| pending.take())
     }
 
-    fn take_pending_program_status(
-        &mut self,
-    ) -> Option<crate::terminal::program_status::ProgramStatusStore> {
-        self.response_tx.rearm_program_status();
-        let mut pending = self.program_status.lock().ok()?;
-        if !std::mem::take(&mut pending.changed) {
-            return None;
-        }
-        Some(pending.records.clone())
-    }
-
-    fn program_status_state(&self) -> Option<crate::ui::theme::State> {
-        self.program_status
-            .lock()
-            .ok()?
-            .records
-            .effective_projection()
-            .map(|(state, _, _)| state)
-    }
-
-    fn program_status_revision(&self) -> u64 {
-        self.program_status
-            .lock()
-            .map(|slot| slot.records.revision())
-            .unwrap_or(0)
-    }
-
-    fn program_status_revision_before(&self, clock: std::time::Duration) -> Option<u64> {
-        self.program_status
-            .lock()
-            .ok()?
-            .records
-            .revision_before(clock)
-    }
-
-    fn program_status_process_exited_through(&mut self, boundary: u64) {
-        if let Ok(mut pending) = self.program_status.lock() {
-            pending.records.clear_transient_through(boundary);
-            pending.changed = true;
-            self.response_tx.mark_program_status_pending();
-        }
-    }
-
-    fn program_status_process_exited(&mut self) {
-        if let Ok(mut pending) = self.program_status.lock() {
-            pending.records.clear_transient();
-            pending.changed = true;
-            self.response_tx.mark_program_status_pending();
-        }
+    fn program_status(&self) -> Option<ProgramStatusHandle> {
+        Some(ProgramStatusHandle::new(
+            self.program_status.clone(),
+            self.response_tx.clone(),
+        ))
     }
 
     #[cfg(test)]
@@ -1851,12 +1664,9 @@ impl VtEngine for AlacrittyEngine {
 
     #[cfg(test)]
     fn host_graphics_ready(&self) -> bool {
-        self.host_draw.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn set_runtime_cell_pixels(&mut self, width: u16, height: u16) {
-        self.runtime_cells.set(width, height);
+        self.graphics_runtime
+            .host_draw
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn retained_kitty_images(&self) -> Vec<(u32, u64)> {
@@ -1947,7 +1757,7 @@ impl AlacrittyEngine {
     }
 
     fn reconcile_kitty_pipeline(&mut self) {
-        let generation = self.kitty_pipeline.generation();
+        let generation = self.graphics_runtime.kitty_pipeline.generation();
         if generation == self.kitty_generation {
             return;
         }
@@ -1979,7 +1789,7 @@ impl AlacrittyEngine {
         if self.hidden_image_marker_paused && self.parser.is_ground() {
             self.hidden_image_marker_paused = false;
             self.term.set_hidden_image_marker(Some(
-                crate::terminal::kitty_graphics::hidden_image_marker,
+                self.graphics_runtime.hidden_image_marker_callback(),
             ));
         }
     }
@@ -2036,8 +1846,11 @@ impl AlacrittyEngine {
         // Output may move/reset rows. Never commit a mixed-generation scan.
         self.gc_active = false;
         self.gc_live.clear();
-        self.graphics
-            .set_queries_enabled(self.host_draw.load(std::sync::atomic::Ordering::Acquire));
+        self.graphics.set_queries_enabled(
+            self.graphics_runtime
+                .host_draw
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         let events = self.graphics.drain(bytes);
         for event in events {
             match event {
@@ -2240,7 +2053,7 @@ impl AlacrittyEngine {
 
     fn apply_graphics_action(&mut self, action: crate::terminal::kitty_graphics::GraphicsAction) {
         use crate::terminal::kitty_graphics::GraphicsAction;
-        let (runtime_width, runtime_height) = self.runtime_cells.get();
+        let (runtime_width, runtime_height) = self.graphics_runtime.runtime_cells.get();
         match action {
             GraphicsAction::None => {}
             GraphicsAction::Reply(bytes) => {
@@ -2505,6 +2318,44 @@ fn map_flags(fl: Flags) -> Modifier {
         m |= Modifier::CROSSED_OUT;
     }
     m
+}
+
+struct AlacrittyLiveGrid<'a> {
+    grid: &'a alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cursor_shown: bool,
+}
+
+impl LiveGrid for AlacrittyLiveGrid<'_> {
+    fn rows(&self) -> usize {
+        self.grid.screen_lines()
+    }
+
+    fn cols(&self) -> usize {
+        self.grid.columns()
+    }
+
+    fn display_offset(&self) -> usize {
+        self.grid.display_offset()
+    }
+
+    fn cursor_row(&self) -> usize {
+        self.grid.cursor.point.line.0.max(0) as usize
+    }
+
+    fn cursor_col(&self) -> usize {
+        self.grid.cursor.point.column.0
+    }
+
+    fn cursor_shown(&self) -> bool {
+        self.cursor_shown
+    }
+
+    fn cell_char(&self, row: usize, col: usize) -> char {
+        if row >= self.grid.screen_lines() || col >= self.grid.columns() {
+            return '\0';
+        }
+        self.grid[Line(row as i32)][Column(col)].c
+    }
 }
 
 #[cfg(test)]

@@ -833,7 +833,12 @@ fn osc7501_old_producer_binding_survives_new_agent_detection() {
     );
     app.apply_proc_scan(Some(HashMap::from([(root, vec!["codex".into()])])));
     assert!(app.status[&pane].program_status.is_none());
-    assert!(engine.lock().unwrap().program_status_state().is_none());
+    assert!(engine
+        .lock()
+        .unwrap()
+        .program_status()
+        .and_then(|status| status.state())
+        .is_none());
 }
 
 #[test]
@@ -1381,7 +1386,12 @@ fn osc7501_exited_results_do_not_bypass_replacement_prompt_checks() {
     app.handle_event(AppEvent::PtyData(pane));
     app.detect_tick(now + Duration::from_millis(400));
     assert_eq!(app.status[&pane].state, State::Blocked);
-    assert!(engine.lock().unwrap().program_status_state().is_some());
+    assert!(engine
+        .lock()
+        .unwrap()
+        .program_status()
+        .and_then(|status| status.state())
+        .is_some());
     assert!(!app.agent_prompt_is_ready(pane, false));
     // A fresh blocked report keeps refusing input under restored authority.
     engine

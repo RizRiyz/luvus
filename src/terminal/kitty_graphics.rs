@@ -5,7 +5,6 @@
 //! is a grid cell that reads as one ordinary space and remembers which part of
 //! the image it shows; neither the character nor its marks reach the host.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,51 +27,84 @@ pub(crate) const GRAPHICS_FRAME_BUDGET: usize = 16 * 1024 * 1024;
 /// Grid reflow uses this range for anchors that do not exist yet.
 pub(crate) const GRAPHICS_TEMP_ANCHOR: u64 = 1 << 62;
 
-thread_local! {
-    static HOST_DRAW: RefCell<Arc<AtomicBool>> =
-        RefCell::new(Arc::new(AtomicBool::new(false)));
-    // Unit tests parse graphics unless an app installs its own flag. An app
-    // flag follows `config.kitty_graphics`, which is off by default.
-    static KITTY_PIPELINE: RefCell<Arc<KittyPipeline>> =
-        RefCell::new(Arc::new(KittyPipeline::new(cfg!(test))));
-    static RUNTIME_CELLS: RefCell<Arc<RuntimeCells>> = RefCell::new(Arc::new(RuntimeCells::default()));
-}
-
 /// Localized text a pane shows where an image was sent while graphics are off.
 /// Read only when a program displays an image, so a language change also
-/// applies to panes that already exist.
-/// Parallel unit tests keep their own language.
-#[cfg(not(test))]
-static HIDDEN_IMAGE_MARKER: std::sync::RwLock<&'static str> = std::sync::RwLock::new("");
-#[cfg(test)]
-thread_local! {
-    static HIDDEN_IMAGE_MARKER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
-}
+/// applies to panes that already exist. Shared explicitly through
+/// [`GraphicsRuntime`] so parallel tests and multiple apps never contend on
+/// global state.
+pub(crate) struct HiddenImageMarker(std::sync::RwLock<&'static str>);
 
-pub(crate) fn set_hidden_image_marker(text: &'static str) {
-    #[cfg(not(test))]
-    if let Ok(mut marker) = HIDDEN_IMAGE_MARKER.write() {
-        *marker = text;
-    }
-    #[cfg(test)]
-    HIDDEN_IMAGE_MARKER.with(|marker| marker.set(text));
-}
-
-pub(crate) fn hidden_image_marker() -> &'static str {
-    #[cfg(not(test))]
-    let text = HIDDEN_IMAGE_MARKER.read().map_or("", |marker| *marker);
-    #[cfg(test)]
-    let text = HIDDEN_IMAGE_MARKER.with(std::cell::Cell::get);
-    if text.is_empty() {
-        crate::i18n::EN.image_hidden
-    } else {
-        text
+impl Default for HiddenImageMarker {
+    fn default() -> Self {
+        Self(std::sync::RwLock::new(""))
     }
 }
 
-/// Engines created on this thread share the server's host-draw flag.
-pub(crate) fn install_host_draw(flag: Arc<AtomicBool>) {
-    HOST_DRAW.with(|slot| *slot.borrow_mut() = flag);
+impl HiddenImageMarker {
+    pub(crate) fn set(&self, text: &'static str) {
+        if let Ok(mut marker) = self.0.write() {
+            *marker = text;
+        }
+    }
+
+    pub(crate) fn get(&self) -> &'static str {
+        let text = self.0.read().map_or("", |marker| *marker);
+        if text.is_empty() {
+            crate::i18n::EN.image_hidden
+        } else {
+            text
+        }
+    }
+}
+
+/// Explicit shared runtime state for Kitty graphics, passed at engine and pane
+/// creation instead of thread-local globals.
+#[derive(Clone)]
+pub(crate) struct GraphicsRuntime {
+    pub(crate) host_draw: Arc<AtomicBool>,
+    pub(crate) kitty_pipeline: Arc<KittyPipeline>,
+    pub(crate) runtime_cells: Arc<RuntimeCells>,
+    hidden_image_marker: Arc<HiddenImageMarker>,
+}
+
+impl GraphicsRuntime {
+    pub(crate) fn new(kitty_enabled: bool) -> Self {
+        Self {
+            host_draw: Arc::new(AtomicBool::new(false)),
+            kitty_pipeline: Arc::new(KittyPipeline::new(kitty_enabled)),
+            runtime_cells: Arc::new(RuntimeCells::default()),
+            hidden_image_marker: Arc::new(HiddenImageMarker::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new(true)
+    }
+
+    pub(crate) fn set_hidden_image_marker(&self, text: &'static str) {
+        self.hidden_image_marker.set(text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hidden_image_marker(&self) -> &'static str {
+        self.hidden_image_marker.get()
+    }
+
+    pub(crate) fn hidden_image_marker_callback(
+        &self,
+    ) -> Arc<dyn Fn() -> &'static str + Send + Sync> {
+        let marker = self.hidden_image_marker.clone();
+        Arc::new(move || marker.get())
+    }
+}
+
+impl Default for GraphicsRuntime {
+    fn default() -> Self {
+        // Unit tests parse graphics unless a test explicitly constructs a
+        // disabled runtime. Production apps pass `config.kitty_graphics`.
+        Self::new(cfg!(test))
+    }
 }
 
 /// Foreground runtime geometry is one atomic pair, independent of projection.
@@ -92,29 +124,6 @@ impl RuntimeCells {
         let pair = self.0.load(std::sync::atomic::Ordering::Acquire);
         ((pair >> 16) as u16, pair as u16)
     }
-}
-
-/// Bind construction on this thread to the app's current geometry source.
-pub(crate) fn install_runtime_source(cells: Arc<RuntimeCells>) {
-    RUNTIME_CELLS.with(|slot| *slot.borrow_mut() = cells);
-}
-
-pub(crate) fn runtime_source() -> Arc<RuntimeCells> {
-    RUNTIME_CELLS.with(|slot| slot.borrow().clone())
-}
-
-#[cfg(test)]
-pub(crate) fn install_runtime_cells(cells: (u16, u16)) {
-    runtime_source().set(cells.0, cells.1);
-}
-
-#[cfg(test)]
-pub(crate) fn current_runtime_cells() -> (u16, u16) {
-    runtime_source().get()
-}
-
-pub(crate) fn current_host_draw() -> Arc<AtomicBool> {
-    HOST_DRAW.with(|slot| slot.borrow().clone())
 }
 
 /// The low bit is the setting; the remaining bits fence partial transfers even
@@ -141,20 +150,6 @@ impl KittyPipeline {
             self.0.store(previous.wrapping_add(1), Ordering::Release);
         }
     }
-}
-
-/// Engines created on this thread share the server's Kitty-graphics switch.
-pub(crate) fn install_kitty_pipeline(flag: Arc<KittyPipeline>) {
-    KITTY_PIPELINE.with(|slot| *slot.borrow_mut() = flag);
-}
-
-pub(crate) fn current_kitty_pipeline() -> Arc<KittyPipeline> {
-    KITTY_PIPELINE.with(|slot| slot.borrow().clone())
-}
-
-#[cfg(test)]
-pub(crate) fn set_kitty_pipeline(enabled: bool) {
-    current_kitty_pipeline().set(enabled);
 }
 
 /// One scan. The slow path is only for a Kitty command or a synchronized-output
