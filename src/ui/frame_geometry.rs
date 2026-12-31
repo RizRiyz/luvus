@@ -401,6 +401,11 @@ impl FrameGeometry {
         self.clear_menu_frames(&[PopupId::Dock]);
     }
 
+    pub fn clear_search(&mut self) {
+        self.search_rects.clear();
+        self.search_scope_rects.clear();
+    }
+
     /// Active bar segment hits, empty if the bar mutated since this frame.
     pub fn bar_hits_for(&self, generation: u64) -> &[BarHit] {
         if self.bar_generation == generation {

@@ -620,6 +620,7 @@ impl App {
             file_action: None,
         };
         search.recommendations();
+        self.active_frame.clear_search();
         self.search = Some(search);
     }
 
@@ -707,6 +708,7 @@ impl App {
             self.close_file_menu();
         }
         self.search = None;
+        self.active_frame.clear_search();
     }
 
     pub fn toggle_search(&mut self) {
@@ -2198,5 +2200,115 @@ mod tests {
             match_display_spans("hit hit", "hit", true),
             vec![(0, 3), (4, 3)]
         );
+    }
+
+    #[test]
+    fn reopening_search_before_repaint_ignores_previous_hit_rects() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _env = crate::persist::test_env("fuzzy-search-reopen-stale-click");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        let path = app.workspaces[0].cwd.join("Cargo.toml");
+        let workspace_cwd = app.workspaces[0].cwd.clone();
+
+        app.open_search();
+        app.search.as_mut().unwrap().results = vec![SearchMatch {
+            entry: SearchEntry::new(
+                "session:old".into(),
+                SearchKind::Session,
+                "old-session".into(),
+                "session".into(),
+                [],
+                SearchTarget::Session {
+                    name: "old-session".into(),
+                    current: false,
+                    running: true,
+                },
+                false,
+            ),
+            score: 10,
+            label_positions: Vec::new(),
+        }];
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let row_rect = app
+            .active_frame
+            .search_rects
+            .iter()
+            .find_map(|(index, rect)| (*index == 0).then_some(*rect))
+            .expect("first search row hitbox rendered");
+        let files_scope_rect = app
+            .active_frame
+            .search_scope_rects
+            .iter()
+            .find_map(|(scope, rect)| (*scope == SearchScope::Files).then_some(*rect))
+            .expect("Files scope hitbox rendered");
+
+        // Closing search clears previous hitboxes immediately.
+        app.close_search();
+        assert!(app.active_frame.search_rects.is_empty());
+        assert!(app.active_frame.search_scope_rects.is_empty());
+
+        // Reopening search without repainting must ignore clicks on the old row rect.
+        app.open_search();
+        app.search.as_mut().unwrap().results = vec![SearchMatch {
+            entry: SearchEntry::new(
+                "file:0:Cargo.toml".into(),
+                SearchKind::File,
+                "Cargo.toml".into(),
+                "default › Cargo.toml".into(),
+                [],
+                SearchTarget::File {
+                    ws: 0,
+                    path: path.clone(),
+                    workspace_cwd,
+                },
+                false,
+            ),
+            score: 10,
+            label_positions: Vec::new(),
+        }];
+        app.search_context_click(row_rect.x, row_rect.y);
+        assert!(
+            app.file_menu.is_none(),
+            "stale row hitbox must not open file actions before repaint"
+        );
+
+        app.search.as_mut().unwrap().results = vec![SearchMatch {
+            entry: SearchEntry::new(
+                "session:review".into(),
+                SearchKind::Session,
+                "review".into(),
+                "session".into(),
+                [],
+                SearchTarget::Session {
+                    name: "review".into(),
+                    current: false,
+                    running: true,
+                },
+                false,
+            ),
+            score: 10,
+            label_positions: Vec::new(),
+        }];
+        app.search_click(row_rect.x, row_rect.y);
+        assert!(
+            app.pending_session_switch.is_none(),
+            "stale row hitbox must not activate a recommendation before repaint"
+        );
+        assert!(app.search.is_none());
+
+        // Direct reopen over a rendered search also clears stale hitboxes before repaint.
+        app.open_search();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(!app.active_frame.search_scope_rects.is_empty());
+        app.open_search();
+        assert!(app.active_frame.search_rects.is_empty());
+        assert!(app.active_frame.search_scope_rects.is_empty());
+        app.search_click(files_scope_rect.x, files_scope_rect.y);
+        assert!(app.search.is_none());
     }
 }
