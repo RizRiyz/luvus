@@ -124,6 +124,11 @@ impl App {
         }
     }
 
+    pub(crate) fn close_tab_menu(&mut self) {
+        self.tab_menu = None;
+        self.active_frame.clear_tab_menu();
+    }
+
     /// Open the context menu for the exact tab that was right-clicked. The `+`
     /// button shares `tab_rects`, so an index past the real tabs is rejected.
     pub fn open_tab_menu(&mut self, index: usize, col: u16, row: u16) {
@@ -146,6 +151,7 @@ impl App {
                     .map(|target| (target, Self::tab_menu_label(tab, other)))
             })
             .collect();
+        self.active_frame.clear_tab_menu();
         self.tab_menu = Some(TabMenu {
             target,
             anchor: (col, row),
@@ -199,7 +205,7 @@ impl App {
             .find(|(_, rect)| in_rect(rect))
             .map(|(target, _)| (source, target.clone()));
         if let Some((source, target)) = swap_hit {
-            self.tab_menu = None;
+            self.close_tab_menu();
             let source = self.resolve_tab_menu_target(&source);
             let target = self.resolve_tab_menu_target(&target);
             match (source, target) {
@@ -227,7 +233,7 @@ impl App {
             }
             Some(TabMenuItem::Divider) => {}
             Some(item) => self.tab_menu_action(item),
-            None => self.tab_menu = None,
+            None => self.close_tab_menu(),
         }
     }
 
@@ -240,7 +246,7 @@ impl App {
         else {
             return;
         };
-        self.tab_menu = None;
+        self.close_tab_menu();
         let Some((workspace, index)) = self.resolve_tab_menu_target(&target) else {
             self.show_toast(self.catalog.tab_changed_reopen_menu);
             return;
@@ -278,7 +284,7 @@ impl App {
 
     pub fn handle_tab_menu_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
-            self.tab_menu = None;
+            self.close_tab_menu();
         }
     }
 }

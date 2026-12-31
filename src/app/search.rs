@@ -704,7 +704,7 @@ impl App {
             .as_ref()
             .is_some_and(|s| s.file_action.is_some())
         {
-            self.file_menu = None;
+            self.close_file_menu();
         }
         self.search = None;
     }

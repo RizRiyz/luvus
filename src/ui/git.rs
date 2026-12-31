@@ -317,29 +317,6 @@ fn push_detail_title(
     }
 }
 
-#[cfg(test)]
-fn update_detail_text_cache(
-    cache: &mut Option<DetailTextCache>,
-    target: DetailTextTarget,
-    width: usize,
-    body: &str,
-    comments: &[crate::git::model::DiscussionComment],
-    total: u64,
-) -> bool {
-    if cache
-        .as_ref()
-        .is_some_and(|cached| cached.target == target && cached.width == width)
-    {
-        return false;
-    }
-    *cache = Some(DetailTextCache {
-        target,
-        width,
-        rows: DetailTextCache::rows(width, body, comments, total, wrap),
-    });
-    true
-}
-
 fn build_detail_text_cache_if_stale(
     existing: Option<&DetailTextCache>,
     target: DetailTextTarget,
@@ -1744,36 +1721,52 @@ mod detail_layout_tests {
     #[test]
     fn discussion_rows_are_reused_until_target_or_width_changes() {
         let comments = vec![comment()];
-        let mut cache = None;
-        assert!(update_detail_text_cache(
-            &mut cache,
+        let initial = build_detail_text_cache_if_stale(
+            None,
             DetailTextTarget::Pr(42),
             78,
             "description",
             &comments,
             1,
-        ));
-        let rows = cache.as_ref().unwrap().rows.as_ptr();
+        )
+        .expect("empty cache should build rows");
+        let rows = initial.rows.as_ptr();
 
-        assert!(!update_detail_text_cache(
-            &mut cache,
-            DetailTextTarget::Pr(42),
-            78,
-            "description",
-            &comments,
-            1,
-        ));
-        assert_eq!(cache.as_ref().unwrap().rows.as_ptr(), rows);
+        assert!(
+            build_detail_text_cache_if_stale(
+                Some(&initial),
+                DetailTextTarget::Pr(42),
+                78,
+                "description",
+                &comments,
+                1,
+            )
+            .is_none(),
+            "matching target and width should reuse cached rows"
+        );
+        assert_eq!(initial.rows.as_ptr(), rows);
 
-        assert!(update_detail_text_cache(
-            &mut cache,
+        let resized = build_detail_text_cache_if_stale(
+            Some(&initial),
             DetailTextTarget::Pr(42),
             60,
             "description",
             &comments,
             1,
-        ));
-        assert_eq!(cache.as_ref().unwrap().width, 60);
+        )
+        .expect("width change should rebuild rows");
+        assert_eq!(resized.width, 60);
+
+        let retargeted = build_detail_text_cache_if_stale(
+            Some(&resized),
+            DetailTextTarget::Issue(42),
+            60,
+            "description",
+            &comments,
+            1,
+        )
+        .expect("target change should rebuild rows");
+        assert!(retargeted.target == DetailTextTarget::Issue(42));
     }
 
     #[test]

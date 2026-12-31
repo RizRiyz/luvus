@@ -2244,7 +2244,7 @@ impl App {
                                 && m.row >= r.y
                                 && m.row < r.bottom()
                         }) {
-                            self.session_menu = None;
+                            self.close_session_menu();
                         }
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -5481,7 +5481,7 @@ impl App {
         if self.named_session_menu.is_some() {
             // Context menu Esc should close the menu before the session popup.
             if self.session_menu.is_some() && key.code == KeyCode::Esc {
-                self.session_menu = None;
+                self.close_session_menu();
                 return true;
             }
             if self.session_menu.is_some() {
@@ -5564,13 +5564,13 @@ impl App {
         }
         if self.orch_menu.is_some() {
             if key.code == KeyCode::Esc {
-                self.orch_menu = None;
+                self.close_orch_menu();
             }
             return true;
         }
         if self.dock_menu.is_some() {
             if key.code == KeyCode::Esc {
-                self.dock_menu = None;
+                self.close_dock_menu();
             }
             return true;
         }

@@ -339,6 +339,68 @@ impl FrameGeometry {
             .any(|(_, rect, _)| Self::rect_contains(*rect, col, row))
     }
 
+    fn clear_menu_frames(&mut self, ids: &[PopupId]) {
+        self.menu_frames.retain(|(id, _, _)| !ids.contains(id));
+    }
+
+    pub fn clear_ws_menu(&mut self) {
+        self.ws_menu_items.clear();
+        self.ws_menu_quick_rects.clear();
+        self.clear_menu_frames(&[PopupId::Ws, PopupId::WsQuick]);
+    }
+
+    pub fn clear_ws_menu_quick(&mut self) {
+        self.ws_menu_quick_rects.clear();
+        self.clear_menu_frames(&[PopupId::WsQuick]);
+    }
+
+    pub fn clear_tab_menu(&mut self) {
+        self.tab_menu_items.clear();
+        self.tab_menu_swap_rects.clear();
+        self.clear_menu_frames(&[PopupId::Tab, PopupId::TabSwap]);
+    }
+
+    pub fn clear_pane_menu(&mut self) {
+        self.pane_menu_items.clear();
+        self.pane_menu_tab_rects.clear();
+        self.clear_menu_frames(&[PopupId::Pane, PopupId::PaneMove]);
+    }
+
+    pub fn clear_pane_menu_move(&mut self) {
+        self.pane_menu_tab_rects.clear();
+        self.clear_menu_frames(&[PopupId::PaneMove]);
+    }
+
+    pub fn clear_agent_menu(&mut self) {
+        self.agent_menu_items.clear();
+        self.clear_menu_frames(&[PopupId::Agent]);
+    }
+
+    pub fn clear_session_menu(&mut self) {
+        self.session_menu_items.clear();
+        self.clear_menu_frames(&[PopupId::Session]);
+    }
+
+    pub fn clear_file_menu(&mut self) {
+        self.file_menu_items.clear();
+        self.clear_menu_frames(&[PopupId::File]);
+    }
+
+    pub fn clear_diff_menu(&mut self) {
+        self.diff_menu_items.clear();
+        self.clear_menu_frames(&[PopupId::Diff]);
+    }
+
+    pub fn clear_orch_menu(&mut self) {
+        self.orch_menu_items.clear();
+        self.clear_menu_frames(&[PopupId::Orch]);
+    }
+
+    pub fn clear_dock_menu(&mut self) {
+        self.dock_menu_rects.clear();
+        self.clear_menu_frames(&[PopupId::Dock]);
+    }
+
     /// Active bar segment hits, empty if the bar mutated since this frame.
     pub fn bar_hits_for(&self, generation: u64) -> &[BarHit] {
         if self.bar_generation == generation {

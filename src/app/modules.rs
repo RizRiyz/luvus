@@ -272,6 +272,11 @@ impl App {
     /// replaced by any `ui.dock.push` while the menu sits open. A row with no
     /// declared menu opens nothing, so a right-click there falls through as a
     /// plain miss rather than showing an empty popup.
+    pub(crate) fn close_dock_menu(&mut self) {
+        self.dock_menu = None;
+        self.active_frame.clear_dock_menu();
+    }
+
     pub fn open_dock_menu(&mut self, dock_id: &str, row_i: usize, col: u16, row: u16) {
         let Some(r) = self
             .module_docks
@@ -283,6 +288,7 @@ impl App {
         if r.menu.is_empty() {
             return;
         }
+        self.active_frame.clear_dock_menu();
         self.dock_menu = Some(crate::app::DockMenu {
             dock_id: dock_id.to_string(),
             row_index: row_i,
@@ -311,9 +317,10 @@ impl App {
                 if self
                     .dock_menu
                     .as_ref()
-                    .is_some_and(|m| m.items[i].is_divider()) => {}
+                    .and_then(|m| m.items.get(i))
+                    .is_some_and(|item| item.is_divider()) => {}
             Some(i) => self.dock_menu_action(i),
-            None => self.dock_menu = None,
+            None => self.close_dock_menu(),
         }
     }
 
@@ -328,6 +335,7 @@ impl App {
         let Some(menu) = self.dock_menu.take() else {
             return;
         };
+        self.active_frame.clear_dock_menu();
         let Some(item) = menu.items.get(i).filter(|it| !it.is_divider()) else {
             return;
         };

@@ -353,3 +353,66 @@ fn repeated_mobile_navigation_keeps_hit_storage_bounded() {
     assert!(app.active_frame.switcher_rects.capacity() <= 64);
     assert!(app.active_frame.switcher_scope_rects.capacity() <= 8);
 }
+
+#[test]
+fn mobile_resize_closes_desktop_bar_overflow_while_passive_projection_preserves_it() {
+    use ratatui::buffer::Buffer;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let _env = crate::persist::test_env("mobile-bar-overflow-resize");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = crate::app::App::new(120, 40, tx).unwrap();
+    app.bar.overflow = Some(crate::bar::OverflowPopup {
+        region: crate::bar::BarRegion::BottomRight,
+        keys: vec!["module:hidden".into()],
+        rect: Rect::ZERO,
+    });
+
+    let mut desktop = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    desktop
+        .draw(|frame| crate::ui::render(frame, &mut app))
+        .unwrap();
+    assert!(!app.active_frame.compact);
+    let desktop_overflow_rect = app
+        .active_frame
+        .bar_overflow_rect
+        .expect("desktop render draws bar overflow popup");
+    assert_eq!(
+        app.bar.overflow.as_ref().map(|open| open.rect),
+        Some(desktop_overflow_rect)
+    );
+
+    // Passive phone-width projection is read-only and must leave the active desktop popup open.
+    let phone_area = Rect::new(0, 0, 64, 35);
+    let mut phone_buffer = Buffer::empty(phone_area);
+    let shared: &crate::app::App = &app;
+    let phone_proj = crate::ui::render_projection(
+        &mut crate::ui::RenderTarget::new(&mut phone_buffer, phone_area),
+        shared,
+    );
+    assert!(
+        phone_proj.shell_overlay.is_none(),
+        "mobile projection must not paint desktop bar overflow over the phone terminal"
+    );
+    assert_eq!(
+        app.bar.overflow.as_ref().map(|open| open.rect),
+        Some(desktop_overflow_rect),
+        "passive phone projection must preserve the active desktop client's bar overflow"
+    );
+
+    // Interactive phone-width render closes the desktop overflow popup and stops click interception.
+    let mut phone = Terminal::new(TestBackend::new(64, 35)).unwrap();
+    phone
+        .draw(|frame| crate::ui::render(frame, &mut app))
+        .unwrap();
+    assert!(app.active_frame.compact);
+    assert!(
+        app.bar.overflow.is_none(),
+        "interactive mobile render must close desktop bar overflow"
+    );
+    assert!(app.active_frame.bar_overflow_rect.is_none());
+    assert!(
+        !app.bar_click(desktop_overflow_rect.x, desktop_overflow_rect.y),
+        "closed overflow popup must no longer intercept clicks"
+    );
+}

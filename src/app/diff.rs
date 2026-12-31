@@ -592,6 +592,11 @@ impl App {
         }
     }
 
+    pub(crate) fn close_diff_menu(&mut self) {
+        self.diff_menu = None;
+        self.active_frame.clear_diff_menu();
+    }
+
     pub fn open_diff_menu(&mut self, row: usize, col: u16, screen_row: u16) {
         if !self.diff_snapshot_matches_active_workspace() {
             self.refresh_diff_status(true);
@@ -609,6 +614,7 @@ impl App {
         }) else {
             return;
         };
+        self.active_frame.clear_diff_menu();
         self.diff_menu = Some(DiffMenu {
             key,
             anchor: (col, screen_row),
@@ -648,7 +654,7 @@ impl App {
             .map(|(item, _)| *item);
         match hit {
             Some(item) => self.diff_menu_action(item),
-            None => self.diff_menu = None,
+            None => self.close_diff_menu(),
         }
     }
 
@@ -656,6 +662,7 @@ impl App {
         let Some(menu) = self.diff_menu.take() else {
             return;
         };
+        self.active_frame.clear_diff_menu();
         match item {
             DiffMenuItem::OpenPreview => {
                 self.files_focused = false;
@@ -682,7 +689,7 @@ impl App {
         }
         let items = DiffMenu::ITEMS;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.diff_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_diff_menu(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
                 let current = self.diff_menu.as_ref().and_then(|menu| menu.selected);
                 let next = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {

@@ -74,10 +74,16 @@ pub(crate) const WS_NAME_MAX: usize = 40;
 impl App {
     // ── workspace context menu (right-click a WORKSPACES row) ──
 
+    pub(crate) fn close_ws_menu(&mut self) {
+        self.ws_menu = None;
+        self.active_frame.clear_ws_menu();
+    }
+
     /// Open the workspace context menu for row `index`, anchored at the cursor.
     pub fn open_ws_menu(&mut self, index: usize, col: u16, row: u16) {
         if index < self.workspaces.len() {
             let is_repo = crate::git::local::is_repo(&self.workspaces[index].cwd);
+            self.active_frame.clear_ws_menu();
             self.ws_menu = Some(WsMenu {
                 workspace_id: self.workspaces[index].id.clone(),
                 is_repo,
@@ -204,7 +210,7 @@ impl App {
             }
             Some(WsMenuItem::Divider) => {} // non-interactive; keep the menu open
             Some(it) => self.ws_menu_action(it),
-            None => self.ws_menu = None, // click outside dismisses
+            None => self.close_ws_menu(), // click outside dismisses
         }
     }
 
@@ -217,7 +223,7 @@ impl App {
         else {
             return;
         };
-        self.ws_menu = None;
+        self.close_ws_menu();
         let Some(index) = self
             .workspaces
             .iter()
@@ -336,7 +342,7 @@ impl App {
         // navigation when the popup is drawn again.
         self.hover = None;
         let Some(index) = self.ws_menu_target_index() else {
-            self.ws_menu = None;
+            self.close_ws_menu();
             return;
         };
         let items = self.ws_menu_items(index);
@@ -350,6 +356,7 @@ impl App {
                         menu.quick_open = false;
                         menu.quick_selected = None;
                     }
+                    self.active_frame.clear_ws_menu_quick();
                     return;
                 }
                 KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
@@ -390,7 +397,7 @@ impl App {
             .filter_map(|(index, item)| (*item != WsMenuItem::Divider).then_some(index))
             .collect();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.ws_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_ws_menu(),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
                 if selectable.is_empty() {
                     return;

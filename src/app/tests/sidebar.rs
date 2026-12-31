@@ -922,6 +922,77 @@ fn right_click_on_a_module_dock_row_opens_its_menu() {
 }
 
 #[test]
+fn retargeting_dock_menu_before_repaint_does_not_execute_stale_hitbox() {
+    use crate::app::{DockRow, DockRowMenuItem};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    app.push_module_dock(
+        "devices",
+        Some("DEVICES".into()),
+        Side::Left,
+        vec![
+            DockRow {
+                text: "board-a".into(),
+                dot: None,
+                tone: None,
+                spans: Vec::new(),
+                action: None,
+                value: Some("/dev/ttyA".into()),
+                menu: vec![
+                    DockRowMenuItem {
+                        title: "Flash".into(),
+                        action: "flash".into(),
+                        value: None,
+                        destructive: false,
+                    },
+                    DockRowMenuItem {
+                        title: "---".into(),
+                        action: String::new(),
+                        value: None,
+                        destructive: false,
+                    },
+                    DockRowMenuItem {
+                        title: "Erase".into(),
+                        action: "erase".into(),
+                        value: None,
+                        destructive: true,
+                    },
+                ],
+            },
+            DockRow {
+                text: "board-b".into(),
+                dot: None,
+                tone: None,
+                spans: Vec::new(),
+                action: None,
+                value: Some("/dev/ttyB".into()),
+                menu: vec![DockRowMenuItem {
+                    title: "Inspect".into(),
+                    action: "inspect".into(),
+                    value: None,
+                    destructive: false,
+                }],
+            },
+        ],
+    );
+
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    app.open_dock_menu("devices", 0, 6, 6);
+    term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    assert_eq!(app.active_frame.dock_menu_rects.len(), 3);
+    let erase_rect = app.active_frame.dock_menu_rects[2];
+
+    // Retarget to row 1 (which has only 1 item) without repainting, then click row 0's 3rd rect.
+    app.open_dock_menu("devices", 1, 6, 8);
+    assert!(app.active_frame.dock_menu_rects.is_empty());
+    app.dock_menu_click(erase_rect.x, erase_rect.y);
+    assert!(app.dock_menu.is_none());
+}
+
+#[test]
 fn sidebar_lists_scroll() {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};

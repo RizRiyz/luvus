@@ -620,6 +620,11 @@ impl App {
 
     // ── FILES-dock right-click CRUD (docs/38 FILE-6) ─────────────────────────
 
+    pub(crate) fn close_file_menu(&mut self) {
+        self.file_menu = None;
+        self.active_frame.clear_file_menu();
+    }
+
     /// Open the file context menu for visible row `index`, anchored at the cursor.
     pub fn open_file_menu(&mut self, index: usize, col: u16, row: u16) {
         if let Some(r) = self.file_tree.visible_rows().get(index).cloned() {
@@ -631,6 +636,7 @@ impl App {
             } else {
                 self.editors.clone()
             };
+            self.active_frame.clear_file_menu();
             self.file_menu = Some(FileMenu {
                 path: r.path,
                 is_dir: r.is_dir,
@@ -654,6 +660,7 @@ impl App {
             .build_items()
             .iter()
             .position(|item| *item != FileMenuItem::Divider);
+        self.active_frame.clear_file_menu();
         self.file_menu = Some(menu);
     }
 
@@ -1145,7 +1152,7 @@ impl App {
     }
 
     fn cancel_file_menu(&mut self) {
-        self.file_menu = None;
+        self.close_file_menu();
         if let Some(search) = self.search.as_mut() {
             search.file_action = None;
         } else {
@@ -1179,6 +1186,7 @@ impl App {
         let Some(menu) = self.file_menu.take() else {
             return;
         };
+        self.active_frame.clear_file_menu();
         if self.search.is_some() && !self.finish_search_file_action(&menu.path) {
             return;
         }

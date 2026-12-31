@@ -144,7 +144,7 @@ impl App {
     pub fn close_named_session_menu(&mut self) {
         self.named_session_generation = self.named_session_generation.wrapping_add(1);
         self.named_session_menu = None;
-        self.session_menu = None;
+        self.close_session_menu();
         self.session_delete_confirm = None;
     }
 
@@ -994,5 +994,64 @@ mod tests {
             Some("still running")
         );
         assert!(!app.pending_named_session_actions.contains_key("review"));
+    }
+
+    #[test]
+    fn retargeting_session_menu_before_repaint_does_not_execute_stale_hitbox() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _env = crate::persist::test_env("named-session-menu-retarget-stale-click");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = crate::app::App::new(100, 30, tx).unwrap();
+        app.named_session_menu = Some(NamedSessionMenu {
+            generation: 1,
+            rows: vec![
+                NamedSessionRow {
+                    name: "alpha".into(),
+                    running: false,
+                    current: false,
+                },
+                NamedSessionRow {
+                    name: "beta".into(),
+                    running: false,
+                    current: false,
+                },
+            ],
+            cursor: 1,
+            scroll: 0,
+            loading: false,
+            prompt: None,
+            error: None,
+            preparing: false,
+        });
+
+        app.open_session_menu_for_row(1, 10, 6);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let delete_rect = app
+            .active_frame
+            .session_menu_items
+            .iter()
+            .find_map(|(item, rect)| {
+                (*item == crate::app::SessionMenuItem::Delete).then_some(*rect)
+            })
+            .expect("alpha Delete hitbox rendered");
+
+        // Retarget to "beta" without repainting, then replay a click at alpha's old Delete rect.
+        app.open_session_menu_for_row(2, 10, 8);
+        assert_eq!(
+            app.session_menu.as_ref().map(|menu| menu.name.as_str()),
+            Some("beta")
+        );
+        assert!(app.active_frame.session_menu_items.is_empty());
+
+        app.session_menu_click(delete_rect.x, delete_rect.y);
+        assert!(
+            app.session_delete_confirm.is_none(),
+            "stale hitbox must not trigger Delete on the newly targeted session"
+        );
+        assert!(app.pending_named_session_actions.is_empty());
+        assert!(app.session_menu.is_none());
     }
 }

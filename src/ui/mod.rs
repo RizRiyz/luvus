@@ -310,7 +310,7 @@ pub fn render_into(f: &mut RenderTarget, app: &mut App) {
     if area.width >= 24 && area.height >= 6 && !app.workspaces.is_empty() {
         app.refresh_core_bar_widgets();
         if app.ws_menu.is_some() && app.ws_menu_target_index().is_none() {
-            app.ws_menu = None;
+            app.close_ws_menu();
         }
         if app
             .worktree_delete
@@ -320,7 +320,7 @@ pub fn render_into(f: &mut RenderTarget, app: &mut App) {
             app.worktree_delete = None;
         }
         if app.named_session_menu.is_none() {
-            app.session_menu = None;
+            app.close_session_menu();
         }
         // Warm read caches ahead of the immutable draw pass.
         if app.workspace_query.active() {
@@ -332,6 +332,11 @@ pub fn render_into(f: &mut RenderTarget, app: &mut App) {
         let _ = app.file_tree.visible_rows();
 
         let layout = compute_viewport_layout(area, app, true);
+        if layout.compact {
+            // The mobile header replaces the desktop bar, so an active resize
+            // to phone width dismisses any desktop overflow popup before draw.
+            app.bar.overflow = None;
+        }
         for (id, rect) in &layout.rects {
             let Some(content) =
                 pane_content(*rect, layout.bordered, layout.compact, layout.lone_header)
@@ -726,8 +731,11 @@ fn render_frame(
     };
 
     // Read-only overflow is attachment-local geometry over server-owned bar
-    // content. Draw it above chrome and panes, below modal workflows.
-    geom.bar_overflow_rect = crate::bar::render::draw_overflow(f, area, &app.bar, t);
+    // content. Draw it above chrome and panes, below modal workflows, only on
+    // desktop layouts where the bar exists.
+    geom.bar_overflow_rect = (!layout.compact)
+        .then(|| crate::bar::render::draw_overflow(f, area, &app.bar, t))
+        .flatten();
 
     // The Settings modal draws last, on top of everything, and owns the cursor.
     let settings_hits = app
