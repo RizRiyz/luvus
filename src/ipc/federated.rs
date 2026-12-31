@@ -491,20 +491,25 @@ pub(super) fn run(
     let mut terminal = ratatui::init();
     crate::install_tui_panic_hook();
     let mut host_cursor = super::client::AppliedHostCursor::default();
-    let mut input_reader = None;
-    let mut local_events = None;
+    let mut handoff = LocalHandoff::default();
     let result = run_inner(
         reader,
         writer,
         profiles,
         &mut terminal,
         &mut host_cursor,
-        &mut input_reader,
-        &mut local_events,
+        &mut handoff,
     )
-    .or_else(|error| local_connection_lost(error, local_events.as_ref()));
+    .or_else(|error| {
+        local_connection_lost(error, handoff.shutdown.as_deref(), handoff.events.as_ref())
+    });
+    let LocalHandoff {
+        input_reader,
+        events,
+        ..
+    } = handoff;
     // Readers still sending must fail instead of waiting on a full queue.
-    drop(local_events);
+    drop(events);
     let _ = execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
@@ -538,6 +543,18 @@ pub(super) fn run(
     }
 }
 
+/// What the session loop hands back for deciding how to reconnect after it ends.
+#[derive(Default)]
+struct LocalHandoff {
+    /// The console reader thread, stopped before a Windows replacement starts.
+    input_reader: Option<std::thread::JoinHandle<()>>,
+    /// The event queue, still holding a shutdown notice a failed write beat.
+    events: Option<mpsc::Receiver<ShellEvent>>,
+    /// The local server's shutdown notice, kept even while a remote machine
+    /// was on screen and the notice itself was not acted on.
+    shutdown: Option<String>,
+}
+
 /// The owner-local connection's generation. It never changes in one client.
 const LOCAL_GENERATION: u64 = 0;
 /// How long a failed local write waits for the reader to deliver the reason
@@ -546,18 +563,22 @@ const SHUTDOWN_NOTICE_WAIT: Duration = Duration::from_millis(500);
 
 /// A write to the local server fails when the server went away, sometimes
 /// before its reader reports the closed connection. Treat it the same way.
+/// `seen_shutdown` is a notice the loop already read, for example while a
+/// remote machine was on screen; otherwise the queue is read briefly for one.
 fn local_connection_lost(
     error: anyhow::Error,
+    seen_shutdown: Option<&str>,
     events: Option<&mpsc::Receiver<ShellEvent>>,
 ) -> Result<super::client::ClientExit> {
     if error.downcast_ref::<LocalSendFailed>().is_none() {
         return Err(error);
     }
-    Ok(match events {
-        Some(events) => {
+    Ok(match (seen_shutdown, events) {
+        (Some(reason), _) => local_shutdown_exit(reason),
+        (None, Some(events)) => {
             local_exit_after_send_failure(events, LOCAL_GENERATION, SHUTDOWN_NOTICE_WAIT)
         }
-        None => super::client::ClientExit::ServerGone { announced: false },
+        (None, None) => super::client::ClientExit::ServerGone { announced: false },
     })
 }
 
@@ -721,8 +742,7 @@ fn run_inner(
     profiles: Vec<MachineProfile>,
     terminal: &mut DefaultTerminal,
     host_cursor: &mut super::client::AppliedHostCursor,
-    input_reader: &mut Option<std::thread::JoinHandle<()>>,
-    local_events: &mut Option<mpsc::Receiver<ShellEvent>>,
+    handoff: &mut LocalHandoff,
 ) -> Result<super::client::ClientExit> {
     let truecolor = protocol::truecolor_supported();
     let host_terminal_shares_local_filesystem =
@@ -744,7 +764,7 @@ fn run_inner(
     )?;
     // The caller keeps the queue, so after a failed write it can still read
     // the shutdown notice the server sent first.
-    let events_rx = &*local_events.insert(events_rx);
+    let events_rx = &*handoff.events.insert(events_rx);
 
     let mut machines = profiles
         .into_iter()
@@ -789,7 +809,7 @@ fn run_inner(
         events_tx.clone(),
         host_colors.clone(),
     )?;
-    *input_reader = Some(reader);
+    handoff.input_reader = Some(reader);
 
     let mut candidate: Option<SurfaceCandidate> = None;
     let mut pending_endpoint: Option<Endpoint> = None;
@@ -1180,6 +1200,9 @@ fn run_inner(
             ShellEvent::Local(generation, message) => {
                 if generation != local_generation {
                     continue;
+                }
+                if let ServerMessage::ServerShutdown { reason } = &message {
+                    handoff.shutdown = Some(reason.clone());
                 }
                 let paints_initial_local_frame = matches!(
                     &message,

@@ -2151,14 +2151,24 @@ fn a_failed_local_write_keeps_the_servers_shutdown_reason() {
 
 #[test]
 fn only_a_failed_local_write_counts_as_a_lost_server() {
-    let other = local_connection_lost(anyhow!("terminal error"), None);
+    use crate::ipc::client::ClientExit;
+    let failed = || LocalSendFailed(std::io::ErrorKind::BrokenPipe.into()).into();
+    let other = local_connection_lost(anyhow!("terminal error"), None, None);
     assert!(other.is_err());
-    let lost = local_connection_lost(
-        LocalSendFailed(std::io::ErrorKind::BrokenPipe.into()).into(),
-        None,
-    );
+    let lost = local_connection_lost(failed(), None, None);
     assert!(matches!(
         lost,
-        Ok(crate::ipc::client::ClientExit::ServerGone { announced: false })
+        Ok(ClientExit::ServerGone { announced: false })
     ));
+    // A notice the loop already read decides, without waiting on the queue.
+    let restarted = local_connection_lost(failed(), Some(protocol::SHUTDOWN_RESTARTING), None);
+    assert!(matches!(
+        restarted,
+        Ok(ClientExit::ServerGone { announced: true })
+    ));
+    let (_events, queue) = mpsc::sync_channel::<ShellEvent>(1);
+    let started = Instant::now();
+    let stopped = local_connection_lost(failed(), Some(protocol::SHUTDOWN_STOPPED), Some(&queue));
+    assert!(matches!(stopped, Ok(ClientExit::ServerStopped)));
+    assert!(started.elapsed() < SHUTDOWN_NOTICE_WAIT);
 }
