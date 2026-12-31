@@ -1311,6 +1311,7 @@ fn committing_surface_switch_preserves_unrelated_machine_popup() {
         error: Some("remove failed".into()),
     });
 
+    f.clear_output();
     f.remote(
         "a",
         "default",
@@ -1320,6 +1321,10 @@ fn committing_surface_switch_preserves_unrelated_machine_popup() {
         },
     )
     .unwrap();
+    assert!(
+        String::from_utf8_lossy(f.output_bytes()).contains("a=d,d=i,i=10000,q=2"),
+        "candidate frame must hide graphics placements beneath preserved machine_popup before dock repaint"
+    );
     f.tick().unwrap();
 
     assert_eq!(*f.endpoint(), remote("a"));
@@ -1336,11 +1341,6 @@ fn committing_surface_switch_preserves_unrelated_machine_popup() {
             ..
         }) if machine_id == "b" && message == "remove failed"
     ));
-    let raw = String::from_utf8_lossy(f.output_bytes());
-    assert!(
-        raw.contains("a=d,d=i,i=10000,q=2"),
-        "graphics placements must stay hidden beneath preserved machine_popup"
-    );
     assert!(
         f.output_plain_text().contains("remove failed"),
         "preserved machine_popup error must be painted over the switched surface"
@@ -1354,6 +1354,10 @@ fn rejecting_disabled_machine_marks_dock_dirty_and_schedules_paint_dock() {
     f.shell.machines.get_mut("parked").unwrap().runtime.state = MachineState::Disabled;
     f.shell.dock.rect = Some(dock_rect());
     f.shell.dock.hits = vec![(DockHit::Machine("parked".into()), Rect::new(0, 4, 24, 1))];
+    // Pre-establish hover on the clicked row so claim_pointer_navigation does
+    // not already dirty the dock before the disabled-machine branch runs.
+    f.shell.dock.hover = Some(DockHit::Machine("parked".into()));
+    f.shell.dock.navigation = None;
     f.shell.dock.dirty = false;
     f.clear_output();
 
