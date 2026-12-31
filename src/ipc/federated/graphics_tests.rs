@@ -1,11 +1,22 @@
-//! Real federated paint output on an in-memory backend and isolated control socket.
-use super::test_support::ClientHarness;
-use super::*;
+//! Federated Kitty graphics placement hiding and ticketed replay tests,
+//! driven in-process through `FederatedShell` and `HostDisplay` with no real sockets.
+
 use std::io::{self, Write};
+use std::time::Duration;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+
+use crate::ipc::protocol::{self, ClientMessage, FrameDiff, ServerMessage};
+
+use super::dock::MachinePopup;
+use super::graphics::HostPlacements;
+use super::shell::{Endpoint, SurfaceCandidate, SURFACE_PREPARE_TIMEOUT};
+use super::test_support::ShellFixture;
 
 #[test]
 fn host_placement_inventory_deletes_only_displayed_ids_and_retries_io_failure() {
-    let mut inventory = graphics::HostPlacements::default();
+    let mut inventory = HostPlacements::default();
     inventory.observe(
         b"\x1b_Ga=t,i=10001;AAAA\x1b\\\x1b_Ga=p,i=10000,p=1;\x1b\\\x1b_Ga=p,i=1,p=1;\x1b\\",
     );
@@ -33,18 +44,21 @@ fn host_placement_inventory_deletes_only_displayed_ids_and_retries_io_failure() 
 
 #[test]
 fn machine_selector_does_not_consume_host_graphics() {
-    let _env = crate::persist::test_env("machine-selector-host-graphics");
-    let mut h = ClientHarness::new();
-    h.open_selector();
-    assert!(!h
-        .input(&ClientMessage::HostGraphics { supported: true })
-        .unwrap());
+    let mut f = ShellFixture::new();
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    assert!(f.shell.dock.selector_open);
+    f.input(ClientMessage::HostGraphics { supported: true })
+        .unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::HostGraphics { supported: true })
+    ));
 }
 
 #[test]
 fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
-    let _env = crate::persist::test_env("federated-graphics-output");
-    let mut h = ClientHarness::new();
+    let mut f = ShellFixture::new();
+    f.add_online_machine("inactive", None, None);
     let mut frame = protocol::frame_from_buffer(
         &ratatui::buffer::Buffer::empty(Rect::new(0, 0, 80, 24)),
         Some((3, 4)),
@@ -53,24 +67,25 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
     );
     frame.graphics =
         b"\x1b_Ga=t,i=10000;AAAA\x1b\\\x1b_Ga=p,i=10000,p=1,c=10,r=10,z=1;\x1b\\".to_vec();
+
     for popup in 0..3 {
-        h.surface(Endpoint::Local, ServerMessage::Frame(frame.clone()))
-            .unwrap();
-        h.terminal.backend_mut().bytes.clear();
+        f.local(ServerMessage::Frame(frame.clone())).unwrap();
+        f.clear_output();
         match popup {
-            0 => h.open_selector(),
+            0 => f.local(ServerMessage::OpenMachineSelector).unwrap(),
             1 => {
-                h.dock.machine_popup = Some(MachinePopup::Menu {
+                f.shell.dock.machine_popup = Some(MachinePopup::Menu {
                     machine_id: "other".into(),
                     label: "other".into(),
                     anchor: (20, 10),
                     rect: None,
                     remove_rect: None,
                     selected: 0,
-                })
+                });
+                f.shell.dock.dirty = true;
             }
             _ => {
-                h.dock.machine_popup = Some(MachinePopup::Confirm {
+                f.shell.dock.machine_popup = Some(MachinePopup::Confirm {
                     machine_id: "other".into(),
                     label: "other".into(),
                     rect: None,
@@ -78,12 +93,13 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
                     cancel_rect: None,
                     removing: false,
                     error: None,
-                })
+                });
+                f.shell.dock.dirty = true;
             }
         }
-        // Entry points use the real shell renderer, not synthetic delete bytes.
-        h.paint_dock().unwrap();
-        let bytes = String::from_utf8_lossy(&h.terminal.backend_mut().bytes).into_owned();
+        // Entry points use the real shell renderer via tick/PaintDock.
+        f.tick().unwrap();
+        let bytes = String::from_utf8_lossy(f.output_bytes()).into_owned();
         let deleted = bytes.find("a=d,d=i,i=10000,q=2").unwrap();
         assert!(
             deleted < bytes.find("<hide>").unwrap(),
@@ -91,24 +107,22 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
         );
         assert!(!bytes.contains("d=A"));
         assert!(!bytes.contains("d=I"));
-        let before = h.terminal.backend_mut().bytes.clone();
-        let remote = Endpoint::Remote {
-            machine_id: "inactive".into(),
-            session: "default".into(),
-        };
-        h.surface(remote, ServerMessage::Frame(frame.clone()))
+
+        let before = f.output_bytes().to_vec();
+        f.remote("inactive", "default", ServerMessage::Frame(frame.clone()))
             .unwrap();
-        assert_eq!(
-            h.terminal.backend_mut().bytes,
-            before,
-            "inactive endpoint never paints"
-        );
-        h.close_selector().unwrap();
-        let ticket = h.candidate.as_ref().unwrap().ticket;
-        let before = h.terminal.backend_mut().bytes.clone();
+        assert_eq!(f.output_bytes(), before, "inactive endpoint never paints");
+
+        // Close overlay with Esc (goes through FederatedShell -> FederatedDock).
+        f.input(ClientMessage::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )))
+        .unwrap();
+        let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+        let before = f.output_bytes().to_vec();
         let mut wrong_size = frame.clone();
         wrong_size.width = 79;
-        // Old full frames, diffs and ticket mismatches cannot undo the modal.
         for message in [
             ServerMessage::Frame(frame.clone()),
             ServerMessage::PreparedFrame {
@@ -119,7 +133,7 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
                 ticket,
                 frame: wrong_size,
             },
-            ServerMessage::FrameDiff(protocol::FrameDiff {
+            ServerMessage::FrameDiff(FrameDiff {
                 width: 80,
                 height: 24,
                 runs: Vec::new(),
@@ -129,47 +143,48 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
                 graphics: frame.graphics.clone(),
             }),
         ] {
-            h.surface(Endpoint::Local, message).unwrap();
+            f.local(message).unwrap();
         }
-        assert_eq!(h.terminal.backend_mut().bytes, before);
+        assert_eq!(f.output_bytes(), before);
+
         if popup == 0 {
             // Reopening while a replay is in flight cannot let its old ticket
             // paint through the modal or leave the next close permanently stuck.
-            h.open_selector();
-            h.surface(
-                Endpoint::Local,
-                ServerMessage::PreparedFrame {
-                    ticket,
-                    frame: frame.clone(),
-                },
-            )
-            .unwrap();
-            assert_eq!(h.terminal.backend_mut().bytes, before);
-            h.close_selector().unwrap();
-            assert_ne!(h.candidate.as_ref().unwrap().ticket, ticket);
-        }
-        let ticket = h.candidate.as_ref().unwrap().ticket;
-        h.surface(
-            Endpoint::Local,
-            ServerMessage::PreparedFrame {
+            f.local(ServerMessage::OpenMachineSelector).unwrap();
+            f.local(ServerMessage::PreparedFrame {
                 ticket,
                 frame: frame.clone(),
-            },
-        )
+            })
+            .unwrap();
+            assert_eq!(f.output_bytes(), before);
+            f.input(ClientMessage::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+            assert_ne!(f.shell.candidate.as_ref().unwrap().ticket, ticket);
+        }
+
+        let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+        f.local(ServerMessage::PreparedFrame {
+            ticket,
+            frame: frame.clone(),
+        })
         .unwrap();
-        assert_eq!(h.active, Endpoint::Local);
-        assert!(h.candidate.is_none());
-        assert_eq!(h.cursor, Some((3, 4)));
-        assert!(h.visible);
-        let bytes = String::from_utf8_lossy(&h.terminal.backend_mut().bytes);
+        assert_eq!(*f.endpoint(), Endpoint::Local);
+        assert!(f.shell.candidate.is_none());
+        assert_eq!(f.display.last_cursor(), Some((3, 4)));
+        assert!(f.display.cursor_visible());
+        let bytes = String::from_utf8_lossy(f.output_bytes());
         let clear = bytes.rfind("<clear>").unwrap();
         let upload = bytes.rfind("a=t,i=10000").unwrap();
         let place = bytes.rfind("a=p,i=10000").unwrap();
         assert!(clear < upload && upload < place);
     }
-    // Cancelling a popup during a user-requested switch must preserve that
-    // exact remote h.candidate, not queue a restore of the old Local endpoint.
-    h.candidate = Some(SurfaceCandidate {
+
+    // Cancelling a popup during a user-requested switch preserves that exact
+    // remote candidate instead of queueing a restore of Local.
+    f.shell.candidate = Some(SurfaceCandidate {
         ticket: 123,
         endpoint: Endpoint::Remote {
             machine_id: "chosen".into(),
@@ -179,9 +194,14 @@ fn federated_selector_and_delete_hide_owned_placements_then_ticketed_replay() {
         ready: true,
         shell_dock: None,
         boot_id: Some(7),
-        deadline: Instant::now() + SURFACE_PREPARE_TIMEOUT,
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT + Duration::from_secs(1),
     });
-    h.close_selector().unwrap();
-    assert_eq!(h.candidate.as_ref().unwrap().ticket, 123);
-    assert_eq!(h.active, Endpoint::Local);
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.input(ClientMessage::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(f.shell.candidate.as_ref().unwrap().ticket, 123);
+    assert_eq!(*f.endpoint(), Endpoint::Local);
 }

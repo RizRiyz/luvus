@@ -1,351 +1,38 @@
-//! Resize/recovery races use actual client routing, wire requests, and paint output.
-use super::test_support::ClientHarness;
-use super::*;
-use ratatui::layout::Size;
+//! Behavioral tests for modal restoration, candidate tickets, resize races,
+//! held input ordering, queue backpressure, failover, and warnings driven
+//! deterministically through `FederatedShell` with no real sockets or sleeps.
 
-fn assert_activated(h: &mut ClientHarness) {
-    assert!(matches!(h.wire(), ClientMessage::TerminalColors(None)));
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::HostGraphics { supported: false }
-    ));
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
-    ));
-}
+use std::time::Duration;
 
-fn frame(cols: u16, rows: u16) -> protocol::FrameData {
-    let mut f = protocol::frame_from_buffer(
-        &ratatui::buffer::Buffer::empty(Rect::new(0, 0, cols, rows)),
-        Some((3, 4)),
-        true,
-        protocol::HostCursorStyle::default(),
-    );
-    f.graphics = b"\x1b_Ga=t,i=10000;AAAA\x1b\\\x1b_Ga=p,i=10000,p=1;\x1b\\".to_vec();
-    f
-}
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 
-#[test]
-fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_input() {
-    let _env = crate::persist::test_env("modal-resize-replay");
-    let mut h = ClientHarness::new();
-    h.open_selector();
-    h.paint_dock().unwrap();
-    h.close_selector().unwrap();
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    let deadline = h.candidate.as_ref().unwrap().deadline;
-    assert!(
-        matches!(h.wire(),ClientMessage::PrepareSurface{ticket:t,cols:80,rows:24} if t==ticket)
-    );
-    // The first full frame is already enqueued, but physical size changed before
-    // the input resize event was dequeued. Reject AND request a new ticket.
-    h.terminal.backend_mut().size = Some(Size::new(70, 22));
-    let before = h.terminal.backend_mut().bytes.clone();
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
-    .unwrap();
-    assert_eq!(h.terminal.backend_mut().bytes, before);
-    let refreshed = h.candidate.as_ref().unwrap().ticket;
-    assert_ne!(refreshed, ticket);
-    assert!(
-        matches!(h.wire(),ClientMessage::PrepareSurface{ticket:t,cols:70,rows:22} if t==refreshed)
-    );
-    // The queued Resize now matches the viewport already re-ticketed by the
-    // old PreparedFrame, but still carries a new font/scale pixel pair.
-    for pixels in [(12, 24), (15, 30)] {
-        assert!(h
-            .input(&ClientMessage::Resize {
-                cols: 70,
-                rows: 22,
-                cell_width_px: pixels.0,
-                cell_height_px: pixels.1
-            })
-            .unwrap());
-        assert!(
-            matches!(h.wire(), ClientMessage::CellPixels { cell_width_px,cell_height_px } if (cell_width_px,cell_height_px)==pixels)
-        );
-        assert_eq!(h.candidate.as_ref().unwrap().ticket, refreshed);
-        assert_eq!(h.candidate.as_ref().unwrap().deadline, deadline);
-        assert_eq!(
-            h.terminal.backend_mut().bytes,
-            before,
-            "pixel metadata cannot paint old frames"
-        );
-    }
-    // The very next wire command is the following resize's CellPixels (below),
-    // proving the two same-size updates emitted no extra ticket or Resize.
-    // Subsequent resize events each consume routing and issue exactly one new
-    // PrepareSurface (not an ordinary Resize after a ticket).
-    let mut old = vec![(ticket, 80, 24), (refreshed, 70, 22)];
-    for (cols, rows) in [(60, 20), (50, 18)] {
-        h.terminal.backend_mut().size = Some(Size::new(cols, rows));
-        assert!(h
-            .input(&ClientMessage::Resize {
-                cols,
-                rows,
-                cell_width_px: 10,
-                cell_height_px: 10
-            })
-            .unwrap());
-        let p = h.candidate.as_ref().unwrap();
-        assert_eq!(p.deadline, deadline);
-        let ticket = p.ticket;
-        assert!(matches!(
-            h.wire(),
-            ClientMessage::CellPixels {
-                cell_width_px: 10,
-                cell_height_px: 10
-            }
-        ));
-        assert!(
-            matches!(h.wire(),ClientMessage::PrepareSurface{ticket:t,cols:c,rows:r} if t==ticket && c==cols && r==rows)
-        );
-        old.push((ticket, cols, rows));
-    }
-    let current = h.candidate.as_ref().unwrap().ticket;
-    for (old_ticket, cols, rows) in old.into_iter().filter(|(t, _, _)| *t != current) {
-        h.surface(
-            Endpoint::Local,
-            ServerMessage::PreparedFrame {
-                ticket: old_ticket,
-                frame: frame(cols, rows),
-            },
-        )
-        .unwrap();
-    }
-    assert_eq!(h.terminal.backend_mut().bytes, before);
-    // A forged boot on an otherwise exact ticket never paints.
-    h.candidate.as_mut().unwrap().boot_id = Some(9);
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket: current,
-            frame: frame(50, 18),
-        },
-    )
-    .unwrap();
-    assert_eq!(h.terminal.backend_mut().bytes, before);
-    h.candidate.as_mut().unwrap().boot_id = None;
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket: current,
-            frame: frame(50, 18),
-        },
-    )
-    .unwrap();
-    assert!(h.candidate.is_none());
-    assert!(!h.dock.modal_restore.blocked());
-    assert_eq!(h.active, Endpoint::Local);
-    assert_eq!(h.cursor, Some((3, 4)));
-    assert_activated(&mut h);
-    // Same-endpoint restore timeout reclaims Active, not Suspended; queued
-    // ordinary frames and old tickets remain visually fenced afterward.
-    h.restore((50, 18)).unwrap();
-    let failed = h.candidate.as_ref().unwrap().ticket;
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-    h.candidate.as_mut().unwrap().deadline = Instant::now();
-    assert!(h.expire().unwrap());
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
-    ));
-    assert!(h.candidate.is_none());
-    assert!(h.dock.modal_restore.blocked());
-    let before = h.terminal.backend_mut().bytes.clone();
-    for message in [
-        ServerMessage::Frame(frame(50, 18)),
-        ServerMessage::PreparedFrame {
-            ticket: failed,
-            frame: frame(50, 18),
-        },
-    ] {
-        h.surface(Endpoint::Local, message).unwrap();
-    }
-    assert_eq!(h.terminal.backend_mut().bytes, before);
-    // An explicit resize at the same size retries a failed restore, while an
-    // already-pending duplicate is consumed without invalidating its ticket.
-    let resize = ClientMessage::Resize {
-        cols: 50,
-        rows: 18,
-        cell_width_px: 10,
-        cell_height_px: 10,
-    };
-    assert!(h.input(&resize).unwrap());
-    assert!(matches!(h.wire(), ClientMessage::CellPixels { .. }));
-    let retry = h.candidate.as_ref().unwrap().ticket;
-    assert!(matches!(h.wire(),ClientMessage::PrepareSurface{ticket,..} if ticket==retry));
-    assert!(h.input(&resize).unwrap());
-    assert_eq!(h.candidate.as_ref().unwrap().ticket, retry);
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::CellPixels {
-            cell_width_px: 10,
-            cell_height_px: 10
-        }
-    ));
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket: retry,
-            frame: frame(50, 18),
-        },
-    )
-    .unwrap();
-    assert!(!h.dock.modal_restore.blocked());
-    assert!(h.candidate.is_none());
-    assert_activated(&mut h);
-    // A normal switch toward Local times out while Remote remains h.active:
-    // only the failed Local h.candidate is suspended, never activated or painted.
-    let active_remote = Endpoint::Remote {
-        machine_id: "current".into(),
-        session: "review".into(),
-    };
-    h.candidate = Some(SurfaceCandidate {
-        ticket: 999,
-        endpoint: Endpoint::Local,
-        welcomed: true,
-        ready: true,
-        shell_dock: None,
-        boot_id: None,
-        deadline: Instant::now(),
-    });
-    assert!(h.expire_for(active_remote.clone()).unwrap());
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Suspended)
-    ));
-    assert!(h.candidate.is_none());
-    assert_eq!(
-        active_remote,
-        Endpoint::Remote {
-            machine_id: "current".into(),
-            session: "review".into()
-        }
-    );
-}
+use crate::ipc::protocol::{
+    ClientMessage, ServerMessage, ShellDockRect, ShellWorkspace, SurfaceInterest,
+};
 
-#[test]
-fn preparation_failure_rolls_back_input_without_activating_switch_destination() {
-    let mut dock = DockState::default();
-    let active = Endpoint::Local;
-    let make = |endpoint| {
-        Some(SurfaceCandidate {
-            ticket: 1,
-            endpoint,
-            welcomed: true,
-            ready: true,
-            shell_dock: None,
-            boot_id: None,
-            deadline: Instant::now(),
-        })
-    };
-    let mut candidate = make(active.clone());
-    let mut sent = Vec::new();
-    cancel_preparation(&mut candidate, &active, &mut dock, |e, i| {
-        sent.push((e.clone(), i));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(sent, vec![(active.clone(), SurfaceInterest::Active)]);
-    assert!(dock.modal_restore.blocked());
-    let remote = Endpoint::Remote {
-        machine_id: "requested".into(),
-        session: "review".into(),
-    };
-    dock.modal_restore.complete();
-    candidate = make(remote.clone());
-    sent.clear();
-    cancel_preparation(&mut candidate, &active, &mut dock, |e, i| {
-        sent.push((e.clone(), i));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(sent, vec![(remote, SurfaceInterest::Suspended)]);
-    assert!(!dock.modal_restore.blocked());
-    assert_eq!(active, Endpoint::Local);
-    candidate = make(active.clone());
-    assert!(
-        cancel_preparation(&mut candidate, &active, &mut dock, |_, _| Err(anyhow!(
-            "closed control"
-        )))
-        .is_err()
-    );
-    assert!(candidate.is_none());
-    assert!(dock.modal_restore.blocked());
-    // A transient control-queue failure may reject PrepareSurface but accept
-    // Active rollback; keep input and the visual fence, with no destination switch.
-    let mut calls = Vec::new();
-    assert!(modal_restore_with_send(
-        &mut dock,
-        &active,
-        &mut candidate,
-        None,
-        (80, 24),
-        |message| {
-            match message {
-                ClientMessage::PrepareSurface { .. } => {
-                    calls.push("prepare");
-                    Err(anyhow!("queue full"))
-                }
-                ClientMessage::SurfaceInterest(SurfaceInterest::Active) => {
-                    calls.push("active");
-                    Ok(())
-                }
-                _ => panic!("unexpected recovery command"),
-            }
-        }
-    )
-    .is_ok());
-    assert_eq!(calls, vec!["prepare", "active"]);
-    assert!(candidate.is_none());
-    candidate = make(active.clone());
-    calls.clear();
-    assert!(
-        !forward_restore_pixels(&mut dock, &active, &mut candidate, (12, 24), |message| {
-            match message {
-                ClientMessage::CellPixels {
-                    cell_width_px: 12,
-                    cell_height_px: 24,
-                } => {
-                    calls.push("pixels");
-                    Err(anyhow!("queue full"))
-                }
-                ClientMessage::SurfaceInterest(SurfaceInterest::Active) => {
-                    calls.push("active");
-                    Ok(())
-                }
-                _ => panic!("pixel failure must not prepare or resize"),
-            }
-        })
-        .unwrap()
-    );
-    assert_eq!(calls, vec!["pixels", "active"]);
-    assert!(candidate.is_none());
-    assert!(dock.modal_restore.blocked());
-    candidate = make(active.clone());
-    assert!(
-        forward_restore_pixels(&mut dock, &active, &mut candidate, (12, 24), |_| Err(
-            anyhow!("closed transport")
-        ))
-        .is_err()
-    );
-    assert!(candidate.is_none());
-    assert!(dock.modal_restore.blocked());
-    assert!(
-        modal_restore_with_send(&mut dock, &active, &mut candidate, None, (80, 24), |_| Err(
-            anyhow!("closed transport")
-        ))
-        .is_err()
-    );
-    assert!(candidate.is_none());
-    assert!(dock.modal_restore.blocked());
+use super::dock::{dock_max_scroll, DockHit, FederatedDock, MachinePopup, WARNING_VISIBLE};
+use super::shell::{
+    Endpoint, HeldInput, MachineState, SendError, ShellCommand, ShellTransport, SurfaceCandidate,
+    SURFACE_PREPARE_TIMEOUT,
+};
+use super::test_support::{empty_frame, ShellFixture};
+
+fn assert_local_activated(f: &mut ShellFixture) {
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::TerminalColors(None))
+    ));
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::HostGraphics { supported: false })
+    ));
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Active))
+    ));
 }
 
 fn remote(machine: &str) -> Endpoint {
@@ -359,325 +46,8 @@ fn typed(ch: char) -> ClientMessage {
     ClientMessage::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
 }
 
-#[test]
-fn typing_during_a_restore_arrives_in_order_once_the_surface_is_active() {
-    let _env = crate::persist::test_env("restore-held-typing");
-    let mut h = ClientHarness::new();
-    h.open_selector();
-    h.paint_dock().unwrap();
-    h.close_selector().unwrap();
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-
-    let mut held = HeldInput::default();
-    let mut route = |h: &ClientHarness, message: &ClientMessage| {
-        held.route(&Endpoint::Local, message, &h.active, h.candidate.as_ref())
-    };
-    assert_eq!(route(&h, &typed('l')), InputRoute::Held);
-    let paste = ClientMessage::Paste("s -l".into());
-    assert_eq!(route(&h, &paste), InputRoute::Held);
-    let click = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 1,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert_eq!(
-        route(&h, &click),
-        InputRoute::Send,
-        "a click aimed at the old screen is not kept"
-    );
-
-    let mut sent = Vec::new();
-    held.deliver(&h.active, h.candidate.as_ref(), Instant::now(), |message| {
-        sent.push(message.clone());
-        Ok(())
-    })
-    .unwrap();
-    assert!(sent.is_empty(), "the server still discards input");
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
-    .unwrap();
-    assert_activated(&mut h);
-    held.deliver(&h.active, h.candidate.as_ref(), Instant::now(), |message| {
-        sent.push(message.clone());
-        Ok(())
-    })
-    .unwrap();
-    assert!(matches!(
-        sent.as_slice(),
-        [ClientMessage::Key(key), ClientMessage::Paste(text)]
-            if key.code == KeyCode::Char('l') && text == "s -l"
-    ));
-    assert_eq!(
-        held.route(
-            &Endpoint::Local,
-            &typed('x'),
-            &h.active,
-            h.candidate.as_ref()
-        ),
-        InputRoute::Send,
-        "typing goes straight through again"
-    );
-}
-
-#[test]
-fn held_typing_never_reaches_another_machine() {
-    let preparing = |endpoint: Endpoint| {
-        Some(SurfaceCandidate {
-            ticket: 1,
-            endpoint,
-            welcomed: true,
-            ready: true,
-            shell_dock: None,
-            boot_id: None,
-            deadline: Instant::now(),
-        })
-    };
-    let (box_a, box_b) = (remote("a"), remote("b"));
-    let mut held = HeldInput::default();
-    // Switching away leaves the active surface taking input as usual.
-    let candidate = preparing(box_b.clone());
-    let mut route = |to: &Endpoint, candidate: &Option<SurfaceCandidate>| {
-        held.route(to, &typed('x'), &box_a, candidate.as_ref())
-    };
-    assert_eq!(route(&box_a, &candidate), InputRoute::Send);
-    let candidate = preparing(box_a.clone());
-    assert_eq!(route(&box_b, &candidate), InputRoute::Send);
-    assert_eq!(route(&box_a, &candidate), InputRoute::Held);
-    for active in [&box_b, &box_a] {
-        held.deliver(active, None, Instant::now(), |_| {
-            panic!("typed for a machine that is gone")
-        })
-        .unwrap();
-    }
-
-    // Nor does it join what is typed for the next one.
-    assert_eq!(held.keep(&typed('a'), &box_a), InputRoute::Held);
-    assert_eq!(held.keep(&typed('b'), &box_b), InputRoute::Held);
-    let mut sent = Vec::new();
-    held.deliver(&box_b, None, Instant::now(), |message| {
-        sent.push(message.clone());
-        Ok(())
-    })
-    .unwrap();
-    assert!(matches!(sent.as_slice(), [ClientMessage::Key(key)] if key.code == KeyCode::Char('b')));
-}
-
-#[test]
-fn a_full_queue_delays_input_without_dropping_or_reordering_it() {
-    let active = remote("slow");
-    let full = || {
-        anyhow::Error::from(RemoteSendFailed {
-            endpoint: remote("slow"),
-            queue_full: true,
-            reason: "full".into(),
-        })
-    };
-    let mouse = |kind| {
-        ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
-            kind,
-            column: 1,
-            row: 1,
-            modifiers: KeyModifiers::NONE,
-        })
-    };
-    let mut held = HeldInput::default();
-    assert_eq!(
-        held.route(&active, &typed('a'), &active, None),
-        InputRoute::Send
-    );
-    // The direct send met a full queue. Later input waits behind it, a click
-    // included: it could move the focus before the typing arrives.
-    assert_eq!(held.keep(&typed('a'), &active), InputRoute::Held);
-    for message in [
-        typed('b'),
-        mouse(MouseEventKind::Down(MouseButton::Left)),
-        mouse(MouseEventKind::Moved),
-        mouse(MouseEventKind::Moved),
-        typed('c'),
-    ] {
-        assert_eq!(
-            held.route(&active, &message, &active, None),
-            InputRoute::Held
-        );
-    }
-
-    let mut now = Instant::now();
-    let mut sent = Vec::new();
-    let mut attempts = 0;
-    while !held.messages.is_empty() {
-        // Room for two messages each time SSH catches up.
-        let mut room = 2;
-        held.deliver(&active, None, now, |message| {
-            attempts += 1;
-            if room == 0 {
-                return Err(full());
-            }
-            room -= 1;
-            sent.push(message.clone());
-            Ok(())
-        })
-        .unwrap();
-        if let Some(at) = held.retry_at {
-            assert!(at > now, "the client must sleep until the retry");
-            held.deliver(&active, None, now, |_| panic!("retried too early"))
-                .unwrap();
-            now = at;
-        }
-    }
-    assert_eq!(attempts, 7);
-    assert!(held.retry_at.is_none());
-    assert!(matches!(
-        sent.as_slice(),
-        [
-            ClientMessage::Key(a),
-            ClientMessage::Key(b),
-            ClientMessage::Mouse(_),
-            ClientMessage::Mouse(_),
-            ClientMessage::Key(c),
-        ] if [a.code, b.code, c.code] == ['a', 'b', 'c'].map(KeyCode::Char)
-    ));
-
-    // Beyond the limit, new input is refused rather than sent ahead.
-    for _ in 0..HeldInput::MAX_MESSAGES {
-        assert_eq!(held.keep(&typed('x'), &active), InputRoute::Held);
-    }
-    assert_eq!(
-        held.route(&active, &typed('y'), &active, None),
-        InputRoute::Refused
-    );
-    // A connection that is really gone still reaches the usual recovery.
-    let lost = held.deliver(&active, None, now, |_| {
-        Err(RemoteSendFailed {
-            endpoint: remote("slow"),
-            queue_full: false,
-            reason: "closed".into(),
-        }
-        .into())
-    });
-    assert!(lost.is_err() && held.messages.is_empty());
-}
-
-#[test]
-fn a_restore_that_did_not_start_returns_to_the_local_session() {
-    let _env = crate::persist::test_env("restore-not-started");
-    let mut h = ClientHarness::new();
-    h.after_restore_request(Ok(())).unwrap();
-    assert!(
-        h.candidate.is_none(),
-        "the local session is already on screen"
-    );
-
-    h.active = remote("box");
-    h.after_restore_request(Ok(())).unwrap();
-    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Prepared)
-    ));
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-}
-
-#[test]
-fn a_switch_that_fails_in_the_selector_still_says_why_after_it_closes() {
-    let _env = crate::persist::test_env("restore-warning-selector");
-    let mut h = ClientHarness::new();
-    h.open_selector();
-    h.paint_dock().unwrap();
-    let error = h.send_to(&remote("lost"), &typed('x')).unwrap_err();
-    h.recover(error).unwrap();
-    assert!(h.candidate.is_none(), "the open selector restores on close");
-    h.close_selector().unwrap();
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
-    .unwrap();
-    assert_activated(&mut h);
-    assert!(h.dock.warning.is_some());
-}
-
-#[test]
-fn a_machine_that_takes_no_messages_does_not_end_the_client() {
-    let _env = crate::persist::test_env("remote-send-failure");
-    let mut h = ClientHarness::new();
-    let lost = remote("lost");
-    let failed = |h: &ClientHarness| h.send_to(&lost, &typed('x')).unwrap_err();
-
-    // It was only the target of a switch: stay here and repaint.
-    let error = failed(&h);
-    h.candidate = Some(SurfaceCandidate {
-        ticket: 1,
-        endpoint: lost.clone(),
-        welcomed: true,
-        ready: true,
-        shell_dock: None,
-        boot_id: None,
-        deadline: Instant::now(),
-    });
-    h.recover(error).unwrap();
-    assert_eq!(h.active, Endpoint::Local);
-    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
-    .unwrap();
-    assert_activated(&mut h);
-    assert!(
-        h.dock.warning.is_some(),
-        "the repaint must not hide why the switch failed"
-    );
-
-    // It was on screen: return to the local session.
-    h.active = lost.clone();
-    h.candidate = None;
-    let error = failed(&h);
-    h.recover(error).unwrap();
-    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
-    assert!(matches!(
-        h.wire(),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Prepared)
-    ));
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-
-    assert!(
-        h.recover(anyhow!("local socket closed")).is_err(),
-        "losing the local server still ends the client"
-    );
-}
-
-#[test]
-fn an_open_selector_does_not_time_out_the_restore_beneath_it() {
-    let _env = crate::persist::test_env("restore-under-selector");
-    let mut h = ClientHarness::new();
-    h.open_selector();
-    h.paint_dock().unwrap();
-    h.close_selector().unwrap();
-    h.open_selector();
-    h.candidate.as_mut().unwrap().deadline = Instant::now();
-    assert!(!h.expire().unwrap());
-    assert!(h.candidate.as_ref().unwrap().deadline > Instant::now());
-    // Closing it again starts a full wait of its own.
-    h.candidate.as_mut().unwrap().deadline = Instant::now();
-    h.close_selector().unwrap();
-    assert!(!h.expire().unwrap());
+fn esc() -> ClientMessage {
+    ClientMessage::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
 }
 
 fn dock_rect() -> ShellDockRect {
@@ -700,25 +70,12 @@ fn dock_rect() -> ShellDockRect {
         active_secondary_fg: 0,
         active_bg: 0,
         branch_fg: 0,
-        chrome: DockState::default().form_theme,
+        chrome: FederatedDock::default().form_theme,
     }
 }
 
-/// Put one workspace row on screen for the active session and click it.
-fn click_workspace(h: &mut ClientHarness, hit: DockHit) {
-    h.dock.rect = Some(dock_rect());
-    h.dock.hits = vec![(hit, Rect::new(0, 4, 24, 1))];
-    let click = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 8,
-        row: 4,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert!(h.input(&click).unwrap(), "the dock owns its own rows");
-}
-
-fn workspace(id: &str) -> protocol::ShellWorkspace {
-    protocol::ShellWorkspace {
+fn workspace(id: &str) -> ShellWorkspace {
+    ShellWorkspace {
         dot: "●".into(),
         dot_color: 0,
         id: id.into(),
@@ -732,44 +89,691 @@ fn workspace(id: &str) -> protocol::ShellWorkspace {
     }
 }
 
-fn machine(id: &str) -> MachineRuntime {
-    let mut machine = new_machine_runtime(MachineProfile::new(id.into(), id.into()));
-    machine.selected_session = "default".into();
-    machine
+fn click_workspace(f: &mut ShellFixture, hit: DockHit) {
+    f.shell.dock.rect = Some(dock_rect());
+    f.shell.dock.hits = vec![(hit, Rect::new(0, 4, 24, 1))];
+    f.input(ClientMessage::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 8,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .unwrap();
+}
+
+#[test]
+fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_input() {
+    let mut f = ShellFixture::new();
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    let deadline = f.shell.candidate.as_ref().unwrap().deadline;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { ticket: t, cols: 80, rows: 24 }) if t == ticket
+    ));
+
+    // Physical size changed before the queued Resize event arrived. Reject the
+    // stale-sized PreparedFrame AND immediately issue a refreshed ticket while
+    // preserving the original deadline even as time advances.
+    f.advance(Duration::from_secs(1));
+    f.set_viewport(70, 22);
+    let before = f.output_bytes().to_vec();
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
+    .unwrap();
+    assert_eq!(f.output_bytes(), before);
+    let refreshed = f.shell.candidate.as_ref().unwrap().ticket;
+    assert_ne!(refreshed, ticket);
+    assert_eq!(f.shell.candidate.as_ref().unwrap().deadline, deadline);
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { ticket: t, cols: 70, rows: 22 }) if t == refreshed
+    ));
+
+    // Same-size Resize events carrying updated font/scale cell pixels forward
+    // only CellPixels without issuing an extra ticket or ordinary Resize.
+    for pixels in [(12, 24), (15, 30)] {
+        f.advance(Duration::from_secs(1));
+        f.input(ClientMessage::Resize {
+            cols: 70,
+            rows: 22,
+            cell_width_px: pixels.0,
+            cell_height_px: pixels.1,
+        })
+        .unwrap();
+        assert!(matches!(
+            f.take_local(),
+            Some(ClientMessage::CellPixels { cell_width_px, cell_height_px })
+                if (cell_width_px, cell_height_px) == pixels
+        ));
+        assert!(f.take_local().is_none());
+        assert_eq!(f.shell.candidate.as_ref().unwrap().ticket, refreshed);
+        assert_eq!(f.shell.candidate.as_ref().unwrap().deadline, deadline);
+        assert_eq!(f.output_bytes(), before);
+    }
+
+    // Subsequent resize bursts preserve the original deadline and emit
+    // CellPixels + PrepareSurface (never an ordinary Resize).
+    let mut old = vec![(ticket, 80, 24), (refreshed, 70, 22)];
+    for (cols, rows) in [(60, 20), (50, 18)] {
+        f.advance(Duration::from_secs(1));
+        f.set_viewport(cols, rows);
+        f.input(ClientMessage::Resize {
+            cols,
+            rows,
+            cell_width_px: 10,
+            cell_height_px: 10,
+        })
+        .unwrap();
+        let pending = f.shell.candidate.as_ref().unwrap();
+        assert_eq!(pending.deadline, deadline);
+        let next_ticket = pending.ticket;
+        assert!(matches!(
+            f.take_local(),
+            Some(ClientMessage::CellPixels {
+                cell_width_px: 10,
+                cell_height_px: 10,
+            })
+        ));
+        assert!(matches!(
+            f.take_local(),
+            Some(ClientMessage::PrepareSurface { ticket: t, cols: c, rows: r })
+                if t == next_ticket && c == cols && r == rows
+        ));
+        assert!(f.take_local().is_none());
+        old.push((next_ticket, cols, rows));
+    }
+
+    // Old tickets never paint.
+    let current = f.shell.candidate.as_ref().unwrap().ticket;
+    for (old_ticket, cols, rows) in old.into_iter().filter(|(t, _, _)| *t != current) {
+        f.local(ServerMessage::PreparedFrame {
+            ticket: old_ticket,
+            frame: empty_frame(cols, rows),
+        })
+        .unwrap();
+    }
+    assert_eq!(f.output_bytes(), before);
+
+    // A forged boot_id on an otherwise matching ticket never paints.
+    f.shell.candidate.as_mut().unwrap().boot_id = Some(9);
+    f.local(ServerMessage::PreparedFrame {
+        ticket: current,
+        frame: empty_frame(50, 18),
+    })
+    .unwrap();
+    assert_eq!(f.output_bytes(), before);
+
+    f.shell.candidate.as_mut().unwrap().boot_id = None;
+    f.local(ServerMessage::PreparedFrame {
+        ticket: current,
+        frame: empty_frame(50, 18),
+    })
+    .unwrap();
+    assert!(f.shell.candidate.is_none());
+    assert!(!f.shell.restore_blocked());
+    assert_eq!(*f.endpoint(), Endpoint::Local);
+    assert_eq!(f.display.last_cursor(), Some((3, 4)));
+    assert_local_activated(&mut f);
+
+    // Same-endpoint restore timeout reclaims Active (not Suspended) and keeps
+    // queued ordinary frames / stale tickets visually fenced until retried.
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let failed = f.shell.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+    f.advance(SURFACE_PREPARE_TIMEOUT);
+    f.tick().unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Active))
+    ));
+    assert!(f.shell.candidate.is_none());
+    assert!(f.shell.restore_blocked());
+
+    let before = f.output_bytes().to_vec();
+    for message in [
+        ServerMessage::Frame(empty_frame(50, 18)),
+        ServerMessage::PreparedFrame {
+            ticket: failed,
+            frame: empty_frame(50, 18),
+        },
+    ] {
+        f.local(message).unwrap();
+    }
+    assert_eq!(f.output_bytes(), before);
+
+    // An explicit Resize at the same size retries a failed restore; a duplicate
+    // while already pending forwards CellPixels without re-ticketing.
+    let resize = ClientMessage::Resize {
+        cols: 50,
+        rows: 18,
+        cell_width_px: 10,
+        cell_height_px: 10,
+    };
+    f.input(resize.clone()).unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::CellPixels { .. })
+    ));
+    let retry = f.shell.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { ticket, .. }) if ticket == retry
+    ));
+    f.input(resize).unwrap();
+    assert_eq!(f.shell.candidate.as_ref().unwrap().ticket, retry);
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::CellPixels {
+            cell_width_px: 10,
+            cell_height_px: 10,
+        })
+    ));
+    assert!(f.take_local().is_none());
+
+    f.local(ServerMessage::PreparedFrame {
+        ticket: retry,
+        frame: empty_frame(50, 18),
+    })
+    .unwrap();
+    assert!(!f.shell.restore_blocked());
+    assert!(f.shell.candidate.is_none());
+    assert_local_activated(&mut f);
+
+    // Switch timeout toward Local while Remote is active suspends only the
+    // failed Local candidate and leaves Remote active.
+    f.add_online_machine("current", None, None);
+    f.shell.active = remote("current");
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 999,
+        endpoint: Endpoint::Local,
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: None,
+        deadline: f.now,
+    });
+    f.tick().unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Suspended))
+    ));
+    assert_eq!(*f.endpoint(), remote("current"));
+    assert_eq!(
+        f.shell.candidate.as_ref().map(|c| &c.endpoint),
+        Some(&remote("current")),
+        "after a switch timeout, the active surface restores itself"
+    );
+}
+
+#[test]
+fn preparation_failure_rolls_back_input_without_activating_switch_destination() {
+    let mut f = ShellFixture::new();
+    // Transient PrepareSurface failure on Local rolls back to Active and sets
+    // the visual fence (without terminating).
+    f.transport
+        .local_fail_next
+        .push_back(Some(SendError::RemoteClosed("transient".into())));
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Active))
+    ));
+    assert!(f.shell.candidate.is_none());
+    assert!(f.shell.restore_blocked());
+
+    // CellPixels failure during restore rolls back to Active without sending
+    // PrepareSurface or Resize.
+    f.transport
+        .local_fail_next
+        .push_back(Some(SendError::RemoteClosed("transient".into())));
+    f.input(ClientMessage::Resize {
+        cols: 80,
+        rows: 24,
+        cell_width_px: 12,
+        cell_height_px: 24,
+    })
+    .unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Active))
+    ));
+    assert!(f.take_local().is_none());
+    assert!(f.shell.candidate.is_none());
+    assert!(f.shell.restore_blocked());
+
+    // Double transport failure (both CellPixels and Active rollback fail)
+    // propagates fatal Local error.
+    f.transport.local_closed = true;
+    assert!(f
+        .input(ClientMessage::Resize {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 12,
+            cell_height_px: 24,
+        })
+        .is_err());
+    assert!(f.shell.candidate.is_none());
+    assert!(f.shell.restore_blocked());
+}
+
+#[test]
+fn switch_failure_cannot_clear_an_existing_visual_fence() {
+    let mut f = ShellFixture::new();
+    // Establish a visual fence via a same-endpoint restore timeout on Local.
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let _ = f.take_local();
+    f.advance(SURFACE_PREPARE_TIMEOUT);
+    f.tick().unwrap();
+    let _ = f.take_local();
+    assert!(f.shell.restore_blocked());
+
+    f.add_online_machine("chosen", None, None);
+    // Start a switch toward `chosen` and let it time out; the switch timeout
+    // suspends `chosen` and triggers a restore of Local, never dropping the
+    // fence before a fresh PreparedFrame arrives.
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 42,
+        endpoint: remote("chosen"),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now,
+    });
+    // Fail the follow-up restore PrepareSurface so we can observe the fence
+    // directly without an in-flight replacement ticket.
+    f.transport
+        .local_fail_next
+        .push_back(Some(SendError::RemoteClosed("transient".into())));
+    f.tick().unwrap();
+    assert!(matches!(
+        f.take_remote("chosen", "default"),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Suspended))
+    ));
+    assert!(
+        f.shell.restore_blocked(),
+        "switch failure cannot clear an existing visual fence"
+    );
+}
+
+#[test]
+fn typing_during_a_restore_arrives_in_order_once_the_surface_is_active() {
+    let mut f = ShellFixture::new();
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+
+    // Typing and paste are held during restore; mouse clicks are NOT held.
+    f.input(typed('l')).unwrap();
+    f.input(ClientMessage::Paste("s -l".into())).unwrap();
+    let click = ClientMessage::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    f.input(click.clone()).unwrap();
+    f.tick().unwrap();
+
+    // Only the click reached the server; typing stays held while restoring.
+    assert!(matches!(f.take_local(), Some(ClientMessage::Mouse(_))));
+    assert!(f.take_local().is_none());
+
+    // PreparedFrame activates the surface, then tick delivers held typing in order.
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
+    .unwrap();
+    assert_local_activated(&mut f);
+    f.tick().unwrap();
+
+    let delivered = [f.take_local().unwrap(), f.take_local().unwrap()];
+    assert!(matches!(
+        &delivered,
+        [ClientMessage::Key(key), ClientMessage::Paste(text)]
+            if key.code == KeyCode::Char('l') && text == "s -l"
+    ));
+
+    // Subsequent typing goes straight through again.
+    f.input(typed('x')).unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::Key(key)) if key.code == KeyCode::Char('x')
+    ));
+}
+
+#[test]
+fn held_typing_never_reaches_another_machine() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("a", None, None);
+    f.add_online_machine("b", None, None);
+    f.shell.active = remote("a");
+
+    // Switching away leaves the active surface taking input directly.
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 1,
+        endpoint: remote("b"),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    f.input(typed('x')).unwrap();
+    assert!(matches!(
+        f.take_remote("a", "default"),
+        Some(ClientMessage::Key(k)) if k.code == KeyCode::Char('x')
+    ));
+
+    // Hold typing during a same-endpoint restore of `a`, then switch to `b`:
+    // `b` must never receive `a`'s held typing, and a warning reports the drop.
+    f.shell.candidate = None;
+    f.shell.open_selector();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let _ = f.take_remote("a", "default");
+    f.input(typed('y')).unwrap();
+    assert!(f.take_remote("a", "default").is_none());
+
+    // Switch finishes to `b`.
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 2,
+        endpoint: remote("b"),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    f.remote(
+        "b",
+        "default",
+        ServerMessage::PreparedFrame {
+            ticket: 2,
+            frame: empty_frame(80, 24),
+        },
+    )
+    .unwrap();
+    let activation = f.drain_remote("b", "default");
+    assert!(
+        matches!(
+            activation.as_slice(),
+            [
+                ClientMessage::TerminalColors(None),
+                ClientMessage::HostGraphics { supported: false },
+                ClientMessage::SurfaceInterest(SurfaceInterest::Active),
+            ]
+        ),
+        "only expected activation messages (never held typing) may be sent to machine b (got {})",
+        activation.len()
+    );
+    f.tick().unwrap();
+    assert!(
+        f.take_remote("b", "default").is_none(),
+        "typing held for machine a must never reach machine b"
+    );
+    assert!(f
+        .shell
+        .dock
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("unsent typing was dropped")));
+}
+
+#[test]
+fn a_full_queue_delays_input_without_dropping_or_reordering_it() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("slow", Some(1), Some(8));
+    f.shell.active = remote("slow");
+    let mouse = |kind| {
+        ClientMessage::Mouse(MouseEvent {
+            kind,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+
+    // First key fills the 1-slot input queue.
+    f.input(typed('0')).unwrap();
+    // Subsequent keys, click, and coalesced hover moves wait behind it in order.
+    for message in [
+        typed('a'),
+        typed('b'),
+        mouse(MouseEventKind::Down(MouseButton::Left)),
+        mouse(MouseEventKind::Moved),
+        mouse(MouseEventKind::Moved),
+        typed('c'),
+    ] {
+        f.input(message).unwrap();
+    }
+
+    // Drain 1 message per retry tick.
+    let mut sent = Vec::new();
+    while !f.shell.held_input.messages.is_empty()
+        || !f.transport.remotes[&("slow".into(), "default".into())]
+            .queued
+            .is_empty()
+    {
+        while let Some(msg) = f.take_remote("slow", "default") {
+            sent.push(msg);
+        }
+        if !f.shell.held_input.messages.is_empty() {
+            if let Some(at) = f.shell.held_input.retry_at {
+                assert!(at >= f.now);
+                f.now = at;
+            }
+            f.tick().unwrap();
+        }
+    }
+    assert!(f.shell.held_input.retry_at.is_none());
+    assert!(matches!(
+        sent.as_slice(),
+        [
+            ClientMessage::Key(k0),
+            ClientMessage::Key(a),
+            ClientMessage::Key(b),
+            ClientMessage::Mouse(_),
+            ClientMessage::Mouse(_),
+            ClientMessage::Key(c),
+        ] if [k0.code, a.code, b.code, c.code] == ['0', 'a', 'b', 'c'].map(KeyCode::Char)
+    ));
+
+    // Beyond MAX_MESSAGES, new input is refused with a warning rather than sent ahead.
+    f.input(typed('z')).unwrap();
+    for _ in 0..HeldInput::MAX_MESSAGES {
+        f.input(typed('x')).unwrap();
+    }
+    f.input(typed('y')).unwrap();
+    assert_eq!(
+        f.shell.dock.warning.as_deref(),
+        Some("session is not keeping up; input was dropped")
+    );
+
+    // If the link actually disconnects while held input drains, failover occurs.
+    f.transport
+        .remotes
+        .get_mut(&("slow".into(), "default".into()))
+        .unwrap()
+        .connected = false;
+    f.advance(HeldInput::RETRY);
+    f.tick().unwrap();
+    assert!(f.shell.held_input.messages.is_empty());
+    assert_eq!(
+        f.shell.candidate.as_ref().map(|c| &c.endpoint),
+        Some(&Endpoint::Local)
+    );
+}
+
+#[test]
+fn a_switch_that_fails_in_the_selector_still_says_why_after_it_closes() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("lost", None, None);
+    f.transport.close_remote("lost", "default");
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+
+    // Selecting the disconnected machine in the selector triggers recovery,
+    // keeping the warning visible after the selector closes and Local repaints.
+    f.input(ClientMessage::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    f.input(ClientMessage::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert!(
+        f.shell.candidate.is_none(),
+        "open selector restores on close"
+    );
+    assert!(f.shell.dock.warning.is_some());
+
+    f.input(esc()).unwrap();
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
+    .unwrap();
+    assert_local_activated(&mut f);
+    assert!(f.shell.dock.warning.is_some());
+}
+
+#[test]
+fn a_machine_that_takes_no_messages_does_not_end_the_client() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("lost", None, None);
+    f.transport.close_remote("lost", "default");
+
+    // When `lost` is only a switch target, stay on Local and repaint it while
+    // preserving why the switch failed.
+    f.shell.dock.rect = Some(dock_rect());
+    f.shell.dock.hits = vec![(DockHit::Machine("lost".into()), Rect::new(0, 4, 24, 1))];
+    f.input(ClientMessage::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 8,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .unwrap();
+    assert_eq!(*f.endpoint(), Endpoint::Local);
+    assert_eq!(
+        f.shell.candidate.as_ref().map(|c| &c.endpoint),
+        Some(&Endpoint::Local)
+    );
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
+    .unwrap();
+    assert_local_activated(&mut f);
+    assert!(
+        f.shell.dock.warning.is_some(),
+        "repaint must not hide why the switch failed"
+    );
+
+    // When `lost` is on screen, sending input fails over to Local without ending the client.
+    f.shell.active = remote("lost");
+    f.shell.candidate = None;
+    f.input(typed('x')).unwrap();
+    assert_eq!(
+        f.shell.candidate.as_ref().map(|c| &c.endpoint),
+        Some(&Endpoint::Local)
+    );
+
+    // Losing the local server still ends the client.
+    f.shell.active = Endpoint::Local;
+    f.shell.candidate = None;
+    f.transport.local_closed = true;
+    assert!(f.input(typed('x')).is_err());
+}
+
+#[test]
+fn an_open_selector_does_not_time_out_the_restore_beneath_it() {
+    let mut f = ShellFixture::new();
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+
+    f.advance(SURFACE_PREPARE_TIMEOUT);
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_some());
+    assert!(f.shell.candidate.as_ref().unwrap().deadline > f.now);
+
+    // Closing it again gives a fresh timeout window.
+    f.advance(SURFACE_PREPARE_TIMEOUT);
+    f.input(esc()).unwrap();
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_some());
 }
 
 #[test]
 fn a_workspace_click_during_a_restore_waits_for_the_typing_before_it() {
-    let _env = crate::persist::test_env("restore-click-order");
-    let mut h = ClientHarness::new();
-    h.dock.local_workspaces = vec![workspace("next")];
-    // The client draws the workspace rows once a machine is saved.
-    h.machines.insert("box".into(), machine("box"));
-    h.open_selector();
-    h.paint_dock().unwrap();
-    h.close_selector().unwrap();
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-    let route = |h: &mut ClientHarness, ch| {
-        h.held
-            .route(&h.active, &typed(ch), &h.active, h.candidate.as_ref())
-    };
+    let mut f = ShellFixture::new();
+    f.shell.dock.local_workspaces = vec![workspace("next")];
+    f.add_online_machine("box", None, None);
 
-    assert_eq!(route(&mut h, 'a'), InputRoute::Held);
-    click_workspace(&mut h, DockHit::LocalWorkspace(0));
-    assert_eq!(route(&mut h, 'b'), InputRoute::Held);
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+
+    f.input(typed('a')).unwrap();
+    click_workspace(&mut f, DockHit::LocalWorkspace(0));
+    f.input(typed('b')).unwrap();
+    assert!(f.take_local().is_none());
+
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
     .unwrap();
-    // Nothing reached the server before the surface was active again.
-    assert_activated(&mut h);
-    h.deliver_held().unwrap();
-    let sent = [h.wire(), h.wire(), h.wire()];
+    assert_local_activated(&mut f);
+    f.tick().unwrap();
+
+    let sent = [
+        f.take_local().unwrap(),
+        f.take_local().unwrap(),
+        f.take_local().unwrap(),
+    ];
     assert!(
         matches!(
             &sent,
@@ -785,42 +789,37 @@ fn a_workspace_click_during_a_restore_waits_for_the_typing_before_it() {
 
 #[test]
 fn a_dock_click_on_a_slow_machine_stays_behind_the_typing_before_it() {
-    let _env = crate::persist::test_env("slow-click-order");
-    let mut h = ClientHarness::new();
+    let mut f = ShellFixture::new();
+    f.add_online_machine("slow", Some(1), Some(0));
     let slow = remote("slow");
-    let (control, unread) = crate::machine::link::LinkControl::unread(1, 0);
-    let mut machine = machine("slow");
-    machine.runtime.state = MachineState::Online;
-    machine.runtime.workspaces = vec![workspace("next")];
-    machine.runtime.control = Some(control);
-    h.machines.insert("slow".into(), machine);
-    h.active = slow.clone();
-    let taken = || {
-        let bytes = unread.try_recv().unwrap().unwrap();
-        protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
-    };
+    f.shell.machines.get_mut("slow").unwrap().runtime.workspaces = vec![workspace("next")];
+    f.shell.active = slow.clone();
     let row = DockHit::RemoteWorkspace(slow.clone(), 0);
 
-    // SSH made room again, but the typing before the click still waits.
-    assert_eq!(h.held.keep(&typed('a'), &slow), InputRoute::Held);
-    h.candidate = Some(SurfaceCandidate {
+    // Fill the 1-slot queue with a key, then hold 'a'.
+    f.shell.held_input.keep(&typed('a'), &slow);
+    f.shell.candidate = Some(SurfaceCandidate {
         ticket: 1,
         endpoint: Endpoint::Local,
         welcomed: true,
         ready: true,
         shell_dock: None,
         boot_id: None,
-        deadline: Instant::now(),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
     });
-    click_workspace(&mut h, row.clone());
-    assert!(unread.try_recv().is_err(), "the click must not go first");
-    assert!(h.candidate.is_none(), "the click ends the switch away");
-    click_workspace(&mut h, DockHit::AddWorkspace);
+    click_workspace(&mut f, row.clone());
+    assert!(
+        f.take_remote("slow", "default").is_none(),
+        "the click must not jump ahead of held typing"
+    );
+    assert!(f.shell.candidate.is_none(), "click ends the switch away");
+    click_workspace(&mut f, DockHit::AddWorkspace);
+
     let mut sent = Vec::new();
-    while !h.held.messages.is_empty() {
-        h.held.retry_at = None;
-        h.deliver_held().unwrap();
-        sent.push(taken());
+    while !f.shell.held_input.messages.is_empty() {
+        f.shell.held_input.retry_at = None;
+        f.tick().unwrap();
+        sent.push(f.take_remote("slow", "default").unwrap());
     }
     assert!(
         matches!(
@@ -831,287 +830,303 @@ fn a_dock_click_on_a_slow_machine_stays_behind_the_typing_before_it() {
                 ClientMessage::OpenWorkspacePicker,
             ]
         ),
-        "the clicks arrive after the typing, in order"
+        "clicks arrive after typing, in order"
     );
 
-    // With nothing typed, a full queue delays the click and keeps the machine.
-    h.send_to(&slow, &typed('x')).unwrap();
-    click_workspace(&mut h, row);
-    assert!(matches!(taken(), ClientMessage::Key(_)));
-    h.deliver_held().unwrap();
-    assert!(matches!(taken(), ClientMessage::ShellWorkspaceFocus { .. }));
-    assert!(h.candidate.is_none() && h.dock.warning.is_none());
+    // With nothing held, a full queue delays the click and keeps the machine.
+    f.input(typed('x')).unwrap();
+    click_workspace(&mut f, row);
+    assert!(matches!(
+        f.take_remote("slow", "default"),
+        Some(ClientMessage::Key(_))
+    ));
+    f.tick().unwrap();
+    assert!(matches!(
+        f.take_remote("slow", "default"),
+        Some(ClientMessage::ShellWorkspaceFocus { .. })
+    ));
+    assert!(f.shell.candidate.is_none() && f.shell.dock.warning.is_none());
 }
 
 #[test]
 fn a_warning_is_readable_in_the_dock_for_a_while() {
-    let _env = crate::persist::test_env("dock-warning");
-    let mut h = ClientHarness::new();
-    h.machines.insert("box".into(), machine("box"));
-    let painted = |h: &mut ClientHarness| {
-        h.dock.rect = Some(dock_rect());
-        h.terminal.backend_mut().bytes.clear();
-        h.paint_dock().unwrap();
-        let bytes = std::mem::take(&mut h.terminal.backend_mut().bytes);
-        let mut text = String::new();
-        let mut escape = false;
-        for ch in String::from_utf8(bytes).unwrap().chars() {
-            match ch {
-                '\x1b' => escape = true,
-                _ if escape => escape = !ch.is_ascii_alphabetic(),
-                _ => text.push(ch),
-            }
-        }
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut f = ShellFixture::new();
+    f.add_online_machine("box", None, None);
+    let painted = |f: &mut ShellFixture| {
+        f.shell.dock.rect = Some(dock_rect());
+        f.clear_output();
+        f.paint_dock().unwrap();
+        f.output_plain_text()
     };
-    assert!(!painted(&mut h).contains("not keeping up"));
+    assert!(!painted(&mut f).contains("not keeping up"));
 
-    // Input is refused during a restore: its repaint must not hide that.
-    h.open_selector();
-    h.paint_dock().unwrap();
-    h.close_selector().unwrap();
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
+    // Input refused during restore keeps the warning after the restore paints.
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
     for _ in 0..HeldInput::MAX_MESSAGES {
-        h.held.keep(&typed('x'), &Endpoint::Local);
+        f.shell.held_input.keep(&typed('x'), &Endpoint::Local);
     }
-    click_workspace(&mut h, DockHit::AddWorkspace);
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
+    click_workspace(&mut f, DockHit::AddWorkspace);
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
     .unwrap();
-    assert_activated(&mut h);
-    let text = painted(&mut h);
-    let warning = "session is not keeping up; input was dropped";
-    assert!(text.contains(warning), "{text:?}");
+    assert_local_activated(&mut f);
+    let text = painted(&mut f);
+    assert!(
+        text.contains("session is not keeping up; input was dropped"),
+        "{text:?}"
+    );
 
-    // It leaves on its own, and comes back when it happens again.
-    expire_warning(&mut h.dock, Instant::now());
-    assert!(!h.dock.dirty && warning_deadline(&h.dock).is_some());
-    expire_warning(&mut h.dock, Instant::now() + WARNING_VISIBLE);
-    assert!(h.dock.dirty && warning_deadline(&h.dock).is_none());
-    assert!(!painted(&mut h).contains("not keeping up"));
-    warn_input_refused(&mut h.dock);
-    assert!(painted(&mut h).contains("not keeping up"));
+    // Warning expires deterministically via clock advance and returns on repeat.
+    f.shell.dock.expire_warning(f.now);
+    assert!(!f.shell.dock.dirty && f.shell.dock.warning_deadline().is_some());
+    f.advance(WARNING_VISIBLE);
+    f.shell.dock.expire_warning(f.now);
+    assert!(f.shell.dock.dirty && f.shell.dock.warning_deadline().is_none());
+    assert!(!painted(&mut f).contains("not keeping up"));
+    f.shell.dock.warn_input_refused();
+    assert!(painted(&mut f).contains("not keeping up"));
 
-    // One that nobody could see does not turn up with the dock later.
-    warn(&mut h.dock, "active machine connection lost");
-    h.dock.rect = None;
-    h.paint_dock().unwrap();
-    expire_warning(&mut h.dock, Instant::now() + WARNING_VISIBLE);
-    assert!(!painted(&mut h).contains("connection lost"));
-}
-
-fn pending(endpoint: Endpoint) -> SurfaceCandidate {
-    SurfaceCandidate {
-        ticket: 1,
-        endpoint,
-        welcomed: true,
-        ready: true,
-        shell_dock: None,
-        boot_id: None,
-        deadline: Instant::now() + SURFACE_PREPARE_TIMEOUT,
-    }
+    // A warning whose timer expired while the dock was hidden never appears later.
+    f.shell.dock.warn("active machine connection lost");
+    f.shell.dock.rect = None;
+    f.paint_dock().unwrap();
+    f.advance(WARNING_VISIBLE);
+    f.shell.dock.expire_warning(f.now);
+    assert!(!painted(&mut f).contains("connection lost"));
 }
 
 #[test]
 fn a_click_that_ends_a_switch_repaints_the_session_it_stays_on() {
-    let _env = crate::persist::test_env("click-ends-switch");
-    let mut h = ClientHarness::new();
+    let mut f = ShellFixture::new();
+    f.add_online_machine("slow", Some(1), Some(0));
     let slow = remote("slow");
-    let (control, unread) = crate::machine::link::LinkControl::unread(1, 0);
-    let mut machine = machine("slow");
-    machine.runtime.state = MachineState::Online;
-    machine.runtime.workspaces = vec![workspace("next")];
-    machine.runtime.control = Some(control);
-    h.machines.insert("slow".into(), machine);
-    h.active = slow.clone();
-    let taken = || {
-        let bytes = unread.try_recv().unwrap().unwrap();
-        protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
-    };
+    f.shell.machines.get_mut("slow").unwrap().runtime.workspaces = vec![workspace("next")];
+    f.shell.active = slow.clone();
 
     // Choosing another session interrupted this one's repaint, with typing held.
-    h.dock.modal_restore.cancel(true);
-    h.held.keep(&typed('a'), &slow);
-    h.candidate = Some(pending(Endpoint::Local));
-    click_workspace(&mut h, DockHit::RemoteWorkspace(slow.clone(), 0));
-    assert!(h.candidate.is_none() && h.dock.modal_restore.blocked());
+    f.shell.open_selector();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let _ = f.take_remote("slow", "default");
+    f.advance(SURFACE_PREPARE_TIMEOUT);
+    f.shell
+        .machines
+        .get_mut("slow")
+        .unwrap()
+        .runtime
+        .last_evidence = f.now;
+    f.tick().unwrap();
+    let _ = f.take_remote("slow", "default");
+    f.shell.dock.warning = None;
+    assert!(f.shell.restore_blocked());
 
-    // The queue takes one message at a time. A full one delays the repaint and
-    // must not send the user back to the local session.
-    h.deliver_held().unwrap();
-    h.resume(Instant::now()).unwrap();
-    assert!(h.candidate.is_none(), "no room to ask yet");
-    assert!(matches!(taken(), ClientMessage::Key(_)));
-    h.held.retry_at = None;
-    h.deliver_held().unwrap();
-    h.resume(Instant::now() + HeldInput::RETRY).unwrap();
-    assert!(h.candidate.is_none(), "still no room to ask");
-    assert!(matches!(taken(), ClientMessage::ShellWorkspaceFocus { .. }));
-    h.resume(Instant::now()).unwrap();
-    assert!(h.candidate.is_none(), "it does not retry in a tight loop");
-    h.resume(Instant::now() + HeldInput::RETRY).unwrap();
-    assert!(matches!(taken(), ClientMessage::PrepareSurface { .. }));
-    assert_eq!(h.candidate.as_ref().unwrap().endpoint, slow);
-    assert!(!h.dock.modal_restore.blocked());
-    assert!(h.dock.restore_at.is_none() && h.dock.warning.is_none());
+    f.shell.held_input.keep(&typed('a'), &slow);
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 99,
+        endpoint: Endpoint::Local,
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: None,
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    click_workspace(&mut f, DockHit::RemoteWorkspace(slow.clone(), 0));
+    assert!(f.shell.candidate.is_none() && f.shell.restore_blocked());
+
+    // Queue takes 1 message at a time: full queue delays repaint without
+    // kicking the user back to Local.
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_none(), "no room to ask yet");
+    assert!(matches!(
+        f.take_remote("slow", "default"),
+        Some(ClientMessage::Key(_))
+    ));
+    f.advance(HeldInput::RETRY);
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_none(), "still no room to ask");
+    assert!(matches!(
+        f.take_remote("slow", "default"),
+        Some(ClientMessage::ShellWorkspaceFocus { .. })
+    ));
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_none(), "no tight retry loop");
+    f.advance(HeldInput::RETRY);
+    f.tick().unwrap();
+    assert!(matches!(
+        f.take_remote("slow", "default"),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+    assert_eq!(f.shell.candidate.as_ref().unwrap().endpoint, slow);
+    assert!(!f.shell.restore_blocked());
+    assert!(f.shell.restore_at.is_none() && f.shell.dock.warning.is_none());
 }
 
 #[test]
 fn a_lost_connection_says_so_and_leaves_no_frozen_screen() {
-    let _env = crate::persist::test_env("disconnect-warning");
-    let mut h = ClientHarness::new();
+    let mut f = ShellFixture::new();
+    f.add_online_machine("slow", None, None);
     let slow = remote("slow");
-    h.machines.insert("slow".into(), machine("slow"));
 
-    // It was only the target of a switch: repaint where the user stays.
-    h.dock.modal_restore.cancel(true);
-    h.candidate = Some(pending(slow.clone()));
-    h.disconnect("slow");
+    // Put Local in a fenced restore state, then attempt switch to `slow` and disconnect `slow`.
+    f.local(ServerMessage::OpenMachineSelector).unwrap();
+    f.tick().unwrap();
+    f.input(esc()).unwrap();
+    let _ = f.take_local();
+    f.advance(SURFACE_PREPARE_TIMEOUT);
+    f.tick().unwrap();
+    let _ = f.take_local();
+    assert!(f.shell.restore_blocked());
+
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 77,
+        endpoint: slow.clone(),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    f.disconnect("slow", "default", "closed").unwrap();
     let lost_target = "machine connection lost while switching";
-    assert_eq!(h.dock.warning.as_deref(), Some(lost_target));
-    h.resume(Instant::now()).unwrap();
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    assert!(matches!(h.wire(), ClientMessage::PrepareSurface { .. }));
-    h.surface(
-        Endpoint::Local,
-        ServerMessage::PreparedFrame {
-            ticket,
-            frame: frame(80, 24),
-        },
-    )
+    assert_eq!(f.shell.dock.warning.as_deref(), Some(lost_target));
+    f.tick().unwrap();
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    assert!(matches!(
+        f.take_local(),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
+    f.local(ServerMessage::PreparedFrame {
+        ticket,
+        frame: empty_frame(80, 24),
+    })
     .unwrap();
-    assert_activated(&mut h);
-    assert!(!h.dock.modal_restore.blocked());
-    assert_eq!(h.dock.warning.as_deref(), Some(lost_target));
+    assert_local_activated(&mut f);
+    assert!(!f.shell.restore_blocked());
+    assert_eq!(f.shell.dock.warning.as_deref(), Some(lost_target));
 
-    // It was on screen: say why the local session comes back.
-    h.dock.warning = None;
-    h.active = slow.clone();
-    h.disconnect("slow");
-    assert_eq!(h.candidate.as_ref().unwrap().endpoint, Endpoint::Local);
-    let lost = "active machine connection lost";
-    assert_eq!(h.dock.warning.as_deref(), Some(lost));
-    assert!(h.dock.keep_warning, "the local frame must not hide it");
+    // When `slow` is on screen, disconnect fails over to Local with a kept warning.
+    f.shell.dock.warning = None;
+    f.shell.active = slow.clone();
+    f.disconnect("slow", "default", "closed").unwrap();
+    assert_eq!(
+        f.shell.candidate.as_ref().unwrap().endpoint,
+        Endpoint::Local
+    );
+    assert_eq!(
+        f.shell.dock.warning.as_deref(),
+        Some("active machine connection lost")
+    );
+    assert!(f.shell.dock.keep_warning);
 
-    // A machine that already said why it stopped keeps that reason.
-    warn(&mut h.dock, "remote session stopped");
-    h.disconnect("slow");
-    assert_eq!(h.dock.warning.as_deref(), Some("remote session stopped"));
+    // An explicit remote ServerShutdown keeps its more specific reason across
+    // the ensuing EOF disconnect.
+    f.shell.dock.warn("remote session stopped");
+    f.disconnect("slow", "default", "closed").unwrap();
+    assert_eq!(
+        f.shell.dock.warning.as_deref(),
+        Some("remote session stopped")
+    );
 }
 
 #[test]
 fn the_wheel_reaches_the_last_workspace_beside_a_warning() {
-    let _env = crate::persist::test_env("warning-wheel");
-    let mut h = ClientHarness::new();
-    h.machines.insert("box".into(), machine("box"));
-    h.dock.local_workspaces = (0..40)
-        .map(|index| protocol::ShellWorkspace {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("box", None, None);
+    f.shell.dock.local_workspaces = (0..40)
+        .map(|index| ShellWorkspace {
             index,
             ..workspace(&format!("w{index}"))
         })
         .collect();
-    let last = |h: &mut ClientHarness| {
+    let last = |f: &mut ShellFixture| {
         for _ in 0..40 {
-            h.dock.rect = Some(dock_rect());
-            let wheel = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+            f.shell.dock.rect = Some(dock_rect());
+            f.input(ClientMessage::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollDown,
                 column: 8,
                 row: 6,
                 modifiers: KeyModifiers::NONE,
-            });
-            assert!(h.input(&wheel).unwrap());
-            h.paint_dock().unwrap();
+            }))
+            .unwrap();
+            f.paint_dock().unwrap();
         }
-        let rows = visible_dock_rows(&h.machines, &h.active, &h.dock);
-        dock_max_scroll(&rows, h.dock.list_height, false) == h.dock.scroll
+        let rows = f
+            .shell
+            .dock
+            .visible_rows(&f.shell.machines, &f.shell.active);
+        dock_max_scroll(&rows, f.shell.dock.list_height, false) == f.shell.dock.scroll
     };
-    h.dock.rect = Some(dock_rect());
-    h.paint_dock().unwrap();
-    assert!(last(&mut h));
-    let (scroll, height) = (h.dock.scroll, h.dock.list_height);
-    warn(&mut h.dock, "session is not keeping up; input was dropped");
+    f.shell.dock.rect = Some(dock_rect());
+    f.paint_dock().unwrap();
+    assert!(last(&mut f));
+    let (scroll, height) = (f.shell.dock.scroll, f.shell.dock.list_height);
+    f.shell
+        .dock
+        .warn("session is not keeping up; input was dropped");
     assert!(
-        last(&mut h),
-        "the rows the warning covers can be scrolled to"
+        last(&mut f),
+        "rows covered by the warning remain scrollable"
     );
-    assert!(h.dock.list_height < height && h.dock.scroll > scroll);
-}
-
-/// An online machine on a link with this much room, and its SSH side.
-fn online(
-    h: &mut ClientHarness,
-    id: &str,
-    input: usize,
-    control: usize,
-) -> crate::machine::link::Unread {
-    let (control, unread) = crate::machine::link::LinkControl::unread(input, control);
-    let mut machine = machine(id);
-    machine.runtime.state = MachineState::Online;
-    machine.runtime.control = Some(control);
-    h.machines.insert(id.into(), machine);
-    unread
-}
-
-fn take(unread: &crate::machine::link::Unread) -> ClientMessage {
-    let bytes = unread.try_recv().unwrap().unwrap();
-    protocol::read_message::<_, ClientMessage>(&mut bytes.as_slice()).unwrap()
+    assert!(f.shell.dock.list_height < height && f.shell.dock.scroll > scroll);
 }
 
 #[test]
 fn a_machine_that_comes_online_does_not_cost_the_typing_before_the_switch() {
-    let _env = crate::persist::test_env("pending-switch-typing");
-    let mut h = ClientHarness::new();
-    let here = online(&mut h, "here", 2, 8);
-    let there = online(&mut h, "there", 2, 8);
-    h.active = remote("here");
-    h.restore((80, 24)).unwrap();
-    assert!(matches!(take(&here), ClientMessage::PrepareSurface { .. }));
+    let mut f = ShellFixture::new();
+    f.add_online_machine("here", Some(2), Some(8));
+    f.add_online_machine("there", Some(2), Some(8));
+    f.shell.active = remote("here");
+    f.shell
+        .request_modal_restore((80, 24), f.now, &mut f.transport)
+        .unwrap();
+    assert!(matches!(
+        f.take_remote("here", "default"),
+        Some(ClientMessage::PrepareSurface { .. })
+    ));
     for ch in ['a', 'b', 'c'] {
-        h.held.keep(&typed(ch), &remote("here"));
+        f.input(typed(ch)).unwrap();
     }
 
-    // SSH is behind too: mouse movement filled what input may use. The session
-    // still hears that it takes input again, and stays on screen.
-    let mouse = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+    // Fill the 2-slot input queue with mouse clicks; control room still lets
+    // SurfaceInterest::Active through.
+    let mouse = ClientMessage::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 1,
         row: 1,
         modifiers: KeyModifiers::NONE,
     });
     for _ in 0..2 {
-        h.send_to(&remote("here"), &mouse).unwrap();
+        f.input(mouse.clone()).unwrap();
     }
-    h.open_pending(remote("there")).unwrap();
-    assert!(h.candidate.is_none() && h.dock.warning.is_none());
 
-    // The switch waits until every key is on its way, and nothing sleeps
-    // through that.
+    f.shell.pending_endpoint = Some(remote("there"));
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_none() && f.shell.dock.warning.is_none());
+
     let mut sent = Vec::new();
-    while !h.held.messages.is_empty() {
-        assert!(h.held.retry_at.is_some() && h.waits_to_open());
-        assert!(there.try_recv().is_err(), "the switch must not start yet");
-        while let Ok(bytes) = here.try_recv() {
-            sent.push(
-                protocol::read_message::<_, ClientMessage>(&mut bytes.unwrap().as_slice()).unwrap(),
-            );
-        }
-        h.held.retry_at = None;
-        assert!(!h.deliver_held().unwrap());
-        if !h.held.messages.is_empty() {
-            h.open_pending(remote("there")).unwrap();
-        }
-    }
-    while let Ok(bytes) = here.try_recv() {
-        sent.push(
-            protocol::read_message::<_, ClientMessage>(&mut bytes.unwrap().as_slice()).unwrap(),
+    while !f.shell.held_input.messages.is_empty() {
+        assert!(f.shell.held_input.retry_at.is_some());
+        assert!(f.shell.pending_endpoint.is_some());
+        assert!(
+            f.take_remote("there", "default").is_none(),
+            "switch must not start while held typing remains"
         );
+        sent.extend(f.drain_remote("here", "default"));
+        if let Some(at) = f.shell.held_input.retry_at {
+            f.now = at;
+        }
+        f.tick().unwrap();
     }
+    sent.extend(f.drain_remote("here", "default"));
     assert!(matches!(
         sent.as_slice(),
         [
@@ -1124,97 +1139,252 @@ fn a_machine_that_comes_online_does_not_cost_the_typing_before_the_switch() {
         ] if [a.code, b.code, c.code] == ['a', 'b', 'c'].map(KeyCode::Char)
     ));
 
-    // A test host may have no terminal to size the target with. Either way the
-    // machine now hears about the switch.
-    let _ = h.open_pending(remote("there"));
-    assert!(h.held.retry_at.is_none(), "nothing holds the switch back");
-    assert!(crossterm::terminal::size().is_err() || there.try_recv().is_ok());
+    // Once held typing finishes draining, the switch to `there` begins deterministically.
+    assert!(f.shell.held_input.retry_at.is_none());
+    assert!(f.shell.pending_endpoint.is_none());
+    assert_eq!(
+        f.shell.candidate.as_ref().map(|c| &c.endpoint),
+        Some(&remote("there"))
+    );
+    assert!(
+        f.drain_remote("there", "default")
+            .iter()
+            .any(|msg| matches!(msg, ClientMessage::PrepareSurface { .. })),
+        "target machine receives PrepareSurface once held typing drained"
+    );
 }
 
 #[test]
 fn a_restore_is_kept_until_the_session_can_be_told_it_ended() {
-    let _env = crate::persist::test_env("restore-kept");
-    let mut h = ClientHarness::new();
-    let here = online(&mut h, "here", 1, 0);
-    let there = online(&mut h, "there", 1, 8);
-    h.active = remote("here");
-    // The request to restore takes all the room there is.
-    h.restore((80, 24)).unwrap();
-    let ticket = h.candidate.as_ref().unwrap().ticket;
-    h.held.keep(&typed('a'), &remote("here"));
+    let mut f = ShellFixture::new();
+    f.add_online_machine("here", Some(1), Some(0));
+    f.add_online_machine("there", Some(1), Some(8));
+    f.shell.active = remote("here");
+    f.shell
+        .request_modal_restore((80, 24), f.now, &mut f.transport)
+        .unwrap();
+    let ticket = f.shell.candidate.as_ref().unwrap().ticket;
+    f.input(typed('a')).unwrap();
 
-    h.open_pending(remote("there")).unwrap();
-    assert_eq!(h.candidate.as_ref().unwrap().ticket, ticket);
-    assert!(h.dock.warning.is_none(), "it is behind, not disconnected");
-    assert!(h.held.retry_at.is_some_and(|at| at > Instant::now()));
-    assert!(matches!(take(&here), ClientMessage::PrepareSurface { .. }));
-
-    h.open_pending(remote("there")).unwrap();
-    assert!(h.candidate.is_none() && h.waits_to_open());
+    f.shell.pending_endpoint = Some(remote("there"));
+    f.tick().unwrap();
+    assert_eq!(f.shell.candidate.as_ref().unwrap().ticket, ticket);
+    assert!(f.shell.dock.warning.is_none(), "behind, not disconnected");
+    assert!(f.shell.held_input.retry_at.is_some_and(|at| at > f.now));
     assert!(matches!(
-        take(&here),
-        ClientMessage::SurfaceInterest(SurfaceInterest::Active)
+        f.take_remote("here", "default"),
+        Some(ClientMessage::PrepareSurface { .. })
     ));
-    h.held.retry_at = None;
-    assert!(!h.deliver_held().unwrap());
-    assert!(matches!(take(&here), ClientMessage::Key(_)));
-    assert!(there.try_recv().is_err());
+
+    f.advance(HeldInput::RETRY);
+    f.tick().unwrap();
+    assert!(f.shell.candidate.is_none() && f.shell.pending_endpoint.is_some());
+    assert!(matches!(
+        f.take_remote("here", "default"),
+        Some(ClientMessage::SurfaceInterest(SurfaceInterest::Active))
+    ));
+    assert!(
+        f.take_remote("there", "default").is_none(),
+        "switch waits while held typing still has not reached `here`"
+    );
+    f.advance(HeldInput::RETRY);
+    f.tick().unwrap();
+    assert!(matches!(
+        f.take_remote("here", "default"),
+        Some(ClientMessage::Key(_))
+    ));
+    assert!(
+        f.drain_remote("there", "default")
+            .iter()
+            .any(|msg| matches!(msg, ClientMessage::PrepareSurface { .. })),
+        "once held typing drains, the pending switch proceeds"
+    );
 }
 
 #[test]
 fn a_finished_switch_completes_on_a_machine_whose_input_queue_is_full() {
-    let _env = crate::persist::test_env("full-queue-commit");
-    let mut h = ClientHarness::new();
+    let mut f = ShellFixture::new();
+    f.add_online_machine("slow", Some(1), Some(8));
     let slow = remote("slow");
-    let ssh = online(&mut h, "slow", 1, 8);
-    h.candidate = Some(pending(slow.clone()));
-    h.send_to(&slow, &typed('x')).unwrap();
-    h.surface(
-        slow.clone(),
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 1,
+        endpoint: slow.clone(),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    // Fill the 1-slot input queue directly.
+    f.transport
+        .remotes
+        .get_mut(&("slow".into(), "default".into()))
+        .unwrap()
+        .queued
+        .push_back(typed('x'));
+
+    f.remote(
+        "slow",
+        "default",
         ServerMessage::PreparedFrame {
             ticket: 1,
-            frame: frame(80, 24),
+            frame: empty_frame(80, 24),
         },
     )
     .unwrap();
-    assert_eq!(h.active, slow);
-    assert!(h.candidate.is_none() && h.dock.warning.is_none());
-    assert!(matches!(take(&ssh), ClientMessage::Key(_)));
-    let activated = std::iter::from_fn(|| ssh.try_recv().ok()).any(|bytes| {
-        matches!(
-            protocol::read_message::<_, ClientMessage>(&mut bytes.unwrap().as_slice()).unwrap(),
-            ClientMessage::SurfaceInterest(SurfaceInterest::Active)
-        )
-    });
-    assert!(activated, "the machine must take input");
+    assert_eq!(*f.endpoint(), slow);
+    assert!(f.shell.candidate.is_none() && f.shell.dock.warning.is_none());
+    let messages = f.drain_remote("slow", "default");
+    assert!(matches!(messages.first(), Some(ClientMessage::Key(_))));
+    assert!(
+        messages
+            .iter()
+            .any(|msg| matches!(msg, ClientMessage::SurfaceInterest(SurfaceInterest::Active))),
+        "the machine must take input despite a full input queue"
+    );
 }
 
 #[test]
 fn typing_that_cannot_be_sent_any_more_is_not_lost_silently() {
-    let _env = crate::persist::test_env("dropped-typing");
-    let mut h = ClientHarness::new();
+    let mut f = ShellFixture::new();
     let slow = remote("slow");
-    let mouse = ClientMessage::Mouse(ratatui::crossterm::event::MouseEvent {
+    let mouse = ClientMessage::Mouse(MouseEvent {
         kind: MouseEventKind::Moved,
         column: 1,
         row: 1,
         modifiers: KeyModifiers::NONE,
     });
-    // The local session is on screen by now.
-    h.held.keep(&mouse, &slow);
-    assert!(
-        !h.deliver_held().unwrap(),
-        "movement is not worth a warning"
-    );
-    h.held.keep(&typed('a'), &slow);
-    assert!(h.deliver_held().unwrap());
-    assert!(!h.deliver_held().unwrap(), "it is reported once");
 
-    let dropped = "unsent typing was dropped";
-    warn_typing_dropped(&mut h.dock);
-    assert_eq!(h.dock.warning.as_deref(), Some(dropped));
-    h.dock.warning = Some("active machine connection lost".into());
-    warn_typing_dropped(&mut h.dock);
-    let both = format!("active machine connection lost; {dropped}");
-    assert_eq!(h.dock.warning.as_deref(), Some(both.as_str()));
+    // Local is on screen; stale mouse move for another endpoint causes no warning.
+    f.shell.held_input.keep(&mouse, &slow);
+    f.tick().unwrap();
+    assert!(f.shell.dock.warning.is_none());
+
+    // Stale typing for another endpoint triggers a warning once.
+    f.shell.held_input.keep(&typed('a'), &slow);
+    f.tick().unwrap();
+    assert_eq!(
+        f.shell.dock.warning.as_deref(),
+        Some("unsent typing was dropped")
+    );
+    f.shell.dock.warning = None;
+    f.tick().unwrap();
+    assert!(f.shell.dock.warning.is_none(), "reported once");
+
+    // Appends to an existing disconnect reason rather than replacing it.
+    f.shell.dock.warning = Some("active machine connection lost".into());
+    f.shell.held_input.keep(&typed('b'), &slow);
+    f.tick().unwrap();
+    assert_eq!(
+        f.shell.dock.warning.as_deref(),
+        Some("active machine connection lost; unsent typing was dropped")
+    );
+}
+
+#[test]
+fn committing_surface_switch_preserves_unrelated_machine_popup() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("a", None, None);
+    f.add_online_machine("b", None, None);
+    f.shell.dock.rect = Some(dock_rect());
+
+    // A pending switch to `a` completes while an unrelated confirmation/error
+    // popup for `b` is open. Selector/form state must close, but the popup must
+    // remain intact and stay painted over the committed surface.
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 1,
+        endpoint: remote("a"),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    f.shell.dock.selector_open = true;
+    f.shell.dock.machine_popup = Some(MachinePopup::Confirm {
+        machine_id: "b".into(),
+        label: "b".into(),
+        rect: None,
+        confirm_rect: None,
+        cancel_rect: None,
+        removing: false,
+        error: Some("remove failed".into()),
+    });
+
+    f.clear_output();
+    f.remote(
+        "a",
+        "default",
+        ServerMessage::PreparedFrame {
+            ticket: 1,
+            frame: empty_frame(80, 24),
+        },
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(f.output_bytes()).contains("a=d,d=i,i=10000,q=2"),
+        "candidate frame must hide graphics placements beneath preserved machine_popup before dock repaint"
+    );
+    f.tick().unwrap();
+
+    assert_eq!(*f.endpoint(), remote("a"));
+    assert!(f.shell.candidate.is_none());
+    assert!(!f.shell.dock.selector_open);
+    assert!(f.shell.dock.machine_form.is_none());
+    assert!(f.shell.dock.overlay_open());
+    assert!(matches!(
+        &f.shell.dock.machine_popup,
+        Some(MachinePopup::Confirm {
+            machine_id,
+            removing: false,
+            error: Some(message),
+            ..
+        }) if machine_id == "b" && message == "remove failed"
+    ));
+    assert!(
+        f.output_plain_text().contains("remove failed"),
+        "preserved machine_popup error must be painted over the switched surface"
+    );
+}
+
+#[test]
+fn rejecting_disabled_machine_marks_dock_dirty_and_schedules_paint_dock() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("parked", None, None);
+    f.shell.machines.get_mut("parked").unwrap().runtime.state = MachineState::Disabled;
+    f.shell.dock.rect = Some(dock_rect());
+    f.shell.dock.hits = vec![(DockHit::Machine("parked".into()), Rect::new(0, 4, 24, 1))];
+    // Pre-establish hover on the clicked row so claim_pointer_navigation does
+    // not already dirty the dock before the disabled-machine branch runs.
+    f.shell.dock.hover = Some(DockHit::Machine("parked".into()));
+    f.shell.dock.navigation = None;
+    f.shell.dock.dirty = false;
+    f.clear_output();
+
+    f.input(ClientMessage::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 8,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .unwrap();
+
+    assert_eq!(*f.endpoint(), Endpoint::Local);
+    assert!(f.shell.candidate.is_none());
+    assert!(f.shell.pending_endpoint.is_none());
+    assert_eq!(f.shell.dock.warning.as_deref(), Some("parked is disabled"));
+    assert!(f.shell.dock.dirty);
+
+    let commands = f.shell.tick(f.now, &mut f.transport, &mut f.env).unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, ShellCommand::PaintDock)),
+        "rejecting a disabled machine must schedule PaintDock on settle"
+    );
+    f.paint_dock().unwrap();
+    assert!(
+        f.output_plain_text().contains("parked is disabled"),
+        "PaintDock must render the disabled-machine warning"
+    );
 }
