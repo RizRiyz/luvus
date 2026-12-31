@@ -64,8 +64,9 @@ Restarting it would end every agent in every pane, so `luvus` waits up to 30
 seconds instead. If the server is still working after that, `luvus` leaves it
 running and asks you to try again; `luvus server restart` is the explicit way
 to restart it. A server that is frozen, or that stays silent for the whole
-wait, is restarted. Terminals still attached to it reconnect to the replacement
-on their own.
+wait, is restarted. Local terminals still attached to it reconnect to the
+replacement on their own. A terminal attached over SSH reports that the server
+is restarting; run the same command again to reconnect.
 
 ## Where can I find runtime diagnostics?
 

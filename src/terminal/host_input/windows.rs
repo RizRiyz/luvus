@@ -13,12 +13,48 @@ use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_INPUT, FOCUS_EVENT, INPUT_RECORD,
     KEY_EVENT, MOUSE_EVENT, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WINDOW_BUFFER_SIZE_EVENT,
 };
-use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
 
 use super::console::{ConsoleKeyRecord, ConsoleMouseRecord, ConsoleStreamDecoder};
 use super::{DecodedEvents, HostInputDecoder};
 
 const READ_BATCH: usize = 128;
+/// `WaitForMultipleObjects` result for the second handle: the stop signal.
+const WAIT_STOP: u32 = WAIT_OBJECT_0 + 1;
+
+/// A one-way signal that ends the console reader, so this process can hand the
+/// console to a replacement client without a second reader taking its keys.
+struct InputStop {
+    event: HANDLE,
+}
+
+// SAFETY: `event` is a kernel event object. `SetEvent` and waits on it are
+// thread-safe. It lives in a process-lifetime `OnceLock` and is never closed.
+unsafe impl Send for InputStop {}
+unsafe impl Sync for InputStop {}
+
+fn input_stop() -> Option<&'static InputStop> {
+    static STOP: OnceLock<Option<InputStop>> = OnceLock::new();
+    STOP.get_or_init(|| {
+        // Manual reset: once set, every later wait sees it as well.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        (!event.is_null() && event != INVALID_HANDLE_VALUE).then_some(InputStop { event })
+    })
+    .as_ref()
+}
+
+/// Ends the native console reader at its next wait and keeps it from reading
+/// again. The Crossterm fallback reader cannot be interrupted, so the caller
+/// must check that the reader thread actually finished.
+pub fn stop_input_loop() {
+    if let Some(stop) = input_stop() {
+        unsafe {
+            let _ = SetEvent(stop.event);
+        }
+    }
+}
 const WIN32_INPUT_ENABLE: &[u8] = b"\x1b[?9001h";
 const WIN32_INPUT_DISABLE: &[u8] = b"\x1b[?9001l";
 
@@ -206,9 +242,17 @@ impl NativeConsoleInput {
         let wait_ms = timeout
             .map(|timeout| u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1))
             .unwrap_or(INFINITE);
-        match unsafe { WaitForSingleObject(self.input, wait_ms) } {
+        let waited = match input_stop() {
+            Some(stop) => {
+                let handles = [self.input, stop.event];
+                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) }
+            }
+            None => unsafe { WaitForSingleObject(self.input, wait_ms) },
+        };
+        match waited {
             WAIT_TIMEOUT => return Ok(None),
             WAIT_OBJECT_0 => {}
+            WAIT_STOP => return Err(io::ErrorKind::Interrupted.into()),
             WAIT_FAILED => return Err(io::Error::last_os_error()),
             _ => return Err(io::Error::other("unexpected console wait result")),
         }

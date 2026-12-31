@@ -1,8 +1,8 @@
 //! Liveness of the server's main loop, readable without the main loop.
 //!
 //! A slow server and a dead one look the same to a ping, because the main loop
-//! answers pings. The loop marks itself waiting before it blocks for events and
-//! busy when it wakes. The API thread reads that state (through `uhp.stats`),
+//! answers pings. The loop marks itself waiting only while it is blocked on its
+//! event queue and busy for the rest of each pass. The API thread reads that state (through `uhp.stats`),
 //! so a client can tell an overloaded server, which recovers, from a wedged
 //! one, which never does. Two relaxed atomic stores per wake keep it cheap.
 
@@ -61,15 +61,24 @@ pub fn start() {
     let _ = epoch();
 }
 
-/// Marks the loop as blocking for events. Returns how long the iteration that
-/// just ended was busy, or `None` when it was not marked busy.
-pub fn enter_wait() -> Option<Duration> {
-    let previous = BUSY_SINCE.swap(WAITING, Ordering::Relaxed);
-    busy_duration(previous, Instant::now())
+/// How long the current pass has been busy so far, or `None` before the
+/// first pass. It only reads the state.
+pub fn pass_duration() -> Option<Duration> {
+    busy_duration(BUSY_SINCE.load(Ordering::Relaxed), Instant::now())
 }
 
-/// Marks the loop as busy from now on.
-pub fn leave_wait() {
+/// Runs `receive` marked as waiting, then marks the loop busy again. Wrap only
+/// the blocking receive: other work, such as writing a log line, must still
+/// read as busy, or a loop stuck in it would look idle.
+pub fn waiting<T>(receive: impl FnOnce() -> T) -> T {
+    BUSY_SINCE.store(WAITING, Ordering::Relaxed);
+    let received = receive();
+    start_pass();
+    received
+}
+
+/// Marks the start of a new busy pass.
+pub fn start_pass() {
     let since = millis_since_epoch(Instant::now()).saturating_add(1);
     BUSY_SINCE.store(since.min(STARTING - 1), Ordering::Relaxed);
 }

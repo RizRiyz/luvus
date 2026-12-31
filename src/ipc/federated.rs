@@ -491,7 +491,16 @@ pub(super) fn run(
     let mut terminal = ratatui::init();
     crate::install_tui_panic_hook();
     let mut host_cursor = super::client::AppliedHostCursor::default();
-    let result = run_inner(reader, writer, profiles, &mut terminal, &mut host_cursor);
+    let mut input_reader = None;
+    let result = run_inner(
+        reader,
+        writer,
+        profiles,
+        &mut terminal,
+        &mut host_cursor,
+        &mut input_reader,
+    )
+    .or_else(local_connection_lost);
     let _ = execute!(
         std::io::stdout(),
         crossterm::event::PopKeyboardEnhancementFlags,
@@ -512,12 +521,54 @@ pub(super) fn run(
             Ok(())
         }
         super::client::ClientExit::ServerGone { announced } => {
+            if !release_console_input(input_reader) {
+                // Never let a second client read the console alongside this one.
+                super::client::print_session_stopped(&crate::session::display_name());
+                return Ok(());
+            }
             super::client::reattach_after_server_loss(announced)
         }
         super::client::ClientExit::SwitchSession(name) => {
             super::client::switch_session_process(&name)
         }
     }
+}
+
+/// A write to the local server fails when the server went away, sometimes
+/// before its reader reports the closed connection. Treat it the same way.
+fn local_connection_lost(error: anyhow::Error) -> Result<super::client::ClientExit> {
+    if error.downcast_ref::<LocalSendFailed>().is_some() {
+        Ok(super::client::ClientExit::ServerGone { announced: false })
+    } else {
+        Err(error)
+    }
+}
+
+/// The replacement client must be the only reader of the console. On Unix it
+/// takes over this process, which ends this reader with it.
+#[cfg(not(windows))]
+fn release_console_input(_reader: Option<std::thread::JoinHandle<()>>) -> bool {
+    true
+}
+
+/// On Windows the replacement runs beside this process, so stop this reader
+/// first. Returns `false` if it did not stop.
+#[cfg(windows)]
+fn release_console_input(reader: Option<std::thread::JoinHandle<()>>) -> bool {
+    const STOP_WAIT: Duration = Duration::from_secs(1);
+    let Some(reader) = reader else {
+        return true;
+    };
+    crate::terminal::host_input::stop_input_loop();
+    let deadline = Instant::now() + STOP_WAIT;
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = reader.join();
+    true
 }
 
 fn validate_local_welcome(reader: &mut impl std::io::Read) -> Result<()> {
@@ -619,6 +670,7 @@ fn run_inner(
     profiles: Vec<MachineProfile>,
     terminal: &mut DefaultTerminal,
     host_cursor: &mut super::client::AppliedHostCursor,
+    input_reader: &mut Option<std::thread::JoinHandle<()>>,
 ) -> Result<super::client::ClientExit> {
     let truecolor = protocol::truecolor_supported();
     let host_terminal_shares_local_filesystem =
@@ -674,14 +726,15 @@ fn run_inner(
     #[cfg(not(windows))]
     let partial = local_reader_partial(&probe);
     #[cfg(windows)]
-    start_input_reader(probe.pending, events_tx.clone(), host_colors.clone())?;
+    let reader = start_input_reader(probe.pending, events_tx.clone(), host_colors.clone())?;
     #[cfg(not(windows))]
-    start_input_reader(
+    let reader = start_input_reader(
         probe.pending,
         partial,
         events_tx.clone(),
         host_colors.clone(),
     )?;
+    *input_reader = Some(reader);
 
     let mut candidate: Option<SurfaceCandidate> = None;
     let mut pending_endpoint: Option<Endpoint> = None;
@@ -1301,8 +1354,8 @@ fn start_input_reader(
     #[cfg(not(windows))] partial: crate::terminal::theme_probe::ColorAccumulator,
     events: Sender<ShellEvent>,
     host_colors: Arc<Mutex<Option<crate::terminal::theme_probe::TerminalColors>>>,
-) -> Result<()> {
-    std::thread::Builder::new()
+) -> Result<std::thread::JoinHandle<()>> {
+    let reader = std::thread::Builder::new()
         .name("client-input".to_string())
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -1342,7 +1395,7 @@ fn start_input_reader(
                 });
             }
         })?;
-    Ok(())
+    Ok(reader)
 }
 
 fn start_due_links(
@@ -5675,8 +5728,23 @@ fn send_local(
     message: &ClientMessage,
 ) -> Result<()> {
     let mut writer = writer.lock().unwrap_or_else(|error| error.into_inner());
-    protocol::write_message(&mut *writer, message)?;
-    Ok(())
+    protocol::write_message(&mut *writer, message).map_err(|error| LocalSendFailed(error).into())
+}
+
+/// Writing to the owner-local server failed: its connection is gone.
+#[derive(Debug)]
+struct LocalSendFailed(std::io::Error);
+
+impl std::fmt::Display for LocalSendFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "local server connection lost: {}", self.0)
+    }
+}
+
+impl std::error::Error for LocalSendFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 fn stop_link(endpoint: &mut SessionRuntime) {

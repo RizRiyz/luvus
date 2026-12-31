@@ -533,9 +533,10 @@ pub fn run() -> Result<()> {
             && ((app.persist_session_now && !immediate_save_attempted)
                 || (app.session_dirty && last_save.elapsed() >= SESSION_SAVE_DEBOUNCE));
         let rearm_due = app.has_pending_pty_output() && last_rearm.elapsed() >= rearm_interval;
-        // Mark the wait so a client can tell this loop is alive while a ping
-        // queued behind a long batch is still unanswered.
-        if let Some(busy) = super::main_loop::enter_wait() {
+        // Log a slow pass while the loop still reads as busy. Each blocking
+        // receive below is marked as a wait, so a client can tell this loop is
+        // alive while a ping queued behind a long batch is still unanswered.
+        if let Some(busy) = super::main_loop::pass_duration() {
             log_main_loop_stall(busy);
         }
         let received = if persist_due || rearm_due {
@@ -543,7 +544,9 @@ pub fn run() -> Result<()> {
             // until the 100ms re-arm cadence elapses.
             None
         } else if render_request.needs_render() && has_render_clients(&clients) {
-            match rx.recv_timeout(frame_wait(last_render_attempt.elapsed())) {
+            match super::main_loop::waiting(|| {
+                rx.recv_timeout(frame_wait(last_render_attempt.elapsed()))
+            }) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => {
                     LOOP_DEADLINE_WAKES.fetch_add(1, Ordering::Relaxed);
@@ -560,20 +563,24 @@ pub fn run() -> Result<()> {
                 App::sooner_deadline(&mut deadline, last_rearm + rearm_interval);
             }
             match deadline.map(|at| at.saturating_duration_since(now)) {
-                Some(timeout) if !timeout.is_zero() => match rx.recv_timeout(timeout) {
-                    Ok(ev) => Some(ev),
-                    Err(RecvTimeoutError::Timeout) => {
-                        LOOP_DEADLINE_WAKES.fetch_add(1, Ordering::Relaxed);
-                        None
+                Some(timeout) if !timeout.is_zero() => {
+                    match super::main_loop::waiting(|| rx.recv_timeout(timeout)) {
+                        Ok(ev) => Some(ev),
+                        Err(RecvTimeoutError::Timeout) => {
+                            LOOP_DEADLINE_WAKES.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
+                }
                 Some(_) => None,
-                None if shutdown::wake_available() => match rx.recv() {
+                None if shutdown::wake_available() => match super::main_loop::waiting(|| rx.recv())
+                {
                     Ok(ev) => Some(ev),
                     Err(_) => break,
                 },
-                None => match rx.recv_timeout(Duration::from_secs(1)) {
+                None => match super::main_loop::waiting(|| rx.recv_timeout(Duration::from_secs(1)))
+                {
                     Ok(ev) => Some(ev),
                     Err(RecvTimeoutError::Timeout) => {
                         LOOP_DEADLINE_WAKES.fetch_add(1, Ordering::Relaxed);
@@ -583,7 +590,7 @@ pub fn run() -> Result<()> {
                 },
             }
         };
-        super::main_loop::leave_wait();
+        super::main_loop::start_pass();
         if received.is_some() {
             LOOP_EVENT_WAKES.fetch_add(1, Ordering::Relaxed);
         }

@@ -142,6 +142,28 @@ pub fn run(sock: &Path) -> Result<()> {
             return Err(anyhow!("cannot connect to luvus server"));
         }
     };
+    attach_local(stream)
+}
+
+/// Attach after the server restarted. Connects only to a server that is
+/// already running: if none is, the session is reported as stopped, because
+/// starting one here could undo a deliberate `luvus server stop`.
+pub fn reattach(sock: &Path) -> Result<()> {
+    let _logging = crate::logging::init(crate::logging::Role::Client);
+    crate::logging::event(
+        crate::logging::EventKind::ClientStart,
+        &[crate::logging::Field::Role(crate::logging::Role::Client)],
+    );
+    match transport::connect(sock) {
+        Ok(stream) => attach_local(stream),
+        Err(_) => {
+            print_session_stopped(&crate::session::display_name());
+            Ok(())
+        }
+    }
+}
+
+fn attach_local(stream: transport::Conn) -> Result<()> {
     crate::logging::event(crate::logging::EventKind::ClientConnect, &[]);
     // `Conn` is a cloneable duplex handle: one clone reads, the other writes.
     // A damaged optional machine catalog must not make local panes inaccessible.
@@ -230,8 +252,13 @@ where
             crate::print_detached_status_for(crate::i18n::cli::Context::configured(), &selected);
             Ok(())
         }
-        ClientExit::ServerStopped | ClientExit::ServerGone { .. } => {
+        ClientExit::ServerStopped => {
             print_session_stopped(&selected);
+            Ok(())
+        }
+        // This path serves SSH attachment, which does not reconnect by itself.
+        ClientExit::ServerGone { .. } => {
+            print_session_restarting(&selected);
             Ok(())
         }
         ClientExit::SwitchSession(name) => switch_session_process(&name),
@@ -564,7 +591,13 @@ where
                 break ClientExit::SwitchSession(name);
             }
             Ok(ServerMessage::Detach) => break ClientExit::Detached,
-            Ok(ServerMessage::ServerShutdown { .. }) => break ClientExit::ServerStopped,
+            Ok(ServerMessage::ServerShutdown { reason }) => {
+                break if reason == protocol::SHUTDOWN_RESTARTING {
+                    ClientExit::ServerGone { announced: true }
+                } else {
+                    ClientExit::ServerStopped
+                };
+            }
             Ok(_) => {}
             Err(_) => {
                 crate::logging::event(
@@ -931,6 +964,20 @@ pub(super) fn print_session_stopped(session: &str) {
     crate::cli::print_status_card("Luvus session", &rows);
 }
 
+/// A remote server said it is restarting. Attaching again reaches the new one.
+fn print_session_restarting(session: &str) {
+    let context = crate::i18n::cli::Context::configured();
+    let rows = [
+        (context.text("status"), context.text("restarting")),
+        (context.text("session"), session),
+    ];
+    crate::cli::print_status_card("Luvus session", &rows);
+    println!(
+        "{}",
+        context.text("Run the same command again to reconnect.")
+    );
+}
+
 /// How long a terminal waits for the replacement after the server said it is
 /// restarting. Restoring a large session can take a while.
 const ANNOUNCED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -939,21 +986,31 @@ const UNANNOUNCED_LOSS_WAIT: std::time::Duration = std::time::Duration::from_sec
 const REATTACH_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Runs after the TUI is torn down. Waits for a server to answer for this
-/// session, then runs the same command again to attach to it. It never starts
-/// a server: if none comes back, it reports the session as stopped.
+/// session, then attaches to it. It never starts a server: if none comes back,
+/// it reports the session as stopped.
 pub(super) fn reattach_after_server_loss(announced: bool) -> Result<()> {
     let session = crate::session::display_name();
-    let (wait, what) = if announced {
-        (ANNOUNCED_RESTART_WAIT, "is restarting")
+    let context = crate::i18n::cli::Context::configured();
+    let (wait, notice) = if announced {
+        (
+            ANNOUNCED_RESTART_WAIT,
+            "The server for session {session} is restarting. Reconnecting… (Ctrl+C to quit)",
+        )
     } else {
-        (UNANNOUNCED_LOSS_WAIT, "went away")
+        (
+            UNANNOUNCED_LOSS_WAIT,
+            "The server for session {session} went away. Reconnecting… (Ctrl+C to quit)",
+        )
     };
-    eprintln!("luvus: the server for session {session} {what}; reconnecting… (Ctrl+C to quit)");
+    eprintln!(
+        "luvus: {}",
+        context.render(notice, &[("session", session.as_str())])
+    );
     let answered = wait_for_server(wait, REATTACH_POLL, || {
         crate::server_version_with_timeout(std::time::Duration::from_secs(1)).is_ok()
     });
     if answered {
-        return rerun_client_command();
+        return relaunch_attached();
     }
     print_session_stopped(&session);
     Ok(())
@@ -977,11 +1034,15 @@ fn wait_for_server(
     }
 }
 
-/// Runs this process's own command line again, so reconnecting does exactly
-/// what typing the command again would do.
-fn rerun_client_command() -> Result<()> {
+/// Replaces this client with a fresh one that attaches to the running server.
+/// The fresh client does not repeat the original command: that could select a
+/// pane by a number the restart gave to another pane, or start a server.
+fn relaunch_attached() -> Result<()> {
     let mut command = std::process::Command::new(rerun_executable(std::env::current_exe()?));
-    command.args(std::env::args_os().skip(1));
+    command.args(reattach_args(
+        crate::session::active_name(),
+        crate::session::explicit_session_requested(),
+    ));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -989,11 +1050,31 @@ fn rerun_client_command() -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        // Wait so the calling shell does not read the console alongside it.
+        // The caller already stopped this process's console reader. Wait so
+        // the calling shell does not read the console alongside the new one.
         let status = command.status()?;
         std::process::exit(status.code().unwrap_or(1));
     }
 }
+
+/// Arguments for the private attach-only route, keeping the selected session.
+fn reattach_args(active: Option<String>, explicit_default: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(3);
+    if let Some(name) = active {
+        args.extend(["--session".to_string(), name]);
+    } else if explicit_default {
+        // An explicit default must not fall back to an inherited pane socket.
+        args.extend([
+            "--session".to_string(),
+            crate::session::DEFAULT_SESSION_NAME.to_string(),
+        ]);
+    }
+    args.push(REATTACH_ROUTE.to_string());
+    args
+}
+
+/// Private route that attaches to an existing server only. See `reattach`.
+pub(crate) const REATTACH_ROUTE: &str = "__reattach";
 
 /// After an upgrade replaced the binary, Linux reports the running one as
 /// "<path> (deleted)". The new binary at the original path is the one to run.
@@ -3208,7 +3289,7 @@ mod paint_tests {
 
 #[cfg(test)]
 mod reattach_tests {
-    use super::{rerun_executable, wait_for_server};
+    use super::{reattach_args, rerun_executable, wait_for_server, REATTACH_ROUTE};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3231,6 +3312,20 @@ mod reattach_tests {
         assert!(!answered);
         assert!(started.elapsed() >= Duration::from_millis(30));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reattach_only_attaches_and_keeps_the_session() {
+        // Never the original command: no pane number, no folder, no server start.
+        assert_eq!(reattach_args(None, false), [REATTACH_ROUTE]);
+        assert_eq!(
+            reattach_args(Some("work".into()), false),
+            ["--session", "work", REATTACH_ROUTE]
+        );
+        assert_eq!(
+            reattach_args(None, true),
+            ["--session", "default", REATTACH_ROUTE]
+        );
     }
 
     #[test]

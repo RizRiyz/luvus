@@ -286,11 +286,15 @@ class DetachedServerTests(unittest.TestCase):
         def reattached():
             output.extend(self.drain(master, 0.05))
             self.assertIsNone(client.poll(), bytes(output))
-            notice = output.find(b"reconnecting")
+            notice = output.find(b"Reconnecting")
             return notice >= 0 and output.find(b"WORKSPACES", notice) >= 0
 
         wait_until(reattached, f"client did not reattach after restart: {bytes(output)!r}")
-        # The same terminal process now drives the replacement server.
+        # The same terminal process now drives the replacement server, through
+        # the attach-only route rather than a replay of the original command.
+        command = subprocess.run(["ps", "-o", "args=", "-p", str(client.pid)],
+                                 capture_output=True, text=True, check=True).stdout
+        self.assertIn(f"--session {name} __reattach", command)
         os.write(master, b"\x00q")
         self.drain(master)
         self.assertEqual(client.wait(timeout=TIMEOUT), 0)
@@ -306,7 +310,16 @@ class DetachedServerTests(unittest.TestCase):
 
         wait_until(exited, f"client did not exit after stop: {bytes(output)!r}")
         self.assertEqual(client.returncode, 0, bytes(output))
-        self.assertNotIn(b"reconnecting", output)
+        self.assertNotIn(b"Reconnecting", output)
+
+    def test_reattach_route_reports_a_stopped_session_without_starting_it(self):
+        # A server stopped between the reconnect check and the new client
+        # must stay stopped.
+        name = "reattach-stopped"
+        output, _ = self.cli(["--session", name, "__reattach"])
+        self.assertIn(b"stopped", output)
+        self.assertFalse((self.session_dir(name) / "server.pid").exists())
+        self.assertFalse((self.session_dir(name) / "luvus.sock").exists())
 
     def test_remote_bridge_preserves_a_live_server_and_recovers_a_crashed_one(self):
         name = "remote-recovery"

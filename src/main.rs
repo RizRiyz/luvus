@@ -135,6 +135,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // A terminal whose server restarted replaces itself with this route. It
+    // attaches to the running server only: no pane selection, no new folder,
+    // and no server start, so it cannot undo a deliberate stop.
+    if args.get(1).map(String::as_str) == Some(ipc::client::REATTACH_ROUTE) {
+        if args.len() != 2 {
+            return Err(anyhow!("invalid internal reattach invocation"));
+        }
+        return ipc::client::reattach(&persist::client_socket_path());
+    }
+
     // One-time local cleanup of the old default-on skill installation. This
     // never downloads or installs a skill; it only removes legacy managed
     // global pointers and exact known auto-installed files.
@@ -661,7 +671,11 @@ fn wait_for_slow_server(
 ) -> Result<()> {
     // Paces retries when a probe fails at once, such as a refused connection.
     const RETRY_INTERVAL: Duration = Duration::from_millis(250);
-    eprintln!("luvus: the server is slow to answer; waiting for it…");
+    let context = i18n::cli::Context::configured();
+    eprintln!(
+        "luvus: {}",
+        context.text("The server is slow to answer. Waiting for it…")
+    );
     let started = Instant::now();
     let mut seen_alive = false;
     loop {
@@ -680,11 +694,15 @@ fn wait_for_slow_server(
                 )
             }
             slow_server::SlowServer::LeaveRunning => {
+                let seconds = patience.as_secs().to_string();
                 return Err(anyhow!(
-                    "the luvus server is busy and did not answer within {}s; it was left running \
-                     with your panes. Try again, or run `luvus server restart`.",
-                    patience.as_secs()
-                ))
+                    "{}",
+                    context.render(
+                        "The Luvus server is busy and did not answer within {seconds}s. It was \
+                         left running with your panes. Try again, or run `luvus server restart`.",
+                        &[("seconds", seconds.as_str())]
+                    )
+                ));
             }
             slow_server::SlowServer::Wait => {}
         }

@@ -191,8 +191,10 @@ luvus server restart         # restart only the selected session
 luvus server restart --all   # restart every currently running session
 ```
 
-Attached terminals reconnect to the restarted server on their own. Stopped
-sessions remain stopped. If you restart only the selected session,
+Local terminals opened with this version or later reconnect to the restarted
+server on their own. A terminal opened before the update, or attached over SSH,
+closes instead; run `luvus` (or your SSH attach command) again to reattach.
+Stopped sessions remain stopped. If you restart only the selected session,
 other running named sessions remain uninterrupted until you select them; the
 session switcher then detects the older server version, restarts that target,
 and completes the switch.

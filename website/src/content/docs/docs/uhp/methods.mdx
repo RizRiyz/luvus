@@ -1395,5 +1395,6 @@ subscribe-first snapshot reconciliation.
   session name, useful for health checks, upgrade detection, and routing
   verification.
 - `server.stop` accepts an optional `restart` boolean. Pass `true` only when you
-  start the replacement server yourself: attached terminals then wait for it and
-  reattach instead of exiting.
+  start the replacement server yourself: attached local terminals then wait for
+  it and reattach instead of exiting. Terminals attached over SSH report the
+  restart and exit, so their users attach again.
