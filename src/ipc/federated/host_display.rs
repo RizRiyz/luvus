@@ -59,7 +59,7 @@ impl HostCapabilities {
             .cell_fallback = size;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn cell_fallback(&self) -> Option<(u16, u16)> {
         self.inner
             .lock()

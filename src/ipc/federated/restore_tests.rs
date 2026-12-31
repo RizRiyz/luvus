@@ -2,6 +2,8 @@
 //! held input ordering, queue backpressure, failover, and warnings driven
 //! deterministically through `FederatedShell` with no real sockets or sleeps.
 
+use std::time::Duration;
+
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -11,9 +13,10 @@ use crate::ipc::protocol::{
     ClientMessage, ServerMessage, ShellDockRect, ShellWorkspace, SurfaceInterest,
 };
 
-use super::dock::{dock_max_scroll, DockHit, FederatedDock, WARNING_VISIBLE};
+use super::dock::{dock_max_scroll, DockHit, FederatedDock, MachinePopup, WARNING_VISIBLE};
 use super::shell::{
-    Endpoint, HeldInput, SendError, ShellTransport, SurfaceCandidate, SURFACE_PREPARE_TIMEOUT,
+    Endpoint, HeldInput, MachineState, SendError, ShellCommand, ShellTransport, SurfaceCandidate,
+    SURFACE_PREPARE_TIMEOUT,
 };
 use super::test_support::{empty_frame, ShellFixture};
 
@@ -113,7 +116,9 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     ));
 
     // Physical size changed before the queued Resize event arrived. Reject the
-    // stale-sized PreparedFrame AND immediately issue a refreshed ticket.
+    // stale-sized PreparedFrame AND immediately issue a refreshed ticket while
+    // preserving the original deadline even as time advances.
+    f.advance(Duration::from_secs(1));
     f.set_viewport(70, 22);
     let before = f.output_bytes().to_vec();
     f.local(ServerMessage::PreparedFrame {
@@ -124,6 +129,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     assert_eq!(f.output_bytes(), before);
     let refreshed = f.shell.candidate.as_ref().unwrap().ticket;
     assert_ne!(refreshed, ticket);
+    assert_eq!(f.shell.candidate.as_ref().unwrap().deadline, deadline);
     assert!(matches!(
         f.take_local(),
         Some(ClientMessage::PrepareSurface { ticket: t, cols: 70, rows: 22 }) if t == refreshed
@@ -132,6 +138,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     // Same-size Resize events carrying updated font/scale cell pixels forward
     // only CellPixels without issuing an extra ticket or ordinary Resize.
     for pixels in [(12, 24), (15, 30)] {
+        f.advance(Duration::from_secs(1));
         f.input(ClientMessage::Resize {
             cols: 70,
             rows: 22,
@@ -154,6 +161,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     // CellPixels + PrepareSurface (never an ordinary Resize).
     let mut old = vec![(ticket, 80, 24), (refreshed, 70, 22)];
     for (cols, rows) in [(60, 20), (50, 18)] {
+        f.advance(Duration::from_secs(1));
         f.set_viewport(cols, rows);
         f.input(ClientMessage::Resize {
             cols,
@@ -507,7 +515,19 @@ fn held_typing_never_reaches_another_machine() {
         },
     )
     .unwrap();
-    let _ = f.drain_remote("b", "default");
+    let activation = f.drain_remote("b", "default");
+    assert!(
+        matches!(
+            activation.as_slice(),
+            [
+                ClientMessage::TerminalColors(None),
+                ClientMessage::HostGraphics { supported: false },
+                ClientMessage::SurfaceInterest(SurfaceInterest::Active),
+            ]
+        ),
+        "only expected activation messages (never held typing) may be sent to machine b (got {})",
+        activation.len()
+    );
     f.tick().unwrap();
     assert!(
         f.take_remote("b", "default").is_none(),
@@ -1258,5 +1278,109 @@ fn typing_that_cannot_be_sent_any_more_is_not_lost_silently() {
     assert_eq!(
         f.shell.dock.warning.as_deref(),
         Some("active machine connection lost; unsent typing was dropped")
+    );
+}
+
+#[test]
+fn committing_surface_switch_preserves_unrelated_machine_popup() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("a", None, None);
+    f.add_online_machine("b", None, None);
+    f.shell.dock.rect = Some(dock_rect());
+
+    // A pending switch to `a` completes while an unrelated confirmation/error
+    // popup for `b` is open. Selector/form state must close, but the popup must
+    // remain intact and stay painted over the committed surface.
+    f.shell.candidate = Some(SurfaceCandidate {
+        ticket: 1,
+        endpoint: remote("a"),
+        welcomed: true,
+        ready: true,
+        shell_dock: None,
+        boot_id: Some(1),
+        deadline: f.now + SURFACE_PREPARE_TIMEOUT,
+    });
+    f.shell.dock.selector_open = true;
+    f.shell.dock.machine_popup = Some(MachinePopup::Confirm {
+        machine_id: "b".into(),
+        label: "b".into(),
+        rect: None,
+        confirm_rect: None,
+        cancel_rect: None,
+        removing: false,
+        error: Some("remove failed".into()),
+    });
+
+    f.remote(
+        "a",
+        "default",
+        ServerMessage::PreparedFrame {
+            ticket: 1,
+            frame: empty_frame(80, 24),
+        },
+    )
+    .unwrap();
+    f.tick().unwrap();
+
+    assert_eq!(*f.endpoint(), remote("a"));
+    assert!(f.shell.candidate.is_none());
+    assert!(!f.shell.dock.selector_open);
+    assert!(f.shell.dock.machine_form.is_none());
+    assert!(f.shell.dock.overlay_open());
+    assert!(matches!(
+        &f.shell.dock.machine_popup,
+        Some(MachinePopup::Confirm {
+            machine_id,
+            removing: false,
+            error: Some(message),
+            ..
+        }) if machine_id == "b" && message == "remove failed"
+    ));
+    let raw = String::from_utf8_lossy(f.output_bytes());
+    assert!(
+        raw.contains("a=d,d=i,i=10000,q=2"),
+        "graphics placements must stay hidden beneath preserved machine_popup"
+    );
+    assert!(
+        f.output_plain_text().contains("remove failed"),
+        "preserved machine_popup error must be painted over the switched surface"
+    );
+}
+
+#[test]
+fn rejecting_disabled_machine_marks_dock_dirty_and_schedules_paint_dock() {
+    let mut f = ShellFixture::new();
+    f.add_online_machine("parked", None, None);
+    f.shell.machines.get_mut("parked").unwrap().runtime.state = MachineState::Disabled;
+    f.shell.dock.rect = Some(dock_rect());
+    f.shell.dock.hits = vec![(DockHit::Machine("parked".into()), Rect::new(0, 4, 24, 1))];
+    f.shell.dock.dirty = false;
+    f.clear_output();
+
+    f.input(ClientMessage::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 8,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .unwrap();
+
+    assert_eq!(*f.endpoint(), Endpoint::Local);
+    assert!(f.shell.candidate.is_none());
+    assert!(f.shell.pending_endpoint.is_none());
+    assert_eq!(f.shell.dock.warning.as_deref(), Some("parked is disabled"));
+    assert!(f.shell.dock.dirty);
+
+    let commands = f.shell.tick(f.now, &mut f.transport, &mut f.env).unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, ShellCommand::PaintDock)),
+        "rejecting a disabled machine must schedule PaintDock on settle"
+    );
+    f.paint_dock().unwrap();
+    assert!(
+        f.output_plain_text().contains("parked is disabled"),
+        "PaintDock must render the disabled-machine warning"
     );
 }

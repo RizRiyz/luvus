@@ -354,15 +354,19 @@ impl FederatedDock {
         self.selector_open || self.machine_form.is_some() || self.machine_popup.is_some()
     }
 
-    pub(super) fn close_overlays(&mut self) {
+    pub(super) fn close_switch_overlays(&mut self) {
         self.selector_open = false;
         self.selector_rect = None;
         self.machine_form = None;
         self.machine_form_rect = None;
         self.machine_form_hits.clear();
         self.machine_form_backdrop_pending = false;
-        self.machine_popup = None;
         self.dirty = true;
+    }
+
+    pub(super) fn close_overlays(&mut self) {
+        self.close_switch_overlays();
+        self.machine_popup = None;
     }
 
     pub(super) fn open_selector(

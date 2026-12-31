@@ -503,7 +503,7 @@ impl FederatedShell {
         ]
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn sync_dock_rows_snapshot(&mut self) {
         self.dock_rows = projected_dock_row_count(&self.machines, &Endpoint::Local, 0);
     }
@@ -1745,7 +1745,11 @@ impl FederatedShell {
                     self.dock
                         .cache_projection(&frame, self.truecolor, endpoint == Endpoint::Local);
                     let allow_links = allow_host_file_links(&endpoint, self.host_shares_local_fs);
-                    let hide_placements_after = self.dock.overlay_open() && !is_candidate;
+                    let hide_placements_after = if is_candidate {
+                        self.dock.machine_popup.is_some()
+                    } else {
+                        self.dock.overlay_open()
+                    };
                     commands.push(ShellCommand::PaintFrame {
                         frame: Box::new(frame),
                         allow_local_file_links: allow_links,
@@ -1770,7 +1774,7 @@ impl FederatedShell {
                         self.restore_at = None;
                         self.dock.sidebar_sync = None;
                         self.dock.pending_rect = None;
-                        self.dock.close_overlays();
+                        self.dock.close_switch_overlays();
                         if !std::mem::take(&mut self.dock.keep_warning) {
                             self.dock.warning = None;
                         }
@@ -2032,6 +2036,7 @@ impl FederatedShell {
                 match runtime.state {
                     MachineState::Disabled => {
                         self.dock.warning = Some(format!("{label} is disabled"));
+                        self.dock.dirty = true;
                         return Ok(false);
                     }
                     MachineState::Connecting { .. } => {}

@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Cell;
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+#[cfg(unix)]
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
@@ -34,8 +34,12 @@ use super::shell::{
     activate_surface_messages, allow_host_file_links, dock_layout, machine_can_disconnect,
     new_machine_runtime, new_session_runtime, owner_local_session_switch, prepare_surface_messages,
     projected_dock_row_count, reconnect_delay, remote_probe_preface, same_selection,
-    transition_disconnected_endpoint, Endpoint, MachineRuntime, MachineState, ShellCommand,
-    ShellEvent, ShellTransport, LINK_HANDSHAKE_TIMEOUT, LINK_HEALTH_IDLE, LINK_HEALTH_TIMEOUT,
+    transition_disconnected_endpoint, Endpoint, MachineRuntime, MachineState,
+};
+#[cfg(unix)]
+use super::shell::{
+    ShellCommand, ShellEvent, ShellTransport, LINK_HANDSHAKE_TIMEOUT, LINK_HEALTH_IDLE,
+    LINK_HEALTH_TIMEOUT,
 };
 #[cfg(unix)]
 use super::test_support::ShellFixture;
