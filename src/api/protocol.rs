@@ -1,5 +1,6 @@
 //! Shared request identity, strict JSON key checks, and typed terminal control actions.
 
+use crate::terminal::backend::DispatchEvidence;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -226,13 +227,27 @@ pub enum TerminalControlAction {
 pub struct ControlActionError {
     pub code: &'static str,
     pub message: &'static str,
+    pub dispatch: Option<DispatchEvidence>,
 }
 
 impl ControlActionError {
-    const fn invalid_params(message: &'static str) -> Self {
+    const fn new(code: &'static str, message: &'static str) -> Self {
         Self {
-            code: "invalid_params",
+            code,
             message,
+            dispatch: None,
+        }
+    }
+
+    const fn invalid_params(message: &'static str) -> Self {
+        Self::new("invalid_params", message)
+    }
+
+    const fn rejected(code: &'static str, message: &'static str) -> Self {
+        Self {
+            code,
+            message,
+            dispatch: Some(DispatchEvidence::Rejected),
         }
     }
 }
@@ -242,6 +257,7 @@ pub struct TerminalControlError {
     pub id: Option<RequestId>,
     pub code: &'static str,
     pub message: &'static str,
+    pub dispatch: Option<DispatchEvidence>,
 }
 
 impl TerminalControlError {
@@ -250,17 +266,21 @@ impl TerminalControlError {
     }
 
     pub fn to_response_json(&self) -> Value {
+        let mut error = Map::new();
+        error.insert("code".into(), json!(self.code));
+        error.insert("message".into(), json!(self.message));
+        if let Some(dispatch) = self.dispatch {
+            error.insert("dispatch".into(), json!(dispatch.as_str()));
+        }
         json!({
             "id": self.id_str(),
-            "error": {
-                "code": self.code,
-                "message": self.message,
-            }
+            "error": Value::Object(error),
         })
     }
 }
 
 impl TerminalControlAction {
+    #[cfg(test)]
     pub const fn kind(&self) -> TerminalControlActionKind {
         match self {
             Self::TypeLiteral { .. } => TerminalControlActionKind::TypeLiteral,
@@ -276,6 +296,7 @@ impl TerminalControlAction {
         }
     }
 
+    #[cfg(test)]
     pub const fn as_str(&self) -> &'static str {
         self.kind().as_str()
     }
@@ -326,7 +347,8 @@ impl TerminalControlAction {
                 })
             }
             TerminalControlActionKind::UploadStart => {
-                if params.len() != 2 {
+                if params.len() != 2 || !params.contains_key("name") || !params.contains_key("size")
+                {
                     return Err(ControlActionError::invalid_params(
                         "upload_start requires only name and size",
                     ));
@@ -344,16 +366,16 @@ impl TerminalControlAction {
                             "upload name must be a non-empty bounded string without control characters",
                         )
                     })?;
-                let size = params
-                    .get("size")
-                    .and_then(Value::as_u64)
-                    .and_then(|size| usize::try_from(size).ok())
-                    .filter(|&size| size > 0 && size <= crate::terminal::upload::MAX_UPLOAD_BYTES)
-                    .ok_or_else(|| {
-                        ControlActionError::invalid_params(
-                            "upload size must be a bounded positive integer",
-                        )
-                    })?;
+                let raw_size = params.get("size").and_then(Value::as_u64).ok_or_else(|| {
+                    ControlActionError::invalid_params("upload size must be an integer")
+                })?;
+                if raw_size == 0 || raw_size > crate::terminal::upload::MAX_UPLOAD_BYTES as u64 {
+                    return Err(ControlActionError::new(
+                        "upload_failed",
+                        "terminal upload could not be started",
+                    ));
+                }
+                let size = usize::try_from(raw_size).expect("bounded upload size fits in usize");
                 Ok(Self::UploadStart {
                     name: name.to_owned(),
                     size,
@@ -438,18 +460,23 @@ impl TerminalControlAction {
                 Ok(Self::SetViewport { cols, rows })
             }
             TerminalControlActionKind::SendKey => {
-                if params.len() != 1 {
+                if params.keys().any(|key| key != "key") {
                     return Err(ControlActionError::invalid_params(
-                        "send_key requires only key",
+                        "control action contains an unknown parameter",
                     ));
                 }
-                let key = params
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .filter(|key| crate::terminal::backend::control_key(key).is_some())
-                    .ok_or_else(|| {
-                        ControlActionError::invalid_params("send_key requires a supported key")
-                    })?;
+                let Some(key) = params.get("key").and_then(Value::as_str) else {
+                    return Err(ControlActionError::rejected(
+                        "invalid_params",
+                        "required key field is missing",
+                    ));
+                };
+                if crate::terminal::backend::control_key(key).is_none() {
+                    return Err(ControlActionError::rejected(
+                        "invalid_params",
+                        "unsupported logical key",
+                    ));
+                }
                 Ok(Self::SendKey {
                     key: key.to_owned(),
                 })
@@ -457,6 +484,7 @@ impl TerminalControlAction {
         }
     }
 
+    #[cfg(test)]
     pub fn to_params_json(&self) -> Map<String, Value> {
         let mut params = Map::new();
         match self {
@@ -493,6 +521,7 @@ impl TerminalControlAction {
         params
     }
 
+    #[cfg(test)]
     pub fn to_frame_json(&self, id: &RequestId) -> Value {
         json!({
             "id": id.as_str(),
@@ -520,12 +549,14 @@ impl TerminalControlFrame {
                 id: None,
                 code: "invalid_request",
                 message: "bad json",
+                dispatch: None,
             });
         }
         let value: Value = serde_json::from_slice(frame).map_err(|_| TerminalControlError {
             id: None,
             code: "invalid_request",
             message: "bad json",
+            dispatch: None,
         })?;
         let raw_id = value.get("id").and_then(Value::as_str);
         let id = raw_id.and_then(RequestId::parse);
@@ -542,6 +573,7 @@ impl TerminalControlFrame {
                 id,
                 code: "invalid_request",
                 message: "invalid terminal control frame",
+                dispatch: None,
             });
         }
         let id = id.expect("envelope validated id");
@@ -556,6 +588,7 @@ impl TerminalControlFrame {
                 id: Some(id.clone()),
                 code: err.code,
                 message: err.message,
+                dispatch: err.dispatch,
             }
         })?;
         Ok(Self { id, action })
@@ -563,18 +596,29 @@ impl TerminalControlFrame {
 }
 
 fn bounded_input_text(params: &Map<String, Value>) -> Result<String, ControlActionError> {
-    if params.len() != 1 {
+    if params.keys().any(|key| key != "text") {
         return Err(ControlActionError::invalid_params(
             "control action contains an unknown parameter",
         ));
     }
-    let text = params
-        .get("text")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty() && text.len() <= crate::terminal::backend::MAX_INPUT_BYTES)
-        .ok_or_else(|| {
-            ControlActionError::invalid_params("text must be a non-empty bounded string")
-        })?;
+    let Some(text) = params.get("text").and_then(Value::as_str) else {
+        return Err(ControlActionError::rejected(
+            "invalid_params",
+            "required text field is missing",
+        ));
+    };
+    if text.is_empty() {
+        return Err(ControlActionError::rejected(
+            "invalid_params",
+            "text must be a non-empty bounded string",
+        ));
+    }
+    if text.len() > crate::terminal::backend::MAX_INPUT_BYTES {
+        return Err(ControlActionError::rejected(
+            "input_too_large",
+            "text field exceeds the protocol limit",
+        ));
+    }
     Ok(text.to_owned())
 }
 
@@ -713,6 +757,10 @@ mod tests {
             ),
             (
                 r#"{"id":"upload-2","action":"upload_start","params":{"name":"a.txt","size":0}}"#,
+                "upload_failed",
+            ),
+            (
+                r#"{"id":"upload-2b","action":"upload_start","params":{"name":"a.txt","size":"5"}}"#,
                 "invalid_params",
             ),
             (
@@ -757,16 +805,73 @@ mod tests {
                 .expect_err(&format!("expected rejection for {raw}"));
             assert_eq!(err.code, *expected_code, "frame={raw}");
         }
-        for oversized in [
-            json!({"id":"t","action":"type_literal","params":{"text":too_long_text}}),
-            json!({"id":"p","action":"paste_image","params":{"png_base64":too_long_png}}),
-            json!({"id":"u","action":"upload_start","params":{"name":"a.txt","size":crate::terminal::upload::MAX_UPLOAD_BYTES + 1}}),
-            json!({"id":"n","action":"upload_start","params":{"name":"a".repeat(MAX_UPLOAD_NAME_BYTES + 1),"size":1}}),
-            json!({"id":"c","action":"upload_chunk","params":{"upload_id":TEST_UPLOAD_ID,"offset":crate::terminal::upload::MAX_UPLOAD_BYTES + 1,"data_base64":"AAAA"}}),
-            json!({"id":"d","action":"upload_chunk","params":{"upload_id":TEST_UPLOAD_ID,"offset":0,"data_base64":too_long_chunk}}),
+        for (oversized, expected_code, expected_dispatch) in [
+            (
+                json!({"id":"t","action":"type_literal","params":{"text":too_long_text}}),
+                "input_too_large",
+                Some(DispatchEvidence::Rejected),
+            ),
+            (
+                json!({"id":"pt","action":"paste_text","params":{"text":too_long_text}}),
+                "input_too_large",
+                Some(DispatchEvidence::Rejected),
+            ),
+            (
+                json!({"id":"st","action":"submit_text","params":{"text":too_long_text}}),
+                "input_too_large",
+                Some(DispatchEvidence::Rejected),
+            ),
+            (
+                json!({"id":"k","action":"send_key","params":{"key":"raw-bytes"}}),
+                "invalid_params",
+                Some(DispatchEvidence::Rejected),
+            ),
+            (
+                json!({"id":"km","action":"send_key","params":{}}),
+                "invalid_params",
+                Some(DispatchEvidence::Rejected),
+            ),
+            (
+                json!({"id":"p","action":"paste_image","params":{"png_base64":too_long_png}}),
+                "invalid_params",
+                None,
+            ),
+            (
+                json!({"id":"u","action":"upload_start","params":{"name":"a.txt","size":crate::terminal::upload::MAX_UPLOAD_BYTES + 1}}),
+                "upload_failed",
+                None,
+            ),
+            (
+                json!({"id":"u0","action":"upload_start","params":{"name":"a.txt","size":0}}),
+                "upload_failed",
+                None,
+            ),
+            (
+                json!({"id":"n","action":"upload_start","params":{"name":"a".repeat(MAX_UPLOAD_NAME_BYTES + 1),"size":1}}),
+                "invalid_params",
+                None,
+            ),
+            (
+                json!({"id":"c","action":"upload_chunk","params":{"upload_id":TEST_UPLOAD_ID,"offset":crate::terminal::upload::MAX_UPLOAD_BYTES + 1,"data_base64":"AAAA"}}),
+                "invalid_params",
+                None,
+            ),
+            (
+                json!({"id":"d","action":"upload_chunk","params":{"upload_id":TEST_UPLOAD_ID,"offset":0,"data_base64":too_long_chunk}}),
+                "invalid_params",
+                None,
+            ),
         ] {
             let err = TerminalControlFrame::parse_str(&oversized.to_string()).unwrap_err();
-            assert_eq!(err.code, "invalid_params", "frame={oversized}");
+            assert_eq!(err.code, expected_code, "frame={oversized}");
+            assert_eq!(err.dispatch, expected_dispatch, "frame={oversized}");
+            let envelope = err.to_response_json();
+            assert_eq!(envelope["error"]["code"], expected_code);
+            assert_eq!(
+                envelope["error"].get("dispatch").and_then(Value::as_str),
+                expected_dispatch.map(DispatchEvidence::as_str),
+                "frame={oversized}"
+            );
         }
     }
 }

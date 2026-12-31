@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use super::assets;
 use super::auth::{BrowserAuthority, BrowserDeviceStatus, LimitError};
 use super::uhp::{is_streaming, read_line, UhpAccess, UhpError};
-use crate::api::protocol::{RequestId, TerminalControlAction, TerminalControlActionKind};
+use crate::api::protocol::{RequestId, TerminalControlActionKind};
 
 const MAX_CLIENTS: usize = 8;
 /// WebSockets opening, before their credentials are checked. They hold no
@@ -992,11 +992,13 @@ async fn stream_action(
         .and_then(|raw| RequestId::parse(raw).ok_or(()))?;
     let action = required_string(&frame, "action", valid_method)?.to_string();
     let params = object_field(&frame, "params")?;
-    let parsed = match TerminalControlAction::parse(&action, &params) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return response_error(outgoing, id.as_str(), error.code, error.message);
-        }
+    let Some(kind) = TerminalControlActionKind::parse(&action) else {
+        return response_error(
+            outgoing,
+            id.as_str(),
+            "invalid_params",
+            "Unknown terminal action",
+        );
     };
     let Some(stream) = streams.get(&stream_id) else {
         return response_error(
@@ -1019,7 +1021,7 @@ async fn stream_action(
     }
     let writer = Arc::clone(&stream.writer);
     let closed = Arc::clone(&stream.closed);
-    let frame = parsed.to_frame_json(&id);
+    let frame = json!({"id": id.as_str(), "action": kind.as_str(), "params": params});
     if writer
         .lock()
         .await
